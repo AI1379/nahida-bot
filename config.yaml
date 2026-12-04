@@ -704,6 +704,7 @@ agent_runtime:
 # memory:
 #   enabled: true
 #   retrieval:
+#     automatic_recall_enabled: false # 默认仅通过 memory_read / memory_get 工具召回；不影响 dreaming
 #     fts_enabled: true
 #     vector_enabled: false       # 开启后对长期记忆使用 hybrid 检索
 #     hybrid_enabled: true

@@ -343,7 +343,7 @@ def build_context_budget(
 class ContextBuilder:
     """Build context from system prompt, workspace instructions, and history."""
 
-    instruction_filenames: tuple[str, ...] = ("AGENTS.md", "SOUL.md", "USER.md")
+    instruction_filenames: tuple[str, ...] = ("AGENTS.md", "SOUL.md")
 
     def __init__(
         self,
@@ -432,7 +432,7 @@ class ContextBuilder:
 
         Order is fixed as:
         1. System baseline
-        2. Workspace instructions (AGENTS.md -> SOUL.md -> USER.md)
+        2. Workspace instructions (AGENTS.md -> SOUL.md)
         3. History messages
         4. Tool messages
         5. Protected messages, usually the active user turn and live tool transcript

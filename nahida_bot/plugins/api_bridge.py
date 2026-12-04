@@ -1067,7 +1067,13 @@ class RealBotAPI(PluginServiceAPI):
             yield
 
     async def memory_browse(
-        self, category: str, query: str = "", *, limit: int = 10, account_key: str = ""
+        self,
+        category: str,
+        query: str = "",
+        *,
+        limit: int = 10,
+        account_key: str = "",
+        preference_key: str = "",
     ) -> list[MemoryRef]:
         from nahida_bot.core.context import current_session
         from nahida_bot.agent.memory.subjects import MEMORY_CATEGORIES
@@ -1086,6 +1092,7 @@ class RealBotAPI(PluginServiceAPI):
             category=category,
             query=query,
             limit_per_category=min(max(limit, 0), 50),
+            preference_key=preference_key,
         )
         return [
             MemoryRef(
@@ -1095,6 +1102,29 @@ class RealBotAPI(PluginServiceAPI):
                 metadata=memory_ref_metadata(item),
             )
             for item in sections.get(category, [])
+        ]
+
+    async def memory_get(
+        self, item_ids: list[str], *, include_related: bool = True
+    ) -> list[MemoryRef]:
+        self._permissions.check_memory_read()
+        from nahida_bot.core.context import current_session
+        from nahida_bot.agent.memory.rendering import memory_ref_metadata
+
+        service = self._memory_service()
+        if service is None:
+            return []
+        items = await service.get_items_for_context(
+            item_ids, ctx=current_session.get(), include_related=include_related
+        )
+        return [
+            MemoryRef(
+                key=item.item_id,
+                content=item.content,
+                score=item.score,
+                metadata=memory_ref_metadata(item),
+            )
+            for item in items
         ]
 
     async def memory_context(
@@ -1107,6 +1137,8 @@ class RealBotAPI(PluginServiceAPI):
         from nahida_bot.agent.memory.rendering import memory_ref_metadata
 
         self._permissions.check_memory_read()
+        if not self._automatic_memory_recall_enabled():
+            return {}
         service = self._memory_service()
         if service is None or not messages:
             return {}
@@ -1167,12 +1199,24 @@ class RealBotAPI(PluginServiceAPI):
 
         session_ctx = current_session.get()
         session_id = getattr(session_ctx, "session_id", "") if session_ctx else ""
-        items = await service.search_items_cascade(
+        app = self._event_bus.context.app
+        cfg = getattr(
+            getattr(getattr(app, "settings", None), "memory", None), "retrieval", None
+        )
+        provider = getattr(app, "_memory_embedding_provider", None)
+        results = await service.retrieve(
             query,
             ctx=session_ctx,
             session_id=session_id,
             limit=limit,
+            embedding_provider=provider,
+            vector_index=getattr(app, "_memory_vector_index", None),
+            fts_enabled=getattr(cfg, "fts_enabled", True) is not False,
+            vector_enabled=getattr(cfg, "vector_enabled", False) is True
+            and provider is not None,
+            hybrid_enabled=getattr(cfg, "hybrid_enabled", True) is not False,
         )
+        items = [result.raw for result in results if result.raw is not None]
         from nahida_bot.agent.memory.rendering import memory_ref_metadata
 
         return [
@@ -1610,21 +1654,16 @@ class RealBotAPI(PluginServiceAPI):
 
     async def memory_archive(self, item_id: str) -> bool:
         self._permissions.check_memory_write()
-        service = self._memory_service()
-        if service is None:
-            return False
-        from nahida_bot.core.context import current_session
+        self._logger.info(
+            "memory_archive_denied", item_id=item_id, reason="operator_only"
+        )
+        return False
 
-        session_ctx = current_session.get()
-        session_id = getattr(session_ctx, "session_id", "") if session_ctx else ""
-        async with self._memory_mutation_scope():
-            archived = await service.archive_item_for_context(
-                item_id,
-                ctx=session_ctx,
-                session_id=session_id,
-            )
-        self._logger.debug("memory_archive_called", item_id=item_id, archived=archived)
-        return archived
+    def _automatic_memory_recall_enabled(self) -> bool:
+        settings = getattr(self._event_bus.context.app, "settings", None)
+        memory = getattr(settings, "memory", None)
+        retrieval = getattr(memory, "retrieval", None)
+        return getattr(retrieval, "automatic_recall_enabled", False) is True
 
     # ── Plugin Data Store ─────────────────────────────
 

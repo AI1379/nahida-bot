@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from typing import Any, Literal, cast
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -19,6 +21,19 @@ from nahida_bot.workspace.exceptions import WorkspaceError
 logger = structlog.get_logger(__name__)
 
 router = APIRouter()
+
+
+@asynccontextmanager
+async def _operator_mutation(app: Any) -> AsyncIterator[None]:
+    from nahida_bot.core.task_runtime.postprocess import PostprocessQueue
+
+    queue = getattr(app, "memory_postprocessor", None)
+    if isinstance(queue, PostprocessQueue):
+        async with queue.mutation():
+            yield
+    else:
+        yield
+
 
 _REQUIRED_STRUCTURED_METHODS = (
     "search_items",
@@ -390,7 +405,8 @@ async def archive_memory_item(
     app=Depends(get_application),
 ) -> MemoryItemActionResponse:
     service = _memory_service(app)
-    archived = await service.archive_item(item_id)
+    async with _operator_mutation(app):
+        archived = await service.archive_item(item_id)
     if not archived:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

@@ -5,13 +5,20 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from typing import Any
+from uuid import uuid4
 
 import structlog
 
 from nahida_bot.agent.memory.attribution import EvidenceRef
 from nahida_bot.agent.memory.consolidation import MemoryConsolidator
-from nahida_bot.agent.memory.models import ConsolidationOutcome, MemoryRecord
+from nahida_bot.agent.memory.models import (
+    ConsolidationOutcome,
+    MemoryCandidate,
+    MemoryChanges,
+    MemoryRecord,
+)
 from nahida_bot.agent.memory.scope import resolve_scope_from_session
+from nahida_bot.agent.providers.errors import ProviderInputRejectedError
 
 logger = structlog.get_logger(__name__)
 
@@ -29,10 +36,6 @@ def build_dream_batch(
             ensure_ascii=False,
         )
         if size + len(line) + 1 > max_chars:
-            if not selected:
-                raise ValueError(
-                    f"turn {record.turn_id} exceeds dreaming input budget; review required"
-                )
             break
         selected.append(record)
         lines.append(line)
@@ -44,6 +47,59 @@ class MemoryDreamingService:
     def __init__(self, memory: Any, *, app_name: str = "the assistant") -> None:
         self._memory = memory
         self._app_name = app_name
+
+    async def _prepare_batch(
+        self,
+        session_id: str,
+        batch: list[MemoryRecord],
+        conversation: str,
+        *,
+        provider: Any,
+        model: str | None,
+        workspace_id: str | None,
+    ) -> tuple[MemoryChanges, str]:
+        scope_type, scope_id = resolve_scope_from_session(session_id)
+        if conversation:
+            consolidator = MemoryConsolidator(
+                self._memory,
+                app_name=self._app_name,
+                default_scope_type=scope_type,
+                default_scope_id=scope_id,
+            )
+            try:
+                changes = await consolidator.prepare_turn(
+                    session_id=session_id,
+                    user_message=conversation,
+                    workspace_id=workspace_id,
+                    dream_provider=provider,
+                    dream_model=model,
+                    run_rules=False,
+                    records=batch,
+                )
+                return changes, ""
+            except ProviderInputRejectedError:
+                reason = "provider_input_rejected"
+        else:
+            reason = "record_exceeds_input_budget"
+
+        turn_ids = [r.turn_id for r in batch]
+        review = MemoryCandidate(
+            candidate_id=f"cand_{uuid4().hex}",
+            scope_type=scope_type,
+            scope_id=scope_id,
+            kind="dream_batch",
+            title="Conversation batch awaiting memory review",
+            content=reason,
+            confidence=0.0,
+            evidence={"session_id": session_id, "turn_ids": turn_ids},
+            metadata={
+                "session_id": session_id,
+                "workspace_id": workspace_id or "",
+                "rejection_reason": reason,
+                "batch_turn_ids": turn_ids,
+            },
+        )
+        return MemoryChanges(candidates=[review]), reason
 
     async def run_session(
         self,
@@ -64,6 +120,9 @@ class MemoryDreamingService:
             if not records:
                 return ConsolidationOutcome("empty", last_turn_id=last_id)
             batch, conversation = build_dream_batch(records, max_chars=max_chars)
+            if not batch:
+                # Keep an oversized leading record intact for operator review.
+                batch = records[:1]
             logger.debug(
                 "scheduler.memory_dreaming_session_start",
                 session_id=session_id,
@@ -71,21 +130,13 @@ class MemoryDreamingService:
                 last_turn_id=last_id,
                 model=model or "",
             )
-            scope_type, scope_id = resolve_scope_from_session(session_id)
-            consolidator = MemoryConsolidator(
-                self._memory,
-                app_name=self._app_name,
-                default_scope_type=scope_type,
-                default_scope_id=scope_id,
-            )
-            changes = await consolidator.prepare_turn(
-                session_id=session_id,
-                user_message=conversation,
+            changes, deferred_reason = await self._prepare_batch(
+                session_id,
+                batch,
+                conversation,
+                provider=provider,
+                model=model,
                 workspace_id=workspace_id,
-                dream_provider=provider,
-                dream_model=model,
-                run_rules=False,
-                records=batch,
             )
             applied = await self._memory.apply_memory_changes(
                 changes,
@@ -95,6 +146,18 @@ class MemoryDreamingService:
             )
             if applied < 0:
                 return ConsolidationOutcome("stale", last_turn_id=last_id)
+            if deferred_reason:
+                logger.warning(
+                    "memory_dreaming.batch_deferred",
+                    session_id=session_id,
+                    first_turn_id=batch[0].turn_id,
+                    last_turn_id=batch[-1].turn_id,
+                    turn_count=len(batch),
+                    reason=deferred_reason,
+                )
+                return ConsolidationOutcome(
+                    "deferred", last_turn_id=batch[-1].turn_id, error=deferred_reason
+                )
             logger.debug(
                 "scheduler.memory_dreaming_session_done",
                 session_id=session_id,

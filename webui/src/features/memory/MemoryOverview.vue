@@ -43,9 +43,11 @@ const metrics = computed(() => summary.value ? [
         <p v-if="summary.scopes_truncated">Showing the 50 largest scopes. Use the scope filters to inspect others.</p>
       </details>
       <div class="policy-note">
+        <span>Recall: <b>{{ summary.automatic_recall_enabled ? 'automatic + tools' : 'tools only' }}</b></span>
         <span>Public cross-scope recall: <b>{{ summary.soft_scope ? 'enabled' : 'disabled' }}</b></span>
         <span v-if="summary.last_updated_at">Last change: {{ formatDateTime(summary.last_updated_at) }}</span>
       </div>
+      <p>Formed memories stay stored until you archive them. Updates preserve earlier entries and link the versions.</p>
       <p>This is an operator view of stored memory, not a replay of a model's context. Memory audience rules and chat-history access domains are separate checks; public alone does not mean visible in every conversation.</p>
     </template>
   </section>

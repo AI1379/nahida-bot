@@ -279,7 +279,18 @@ class MockBotAPI:
         return {}
 
     async def memory_browse(
-        self, category: str, query: str = "", *, limit: int = 10, account_key: str = ""
+        self,
+        category: str,
+        query: str = "",
+        *,
+        limit: int = 10,
+        account_key: str = "",
+        preference_key: str = "",
+    ) -> list[Any]:
+        return []
+
+    async def memory_get(
+        self, item_ids: list[str], *, include_related: bool = True
     ) -> list[Any]:
         return []
 
@@ -1015,7 +1026,18 @@ class ConsoleMockBotAPI:
         return {}
 
     async def memory_browse(
-        self, category: str, query: str = "", *, limit: int = 10, account_key: str = ""
+        self,
+        category: str,
+        query: str = "",
+        *,
+        limit: int = 10,
+        account_key: str = "",
+        preference_key: str = "",
+    ) -> list[Any]:
+        return []
+
+    async def memory_get(
+        self, item_ids: list[str], *, include_related: bool = True
     ) -> list[Any]:
         return []
 

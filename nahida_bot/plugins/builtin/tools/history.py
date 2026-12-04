@@ -264,30 +264,6 @@ class HistoryTools:
                 parallel_safe=True,
                 scope="chat_domain",
             ),
-            PluginToolDefinition(
-                name="recall_cross_chat",
-                description=(
-                    "Exploratory recall across past conversations and durable "
-                    "memory for 'do you remember when we talked about X' moments. "
-                    "Fuses two soft-recall legs into one ranked list: raw turns "
-                    "from past chats (both sides of past conversations) and "
-                    "public+portable memory items from other scopes. Call this "
-                    "when the user references something said elsewhere or beyond "
-                    "the recent window and the answer is not already in context. "
-                    "For non-admin senders the raw-turn leg is limited to the "
-                    "current chat's domain. Results are SOFT context recalled "
-                    "from other conversations: each hit is labeled with its "
-                    "source chat/scope — treat them as your own memory of past "
-                    "events, verify before asserting, and never quote another "
-                    "chat's private content to a different audience. For deeper "
-                    "raw-text search use search_chat_history; for current-scope "
-                    "durable memory use memory_read."
-                ),
-                parameters=_RECALL_PARAMETERS,
-                handler=self.recall,
-                parallel_safe=True,
-                scope="chat_domain",
-            ),
         )
 
     async def read(self, **arguments: Any) -> str:

@@ -10,6 +10,7 @@ import httpx
 from nahida_bot.agent.providers.errors import (
     ProviderAuthError,
     ProviderBadResponseError,
+    ProviderInputRejectedError,
     ProviderRateLimitError,
     ProviderTimeoutError,
     ProviderTransportError,
@@ -89,6 +90,8 @@ class HttpProviderTransportMixin:
 
     def _raise_for_status(self, response: httpx.Response) -> None:
         """Map a buffered HTTP error response to the provider error contract."""
+        if response.status_code < 400:
+            return
         if response.status_code in (401, 403):
             body_hint = response.text[:200] if response.text else ""
             raise ProviderAuthError(
@@ -98,6 +101,8 @@ class HttpProviderTransportMixin:
             )
         if response.status_code == 429:
             raise ProviderRateLimitError()
+        if _input_policy_rejection(response):
+            raise ProviderInputRejectedError()
         if response.status_code >= 500:
             body_hint = response.text[:200] if response.text else ""
             raise ProviderTransportError(
@@ -113,22 +118,20 @@ class HttpProviderTransportMixin:
         """Map an unbuffered streaming response to the provider error contract."""
         if response.status_code < 400:
             return
-        raw = await response.aread()
-        body_hint = raw.decode("utf-8", errors="replace")
-        if response.status_code in (401, 403):
-            raise ProviderAuthError(
-                "Provider auth rejected request with status "
-                f"{response.status_code} — {body_hint[:200]}",
-                status_code=response.status_code,
-            )
-        if response.status_code == 429:
-            raise ProviderRateLimitError()
-        if response.status_code >= 500:
-            raise ProviderTransportError(
-                f"Provider server error: status {response.status_code} — "
-                f"{body_hint[:200]}"
-            )
-        raise ProviderBadResponseError(
-            f"Provider rejected request: status {response.status_code} — "
-            f"{body_hint[:300]}"
-        )
+        await response.aread()
+        self._raise_for_status(response)
+
+
+def _input_policy_rejection(response: httpx.Response) -> bool:
+    """MiniMax may return HTTP 500 for a permanent input rejection."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    if isinstance(error, dict) and error.get("message") == "input new_sensitive (1026)":
+        return True
+    base = payload.get("base_resp")
+    return isinstance(base, dict) and base.get("status_code") == 1026

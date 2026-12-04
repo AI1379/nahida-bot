@@ -53,6 +53,16 @@ class ProviderBadResponseError(ProviderError):
         super().__init__(code="provider_bad_response", message=message, retryable=False)
 
 
+class ProviderInputRejectedError(ProviderError):
+    """The upstream explicitly declined this input under its content policy."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "provider_input_rejected",
+            "Provider rejected the input under its content policy",
+        )
+
+
 class ProviderTransportError(ProviderError):
     """Raised for upstream transport-level errors."""
 

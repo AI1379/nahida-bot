@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 _STATE_KEY = "context_compaction"
+_FORMAT_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,7 @@ class SessionHistoryCompactor:
         self, messages: list[ContextMessage], scope: HistoryCompactionScope
     ) -> list[ContextMessage]:
         """Only successful summaries advance the persisted history watermark."""
+        revision = await self._memory_revision()
         previous, through = await self._load_checkpoint(scope)
         pending = [
             message
@@ -65,9 +67,13 @@ class SessionHistoryCompactor:
             self.builder._estimate_tokens([*existing, *pending]) > self._threshold
         )
         if over_window or over_tokens:
-            compacted = await self._compact_pending(pending, previous, scope)
+            compacted = await self._compact_pending(pending, previous, scope, revision)
             if compacted is not None:
                 return without_history_timestamps(compacted)
+        if revision != await self._memory_revision():
+            return without_history_timestamps(
+                truncate_messages_to_window(messages, scope.max_messages)
+            )
         # Keep the last successful summary outside the count window. A failed
         # update neither erases it nor changes which records it covers.
         return without_history_timestamps(
@@ -87,6 +93,11 @@ class SessionHistoryCompactor:
                 _STATE_KEY
             )
             if not isinstance(state, dict):
+                return "", ""
+            if (
+                state.get("format_version") != _FORMAT_VERSION
+                or state.get("memory_revision") != await self._memory_revision()
+            ):
                 return "", ""
             if (
                 state.get("mode") != scope.mode
@@ -151,6 +162,7 @@ class SessionHistoryCompactor:
         pending: list[ContextMessage],
         previous: str,
         scope: HistoryCompactionScope,
+        revision: int,
     ) -> list[ContextMessage] | None:
         older, recent = self._split_pending(pending, scope.max_messages)
         if not older:
@@ -167,18 +179,22 @@ class SessionHistoryCompactor:
             return None
         if scope.stop_event is not None and scope.stop_event.is_set():
             return None
-        if not await self._save_checkpoint(scope, summary, through):
+        if not await self._save_checkpoint(scope, summary, through, revision):
             return None
         return [summary_message(summary), *recent]
 
     async def _save_checkpoint(
-        self, scope: HistoryCompactionScope, summary: str, through: str
+        self, scope: HistoryCompactionScope, summary: str, through: str, revision: int
     ) -> bool:
         try:
+            if revision != await self._memory_revision():
+                return False
             await self.memory.update_session_meta(
                 scope.session_id,
                 {
                     _STATE_KEY: {
+                        "format_version": _FORMAT_VERSION,
+                        "memory_revision": revision,
                         "mode": scope.mode,
                         "scope_start": scope.scope_start,
                         "through": through,
@@ -192,3 +208,12 @@ class SessionHistoryCompactor:
                 "context.checkpoint_write_failed", error_type=type(exc).__name__
             )
             return False
+
+    async def _memory_revision(self) -> int:
+        from typing import Awaitable, Callable, cast
+
+        reader = cast(
+            Callable[[], Awaitable[int]] | None,
+            getattr(self.memory, "get_memory_revision", None),
+        )
+        return await reader() if callable(reader) else 0

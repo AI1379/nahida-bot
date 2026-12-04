@@ -26,6 +26,7 @@ from nahida_bot.core.attachments import resolve_attachment
 from nahida_bot.core.config import ContextConfig, MediaContextPolicy
 from nahida_bot.core.context import current_attachments, current_session
 from nahida_bot.core.group_timeline import (
+    GROUP_CONTINUITY_RUNS,
     GROUP_TIMELINE_INSTRUCTION,
     GroupRunInput,
     GroupTimeline,
@@ -703,10 +704,17 @@ class SessionRunner:
                 and runtime.provider_slot is not None
                 and request.group_input is None
             ),
+            group_dialogue_limit=min(self._max_history_turns, GROUP_CONTINUITY_RUNS * 2)
+            if request.group_input is not None
+            else 0,
         )
         if request.group_input is not None:
+            reset_at = await self._load_history_reset(request.session_id)
             runtime.group_timeline = await self._load_group_timeline(
-                runtime, snapshot_at
+                runtime, snapshot_at, reset_at
+            )
+            runtime.history = await self._load_group_tool_history(
+                runtime, snapshot_at, reset_at
             )
         else:
             await self._prepare_dialogue_history(runtime)
@@ -770,7 +778,10 @@ class SessionRunner:
         await self._append_attention_context(runtime)
 
     async def _load_group_timeline(
-        self, runtime: _SessionRunRuntime, snapshot_at: datetime
+        self,
+        runtime: _SessionRunRuntime,
+        snapshot_at: datetime,
+        reset_at: datetime | None,
     ) -> GroupTimeline:
         request = runtime.request
         group_input = request.group_input
@@ -788,7 +799,7 @@ class SessionRunner:
             group_input,
             TimelineWindow(
                 snapshot_at=snapshot_at,
-                reset_at=await self._load_history_reset(request.session_id),
+                reset_at=reset_at,
                 max_messages=self._group_context_max_messages
                 or self._max_history_turns,
                 max_chars=max_chars,
@@ -806,6 +817,58 @@ class SessionRunner:
             proactive=group_input.attention is not None,
         )
         return timeline
+
+    async def _load_group_tool_history(
+        self,
+        runtime: _SessionRunRuntime,
+        snapshot_at: datetime,
+        reset_at: datetime | None,
+    ) -> list[ContextMessage]:
+        """Keep complete tool exchanges separate from the acknowledged public dialogue."""
+        if self._transcript_projector is None:
+            return []
+        from nahida_bot.agent.compaction import memory_safe_history
+        from nahida_bot.agent.runtime.transcript import GroupReplayWindow
+
+        public_inputs = frozenset(
+            message_id
+            for record in runtime.recent_records
+            if record.turn.role == "user"
+            and record.turn.source in ("user_input", "proactive_join")
+            and not (record.turn.metadata or {}).get("observed_only")
+            and (message_id := _metadata_message_id(record.turn.metadata))
+        )
+
+        try:
+            messages = await self._transcript_projector.project(
+                runtime.request.session_id,
+                capabilities=runtime.capabilities,
+                limit=min(self._max_history_turns, GROUP_CONTINUITY_RUNS),
+                since=reset_at,
+                group_window=GroupReplayWindow(
+                    snapshot_at, runtime.request.workspace_id, public_inputs
+                ),
+            )
+        except Exception:
+            logger.warning(
+                "session_runner.transcript_replay_failed",
+                session_id=runtime.request.session_id,
+                exc_info=True,
+            )
+            return []
+        exchanges = truncate_messages_to_window(
+            memory_safe_history(messages), self._max_history_turns
+        )
+        if not exchanges:
+            return []
+        return [
+            ContextMessage(
+                role="user",
+                source="group_tool_history",
+                content="Historical tool exchanges from previous runs in this group, oldest first. They describe past activity. The current request follows in the group timeline.",
+            ),
+            *exchanges,
+        ]
 
     async def _append_dynamic_context(self, runtime: _SessionRunRuntime) -> None:
         request = runtime.request
@@ -1470,6 +1533,7 @@ class SessionRunner:
         workspace_id: str | None = None,
         include_observed_surplus: bool = False,
         for_compaction: bool = False,
+        group_dialogue_limit: int = 0,
     ) -> list[MemoryRecord]:
         if self._memory is None:
             logger.debug(
@@ -1486,7 +1550,16 @@ class SessionRunner:
             history_query_limit = max(
                 history_query_limit, min(self._max_history_turns * 4, 2000)
             )
-        records = await self._memory.get_recent(session_id, limit=history_query_limit)
+        if group_dialogue_limit:
+            records = await self._memory.get_recent_group_history(
+                session_id,
+                limit=history_query_limit,
+                dialogue_limit=group_dialogue_limit,
+            )
+        else:
+            records = await self._memory.get_recent(
+                session_id, limit=history_query_limit
+            )
         logger.debug(
             "session_runner.history_loaded",
             session_id=session_id,
@@ -1531,7 +1604,6 @@ class SessionRunner:
     ) -> list[ContextMessage]:
         history_cutoff = _latest_cutoff(
             self._group_dialogue_cutoff(records, message_context=message_context),
-            self._group_topic_cutoff(records, message_context=message_context),
             await self._load_history_reset(session_id),
         )
         eligible = [
@@ -1603,6 +1675,9 @@ class SessionRunner:
                     for message, record in zip(messages, eligible, strict=True)
                 ]
 
+        from nahida_bot.agent.compaction import memory_safe_history
+
+        messages = memory_safe_history(messages)
         # Both representations obey the same atomic window and media policy.
         if (
             model_compaction
@@ -1771,12 +1846,12 @@ class SessionRunner:
         # Walk backward from the most recent dialogue turn and cut at the first
         # inter-turn gap that exceeds the threshold; everything before that
         # boundary belongs to an earlier conversation segment.
-        cutoff = dialogue_times[0]
         for i in range(len(dialogue_times) - 1, 0, -1):
             if (dialogue_times[i] - dialogue_times[i - 1]).total_seconds() > gap:
-                cutoff = dialogue_times[i]
-                break
-        return cutoff
+                # The retained turn's rows are written after its run completes.
+                # Put the boundary after the previous segment, before that run starts.
+                return dialogue_times[i - 1] + timedelta(microseconds=1)
+        return None
 
     def _history_query_limit(self, *, include_observed_surplus: bool = False) -> int:
         """Return how many raw turns to fetch before filtering observed-only rows."""
@@ -1938,6 +2013,8 @@ class SessionRunner:
         if self._memory is None or not query.strip():
             return None
         cfg = self._memory_retrieval_config
+        if cfg is None or not cfg.automatic_recall_enabled:
+            return None
         limit = cfg.max_injected_items if cfg is not None else 5
         max_chars = cfg.max_injected_chars if cfg is not None else 4000
         if limit <= 0 or max_chars <= 0:
@@ -2010,6 +2087,10 @@ class SessionRunner:
             manager=self._document_store_manager,
             config=self._kb_auto_recall_config,
             resolve_plugin=self._kb_plugin_resolver,
+            allow_promoted_memory=bool(
+                self._memory_retrieval_config
+                and self._memory_retrieval_config.automatic_recall_enabled
+            ),
         )
 
     @staticmethod

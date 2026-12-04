@@ -13,6 +13,7 @@ import {
   useMemoryCandidates,
   useMemoryCreate,
   useMemoryItems,
+  useMemoryDetail,
   useMemoryProject,
   useMemoryTurns,
 } from "@/api/queries";
@@ -96,8 +97,9 @@ const projectMut = useMemoryProject();
 
 const items = computed(() => itemData.value?.items ?? []);
 const selectedItemId = ref("");
+const selectedDetail = useMemoryDetail(selectedItemId);
 const selectedItem = computed(() =>
-  items.value.find((item) => item.item_id === selectedItemId.value),
+  items.value.find((item) => item.item_id === selectedItemId.value) ?? selectedDetail.data.value?.item,
 );
 
 watch(
@@ -442,7 +444,7 @@ function formatJson(value: Record<string, unknown>) {
             </div>
           </div>
 
-          <MemoryEvidence :item-id="selectedItem.item_id" />
+          <MemoryEvidence :item-id="selectedItem.item_id" @select-item="selectedItemId = $event" />
           <details>
             <summary>Stored metadata</summary>
             <div class="json-columns">

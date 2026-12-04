@@ -135,7 +135,6 @@ class TestContextBuilder:
             "system_baseline",
             "workspace_instruction:AGENTS.md",
             "workspace_instruction:SOUL.md",
-            "workspace_instruction:USER.md",
             "history",
             "history",
             "tool_call",
@@ -143,7 +142,7 @@ class TestContextBuilder:
         assert result[0].content == "baseline"
         assert result[1].content == "agents"
         assert result[2].content == "soul"
-        assert result[3].content == "user"
+        assert result[3].content == "hello"
 
     def test_budget_sliding_window_keeps_latest_messages(self, temp_dir: Path) -> None:
         """Sliding window should keep newest dynamic messages first."""
@@ -377,9 +376,7 @@ class TestContextBuilder:
         instructions = builder.load_workspace_instructions(workspace_dir)
 
         # Assert
-        assert [item.source for item in instructions] == [
-            "workspace_instruction:USER.md"
-        ]
+        assert instructions == []
 
     def test_build_context_injects_skills_after_instructions(
         self, temp_dir: Path

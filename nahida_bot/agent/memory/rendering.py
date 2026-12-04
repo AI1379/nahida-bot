@@ -23,6 +23,8 @@ def memory_ref_metadata(item: MemoryItem) -> dict[str, Any]:
         else "",
         "category": item_subject(item).category,
         "confidence": getattr(item, "confidence", 1.0),
+        "importance": getattr(item, "importance", 0.5),
+        "status": getattr(item, "status", "active"),
     }
 
 
@@ -38,6 +40,9 @@ def item_from_ref(ref: Any) -> MemoryItem:
         metadata=metadata,
         evidence=metadata.get("evidence") or {},
         confidence=float(metadata.get("confidence", 1.0)),
+        importance=float(metadata.get("importance", 0.5)),
+        sensitivity=metadata.get("sensitivity", "public"),
+        status=str(metadata.get("status", "active")),
     )
 
 
@@ -81,6 +86,24 @@ def format_memory_items(
             f"  {authors_label}: {', '.join(authors) or 'unavailable'}\n"
             f"  Evidence turns: {', '.join(evidence_ids) or 'unavailable'}\n  "
         )
+        basis = item.metadata.get("confidence_basis", "legacy/unverified")
+        header = header.rstrip() + (
+            f"\n  Confidence: {item.confidence:.2f} ({basis}; heuristic, not probability); "
+            f"Importance: {item.importance:.2f}\n  "
+        )
+        if links := item.metadata.get("visible_links"):
+            header = header.rstrip() + f"\n  Linked memories: {links}\n  "
+        if (
+            item.metadata.get("preference_key") == "address"
+            or item.metadata.get("relation") == "alias"
+        ):
+            name = item.metadata.get("preferred_name", item.metadata.get("alias", ""))
+            avoided = item.metadata.get("avoided_names", [])
+            applies = item.metadata.get("address_scope", "chat")
+            header = (
+                header.rstrip()
+                + f"\n  Preferred address: {name or '(not set)'}; Avoid: {avoided}; Applies: {applies}\n  "
+            )
         if correspondence := item.metadata.get("present_subject_accounts"):
             header = (
                 header.rstrip()

@@ -47,6 +47,7 @@ class MemoryOverviewResponse(BaseModel):
     scopes: list[MemoryScopeSummary] = Field(default_factory=list)
     scopes_truncated: bool = False
     soft_scope: bool = False
+    automatic_recall_enabled: bool = False
 
 
 class MemoryEvidenceResponse(BaseModel):
@@ -56,6 +57,19 @@ class MemoryEvidenceResponse(BaseModel):
     excerpt_truncated: bool = False
 
 
+class MemoryLinkResponse(BaseModel):
+    item_id: str
+    relation: str
+    title: str = ""
+    status: str = "unavailable"
+
+
+class AddressPreferenceResponse(BaseModel):
+    preferred_name: str = ""
+    avoided_names: list[str] = Field(default_factory=list)
+    applies_to: str = "chat"
+
+
 class MemoryDetailResponse(BaseModel):
     item: MemoryItemResponse
     subject: dict[str, Any]
@@ -63,6 +77,10 @@ class MemoryDetailResponse(BaseModel):
     evidence: list[MemoryEvidenceResponse]
     evidence_truncated: bool = False
     replaces_item_id: str = ""
+    confidence_basis: str = "legacy/unverified"
+    address_preference: AddressPreferenceResponse | None = None
+    links: list[MemoryLinkResponse] = Field(default_factory=list)
+    links_truncated: bool = False
 
 
 @router.get("/api/memory/overview", response_model=MemoryOverviewResponse)
@@ -79,7 +97,15 @@ async def memory_overview(
     if not callable(inspect):
         raise HTTPException(status_code=503, detail="Memory overview is unavailable")
     summary = await inspect(scope_type.strip(), scope_id.strip())
-    return MemoryOverviewResponse(**summary, soft_scope=service.soft_scope)
+    cfg = getattr(
+        getattr(getattr(app, "settings", None), "memory", None), "retrieval", None
+    )
+    return MemoryOverviewResponse(
+        **summary,
+        soft_scope=service.soft_scope,
+        automatic_recall_enabled=getattr(cfg, "automatic_recall_enabled", False)
+        is True,
+    )
 
 
 @router.get("/api/memory/items/{item_id}", response_model=MemoryDetailResponse)
@@ -119,6 +145,22 @@ async def memory_item_detail(
                 ref.message_id, session_id=ref.session_id, chat_address=ref.chat_id
             )
         evidence.append(_evidence_view(ref, record))
+    links, links_truncated = await _links_for_operator(service.store, item)
+    address = None
+    if (
+        item.metadata.get("preference_key") == "address"
+        or item.metadata.get("relation") == "alias"
+    ):
+        avoided = item.metadata.get("avoided_names", [])
+        address = AddressPreferenceResponse(
+            preferred_name=str(
+                item.metadata.get("preferred_name", item.metadata.get("alias", ""))
+            ),
+            avoided_names=[value for value in avoided if isinstance(value, str)]
+            if isinstance(avoided, list)
+            else [],
+            applies_to=str(item.metadata.get("address_scope", "chat")),
+        )
     return MemoryDetailResponse(
         item=_item_response(item),
         subject=asdict(item_subject(item)),
@@ -126,7 +168,56 @@ async def memory_item_detail(
         evidence=evidence,
         evidence_truncated=len(refs) > 50,
         replaces_item_id=str(item.metadata.get("replaces_item_id") or ""),
+        confidence_basis=str(
+            item.metadata.get("confidence_basis", "legacy/unverified")
+        ),
+        address_preference=address,
+        links=links,
+        links_truncated=links_truncated,
     )
+
+
+async def _links_for_operator(
+    store: Any, item: MemoryItem
+) -> tuple[list[MemoryLinkResponse], bool]:
+    from nahida_bot.agent.memory.relations import item_links
+
+    pairs = [
+        (identifier, relation)
+        for relation, ids in item_links(item.metadata).items()
+        for identifier in ids
+    ]
+    reader = cast(
+        Callable[[list[str]], Awaitable[list[MemoryItem]]] | None,
+        getattr(store, "related_items", None),
+    )
+    if callable(reader):
+        for other in await reader([item.item_id]):
+            pairs.extend(
+                (
+                    other.item_id,
+                    "superseded_by" if relation == "supersedes" else relation,
+                )
+                for relation, ids in item_links(other.metadata).items()
+                if item.item_id in ids
+            )
+    pairs = list(dict.fromkeys(pairs))
+    result = []
+    inspect = cast(
+        Callable[[str], Awaitable[MemoryItem | None]] | None,
+        getattr(store, "inspect_item", None),
+    )
+    for identifier, relation in pairs[:20]:
+        linked = await inspect(identifier) if callable(inspect) else None
+        result.append(
+            MemoryLinkResponse(
+                item_id=identifier,
+                relation=relation,
+                title=linked.title if linked else "",
+                status=linked.status if linked else "unavailable",
+            )
+        )
+    return result, len(pairs) > 20
 
 
 def _evidence_view(

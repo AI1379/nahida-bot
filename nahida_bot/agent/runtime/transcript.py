@@ -29,7 +29,8 @@ adapters translate correctly.
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+import re
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -49,6 +50,11 @@ if TYPE_CHECKING:
 # bloat the column or the replayed context window.
 TRANSCRIPT_TOOL_OUTPUT_MAX_CHARS = 4000
 _TRUNCATED_MARKER = "…[truncated]"
+_GROUP_INPUT_MESSAGE_ID = re.compile(
+    r'^<message_context trust="untrusted" role="(?:user|focus_message|batch_message)">\n'
+    r"(?:[a-z_]+: [^\n]*\n)*?message_id: ([^\n]+)$",
+    re.MULTILINE,
+)
 
 
 # ── serialization helpers ──────────────────────────────────────────────
@@ -98,21 +104,6 @@ def message_from_dict(data: dict[str, Any]) -> ContextMessage:
         has_redacted_thinking=bool(data.get("has_redacted_thinking", False)),
         parts=parts,
     )
-
-
-def _run_started_before(run: dict[str, Any], cutoff: datetime) -> bool:
-    """True when a transcript run started before the ``cutoff`` datetime.
-
-    Used by the group dialogue-continuity gate to drop runs that belong to an
-    older conversation segment. Returns ``False`` (keep the run) when the
-    ``started_at`` field is missing or unparseable so we never silently drop
-    replayable history on a data format issue.
-    """
-    raw = run.get("started_at")
-    if not isinstance(raw, str) or not raw:
-        return False
-    started = _parse_run_iso(raw)
-    return started is not None and started < cutoff
 
 
 def _parse_run_iso(value: str) -> datetime | None:
@@ -332,6 +323,35 @@ def _summarize_tool_group(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class GroupReplayWindow:
+    """Select public group turns in the active workspace as of the timeline snapshot."""
+
+    snapshot_at: datetime
+    workspace_id: str | None
+    input_ids: frozenset[str]
+
+    def includes(
+        self, run: dict[str, Any], first: ContextMessage, started: datetime | None
+    ) -> bool:
+        if (run.get("workspace_id") or "default") != (self.workspace_id or "default"):
+            return False
+        ended = _parse_run_iso(str(run.get("ended_at") or "")) or started
+        if started is None or ended is None or max(started, ended) > self.snapshot_at:
+            return False
+        if first.role != "user":
+            return False
+        origin = (first.metadata or {}).get("run_origin")
+        if origin is not None:
+            return origin in ("user_input", "proactive_join")
+        # Older ledgers lack origin. Match their rendered input header to an actual
+        # direct group message. User-authored text in a rendered envelope is indented.
+        return any(
+            match in self.input_ids
+            for match in _GROUP_INPUT_MESSAGE_ID.findall(first.content)
+        )
+
+
 class TranscriptProjector:
     """Project persisted run transcripts back into provider-ready history."""
 
@@ -367,6 +387,7 @@ class TranscriptProjector:
         since: datetime | None = None,
         events: list[tuple[datetime, ContextMessage]] | None = None,
         include_timestamps: bool = False,
+        group_window: GroupReplayWindow | None = None,
     ) -> list[ContextMessage]:
         """Return replayed history for ``session_id``, oldest-first.
 
@@ -377,34 +398,26 @@ class TranscriptProjector:
         boundary are skipped — used by the group dialogue-continuity gate
         (issue #37) so a stale conversation segment is not replayed.
         """
-        runs = await self._store.list_recent_transcripts(session_id, limit=limit)
+        if limit <= 0:
+            return []
+        fetch_limit = max(20, limit) if group_window else limit
+        runs = await self._store.list_recent_transcripts(session_id, limit=fetch_limit)
         if not runs:
             return []
         tool_capable = bool(capabilities is not None and capabilities.tool_calling)
         blocks: list[tuple[datetime, list[ContextMessage]]] = []
-        for run in runs:
-            if since is not None and _run_started_before(run, since):
-                continue
-            run_id = str(run.get("run_id") or "")
-            messages = self._parse_run(run)
-            if not messages:
-                continue
-            repaired = repair_pairs(messages, tool_output_cap=self._tool_output_cap)
-            if tool_capable:
-                projected = [_tag_source(message, run_id) for message in repaired]
-            else:
-                projected = []
-                for group in tool_transcript_groups(repaired):
-                    if has_assistant_tool_calls(group[0]):
-                        projected.append(_summarize_tool_group(group, run_id))
-                    else:
-                        projected.extend(
-                            _tag_source(message, run_id) for message in group
-                        )
-            started = _parse_run_iso(str(run.get("started_at") or ""))
-            blocks.append((started or datetime.min.replace(tzinfo=UTC), projected))
+        for run in reversed(runs) if group_window else runs:
+            block = self._project_run(
+                run, since=since, tool_capable=tool_capable, group_window=group_window
+            )
+            if block is not None:
+                blocks.append(block)
+            if group_window and len(blocks) == limit:
+                break
         if not blocks:
             return []
+        if group_window:
+            blocks.reverse()
         # Merge external events between complete runs, never inside tool pairs.
         blocks.extend(
             (created_at, [message])
@@ -428,6 +441,35 @@ class TranscriptProjector:
             ]
         return [message for _, block in blocks for message in block]
 
+    def _project_run(
+        self,
+        run: dict[str, Any],
+        *,
+        since: datetime | None,
+        tool_capable: bool,
+        group_window: GroupReplayWindow | None,
+    ) -> tuple[datetime, list[ContextMessage]] | None:
+        started = _parse_run_iso(str(run.get("started_at") or ""))
+        if since is not None and started is not None and started < since:
+            return None
+        messages = self._parse_run(run)
+        if not messages or (
+            group_window and not group_window.includes(run, messages[0], started)
+        ):
+            return None
+        run_id = str(run.get("run_id") or "")
+        repaired = repair_pairs(messages, tool_output_cap=self._tool_output_cap)
+        projected = []
+        for group in tool_transcript_groups(repaired):
+            is_exchange = has_assistant_tool_calls(group[0])
+            if group_window and not is_exchange:
+                continue
+            if is_exchange and not tool_capable:
+                projected.append(_summarize_tool_group(group, run_id))
+            else:
+                projected.extend(_tag_source(message, run_id) for message in group)
+        return started or datetime.min.replace(tzinfo=UTC), projected
+
     @staticmethod
     def _parse_run(run: dict[str, Any]) -> list[ContextMessage]:
         raw = run.get("transcript_json")
@@ -447,6 +489,7 @@ class TranscriptProjector:
 
 
 __all__ = [
+    "GroupReplayWindow",
     "TRANSCRIPT_TOOL_OUTPUT_MAX_CHARS",
     "TranscriptProjector",
     "message_from_dict",

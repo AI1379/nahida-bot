@@ -648,6 +648,7 @@ class AgentLoop:
                 source="user_input",
                 content=request.user_message,
                 parts=list(request.user_parts or []),
+                metadata={"run_origin": request.origin} if request.origin else None,
             )
         ]
         logger.debug(

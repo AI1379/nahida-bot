@@ -425,6 +425,8 @@ motion_planner:
 | `memory_dreaming_recent_turn_limit` | `int` | `40` | 单个会话最多读取的最近 turns 数 |
 | `memory_dreaming_model` | `str` | `""` | dreaming 模型 spec；空则默认找 `memory` tag，失败后使用会话模型 |
 
+整理器从每个会话的处理位置按顺序读取原始消息。遇到明确的输入内容拒绝（如 MiniMax 1026），会把该批消息的 ID 保存为待审核的 `dream_batch`，并在同一事务中推进处理位置。单条消息超出输入预算时，只登记这一条。原文可按 ID 查询。网络超时、限流或模型返回无效数据时保留处理位置，下一次重试。
+
 ---
 
 ## Processes（附属进程监管）
@@ -521,15 +523,22 @@ processes:
 
 在 `memory` 键下配置长期记忆检索和 embedding。默认保持 FTS-only，不会调用 embedding API。
 
+长期记忆默认由 Agent 通过 `memory_read` / `memory_get` 主动召回；dreaming 继续整理记忆。
+称呼偏好可用 `memory_read(preference_key="address")` 按人物精确读取。
+已形成条目不会被 dreaming 或 Agent 自动归档；订正追加新条目并保留旧版本，归档只在管理面操作。
+原始历史继续使用 `search_chat_history` / `read_chat_history`，不混入长期记忆搜索；本轮不增加原文滚动删除。
+详情见[持久记忆与工具召回](../design/persistent-tool-memory.md)。
+
 | 键 | 类型 | 默认值 | 说明 |
 |----|------|--------|------|
 | `enabled` | `bool` | `true` | 是否启用 memory 子系统配置 |
+| `retrieval.automatic_recall_enabled` | `bool` | `false` | 是否恢复自动长期记忆注入；同时控制被动社交上下文读取记忆。默认仅工具召回，dreaming 不受影响 |
 | `retrieval.fts_enabled` | `bool` | `true` | 是否允许使用 SQLite FTS/BM25 检索长期记忆 |
 | `retrieval.vector_enabled` | `bool` | `false` | 是否启用向量召回；需要 `embedding.enabled=true` |
 | `retrieval.hybrid_enabled` | `bool` | `true` | FTS 和 vector 同时可用时是否使用 RRF hybrid fusion |
 | `retrieval.vector_backend` | `str` | `"json"` | 向量后端：`json`、`sqlite-vec`、`none` |
-| `retrieval.max_injected_items` | `int` | `5` | 单轮最多注入的长期记忆条数 |
-| `retrieval.max_injected_chars` | `int` | `4000` | 单轮长期记忆注入字符预算 |
+| `retrieval.max_injected_items` | `int` | `5` | 开启自动召回时，单轮最多注入的长期记忆条数 |
+| `retrieval.max_injected_chars` | `int` | `4000` | 开启自动召回时，单轮长期记忆注入字符预算 |
 | `embedding.enabled` | `bool` | `false` | 是否启用长期记忆 embedding |
 | `embedding.model` | `str` | `""` | embedding 模型 spec；空则默认找 `embedding` tag |
 | `embedding.dimensions` | `int` | `0` | embedding 维度；`sqlite-vec` 后端必须填写 |
@@ -594,12 +603,14 @@ router:
 |----|------|--------|------|
 | `enabled` | `bool` | `true` | 是否启用群聊观察上下文注入 |
 | `max_messages` | `int` | `20` | 时间线最多自动带入的近期背景消息数 |
-| `ttl_seconds` | `int` | `900` | 自动背景消息的有效期（秒）。0 关闭有效期限制 |
+| `ttl_seconds` | `int` | `900` | 群聊旁听消息的有效期（秒）。0 关闭有效期限制 |
 | `max_chars` | `int` | `4000` | 背景字符预算，优先保留最新消息 |
-| `topic_gap_seconds` | `int` | `300` | 群消息静默超过此值时开始新的自动上下文话题窗口。0 关闭 |
+| `topic_gap_seconds` | `int` | `300` | 群消息静默超过此值时开始新的旁听窗口。0 关闭 |
 | `continuity_gap_seconds` | `int` | `1800` | 旧会话回放路径的群聊对话间隔（秒）。群聊时间线按 `topic_gap_seconds` 切分 |
 
 本轮请求和当前会话内解析出的显式引用可跨过自动背景窗口。引用最多追溯三层、检查八条目标消息。现有描述会随图片引用呈现。模型支持视觉且当前输入仍有图片额度可用时，引用可带入最多两张本地缓存图。`description_only` 模式使用图片描述。
+
+时间线从同一会话单独选取最近的直接对话，最多 8 条，与旁听消息共享条数和字符预算。开启 `agent_runtime.transcript_replay_enabled` 时，最近 4 次执行中的工具调用及其结果可以跨话题回放。当前轮和显式引用仍有优先级，清空历史会同时截断两条读取路径。
 
 `read_chat_history` 按消息时间展示返回的群聊片段，并合并同一平台消息 ID 的重复记录。历史查询的取样范围和分页继续按入库记录计算。
 

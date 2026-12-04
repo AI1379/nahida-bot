@@ -147,18 +147,18 @@ async def test_memory_adapter_cascades_identity_scopes_in_priority_order() -> No
         "mem_chat",
         "mem_global",
     ]
-    # Each scope searched once, in order, each with the remaining budget.
-    assert store.calls == [
-        ("Python", "person", "owner", 10),
-        ("Python", "account", "milky:user:10001", 9),
-        ("Python", "chat", "milky:private:10001", 8),
-        ("Python", "global", "__global__", 7),
+    assert [call[:3] for call in store.calls] == [
+        ("Python", "person", "owner"),
+        ("Python", "account", "milky:user:10001"),
+        ("Python", "chat", "milky:private:10001"),
+        ("Python", "global", "__global__"),
     ]
+    assert all(call[3] >= 10 for call in store.calls)
 
 
 @pytest.mark.asyncio
-async def test_memory_adapter_cascade_budget_fill_stops_early() -> None:
-    """An earlier scope filling the budget skips later scopes entirely."""
+async def test_memory_adapter_collects_later_scopes_before_truncating() -> None:
+    """A small final budget still searches every authorized scope."""
     store = _MemoryStore()
     adapter = MemoryStoreRetrievalAdapter(memory_store=store)
 
@@ -175,9 +175,8 @@ async def test_memory_adapter_cascade_budget_fill_stops_early() -> None:
         )
     )
 
-    # Person scope fills the 1-item budget; account/chat are never searched.
     assert [result.result_id for result in results] == ["mem_person"]
-    assert store.calls == [("Python", "person", "owner", 1)]
+    assert [call[1] for call in store.calls] == ["person", "account", "chat"]
 
 
 @pytest.mark.asyncio
@@ -226,9 +225,9 @@ async def test_memory_adapter_cascades_chat_then_global() -> None:
 
     assert [result.result_id for result in results] == ["mem_chat", "mem_global"]
     assert [result.metadata["scope_type"] for result in results] == ["chat", "global"]
-    assert store.calls == [
-        ("Python", "chat", "milky:private:10001", 2),
-        ("Python", "global", "__global__", 1),
+    assert [call[:3] for call in store.calls] == [
+        ("Python", "chat", "milky:private:10001"),
+        ("Python", "global", "__global__"),
     ]
 
 
@@ -270,7 +269,7 @@ async def test_memory_adapter_degrades_hybrid_to_fts() -> None:
     # and reports the mode it actually executed on every result.
     assert [result.result_id for result in results] == ["mem_global"]
     assert all(result.mode == "fts" for result in results)
-    assert store.calls == [("Python", "global", "__global__", 2)]
+    assert [call[:3] for call in store.calls] == [("Python", "global", "__global__")]
 
 
 async def _ready_vector() -> tuple[Any, None]:
@@ -293,7 +292,7 @@ async def test_memory_adapter_filters_results_below_min_score() -> None:
     )
 
     assert results == []
-    assert store.calls == [("Python", "global", "__global__", 2)]
+    assert [call[:3] for call in store.calls] == [("Python", "global", "__global__")]
 
 
 @pytest.mark.asyncio

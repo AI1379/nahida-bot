@@ -11,7 +11,11 @@ from typing import Any
 
 import structlog
 
-from nahida_bot.agent.memory.models import ConversationTurn, MemoryRecord
+from nahida_bot.agent.memory.models import (
+    GROUP_DIALOGUE_SOURCES,
+    ConversationTurn,
+    MemoryRecord,
+)
 from nahida_bot.core.message_context import (
     context_from_inbound,
     message_context_from_metadata,
@@ -41,6 +45,8 @@ GROUP_TIMELINE_INSTRUCTION = (
 )
 _MAX_QUOTE_DEPTH = 3
 _MAX_QUOTE_TARGETS = 8
+# Keep a small amount of direct interaction even across ambient topic changes.
+GROUP_CONTINUITY_RUNS = 4
 
 
 @dataclass(slots=True, frozen=True)
@@ -94,6 +100,7 @@ class _Entry:
     attachments: tuple[InboundAttachment, ...] = ()
     observed_only: bool = False
     media_metadata: dict[str, Any] | None = None
+    dialogue: bool = False
 
     @property
     def is_input(self) -> bool:
@@ -305,6 +312,8 @@ def _from_record(
         "bot_message" if turn.role == "assistant" else "group_message",
         observed_only=metadata.get("observed_only") is True,
         media_metadata=metadata if metadata.get("attachments") else None,
+        dialogue=turn.source in GROUP_DIALOGUE_SOURCES
+        and not metadata.get("observed_only"),
     )
 
 
@@ -423,37 +432,71 @@ def order_group_history(
     return [(record, order[0]) for order, record in rows]
 
 
-def _render_window(
-    entries: list[_Entry], quotes: dict[str, int], window: TimelineWindow
-) -> tuple[TimelineLine, ...]:
-    selected = {
-        index: entry.render() for index, entry in enumerate(entries) if entry.is_input
-    }
+def _reserve_dialogue(
+    entries: list[_Entry], pinned: dict[int, TimelineLine], budget: int, limit: int
+) -> dict[int, TimelineLine]:
+    """Reserve room for public requests/replies even when bystanders fill the topic window."""
+    lines: dict[int, TimelineLine] = {}
+    for index in range(len(entries) - 1, -1, -1):
+        if len(lines) >= limit or budget <= 2:
+            break
+        entry = entries[index]
+        if index in pinned or not entry.dialogue:
+            continue
+        line = entry.render(min(1000, budget - 2))
+        size = len(line.text) + 2
+        if size <= budget:
+            lines[index] = line
+            budget -= size
+    return lines
+
+
+def _quoted_lines(
+    entries: list[_Entry], quotes: dict[str, int], budget: int
+) -> dict[int, TimelineLine]:
     pinned = [
         (index, entry)
         for index, entry in enumerate(entries)
         if not entry.is_input and entry.context.message_id in quotes
     ]
-    remaining = window.max_chars
-    if pinned:
-        quote_remaining = window.max_chars // 2
-        quote_budget = min(1000, quote_remaining // len(pinned))
-        for index, entry in sorted(
-            pinned, key=lambda item: quotes[item[1].context.message_id]
-        ):
-            line = entry.render(quote_budget)
-            size = len(line.text) + 2
-            # Keep direct references even with a tiny budget. Ancestors share
-            # the half reserved for quotes so recent group context can survive.
-            if quotes[entry.context.message_id] > 1 and size > quote_remaining:
-                continue
-            selected[index] = replace(
-                line,
-                quote_depth=quotes[entry.context.message_id],
-                media_metadata=entry.media_metadata,
-            )
-            remaining -= size
-            quote_remaining -= size
+    if not pinned:
+        return {}
+    lines = {}
+    per_quote = min(1000, budget // len(pinned))
+    for index, entry in sorted(
+        pinned, key=lambda item: quotes[item[1].context.message_id]
+    ):
+        depth = quotes[entry.context.message_id]
+        line = entry.render(per_quote)
+        size = len(line.text) + 2
+        # Keep direct references even with a tiny budget.
+        if depth > 1 and size > budget:
+            continue
+        lines[index] = replace(
+            line, quote_depth=depth, media_metadata=entry.media_metadata
+        )
+        budget -= size
+    return lines
+
+
+def _render_window(
+    entries: list[_Entry], quotes: dict[str, int], window: TimelineWindow
+) -> tuple[TimelineLine, ...]:
+    selected = _quoted_lines(entries, quotes, window.max_chars // 2)
+    remaining = window.max_chars - sum(len(line.text) + 2 for line in selected.values())
+    selected.update(
+        (i, entry.render()) for i, entry in enumerate(entries) if entry.is_input
+    )
+
+    dialogue = _reserve_dialogue(
+        entries,
+        selected,
+        remaining // 2,
+        min(window.max_messages, GROUP_CONTINUITY_RUNS * 2),
+    )
+    selected.update(dialogue)
+    remaining -= sum(len(line.text) + 2 for line in dialogue.values())
+    count = len(dialogue)
 
     ttl = (
         window.snapshot_at - timedelta(seconds=window.ttl_seconds)
@@ -461,7 +504,6 @@ def _render_window(
         else None
     )
     previous_time = window.snapshot_at
-    count = 0
     for index in range(len(entries) - 1, -1, -1):
         entry = entries[index]
         if ttl is not None and entry.time < ttl:
@@ -472,7 +514,11 @@ def _render_window(
         ):
             break
         previous_time = entry.time
-        if index in selected:
+        if index in dialogue:
+            # Give recent dialogue the same full-size rendering as other nearby lines.
+            remaining += len(dialogue[index].text) + 2
+            count -= 1
+        elif index in selected:
             continue
         if count >= window.max_messages or remaining <= 0:
             break

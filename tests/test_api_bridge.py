@@ -610,7 +610,7 @@ async def test_workspace_and_memory_methods_delegate_to_runtime(
     assert updated[0].key == "mem_2"
     assert updated[0].content == "updated value"
     assert updated[0].metadata["kind"] == "fact"
-    assert await api.memory_archive(replacement_id) is True
+    assert await api.memory_archive(replacement_id) is False
     assert await api.memory_archive(replacement_id) is False
     assert await api.clear_session("s1") == 3
 

@@ -8,6 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from nahida_bot.agent.memory.models import (
+    GROUP_DIALOGUE_SOURCES,
     ConversationTurn,
     MemoryCandidate,
     MemoryChanges,
@@ -205,6 +206,14 @@ class SQLiteMemoryStore(MemoryStore):
         row = await SQLiteMemoryInspection(self._engine).item(item_id)
         return _row_to_item(row) if row else None
 
+    async def related_items(self, item_ids: list[str]) -> list[MemoryItem]:
+        return [
+            _row_to_item(row) for row in await self._repo.related_memory_items(item_ids)
+        ]
+
+    async def get_memory_revision(self) -> int:
+        return await self._repo.get_memory_revision()
+
     async def list_category_items(
         self,
         query: str,
@@ -325,6 +334,17 @@ class SQLiteMemoryStore(MemoryStore):
         turn_ids = [row["id"] for row in rows]
         kw_map = await self._repo.get_keywords_for_turns(turn_ids)
         return [_row_to_record(row, keywords=kw_map.get(row["id"], [])) for row in rows]
+
+    async def get_recent_group_history(
+        self, session_id: str, *, limit: int, dialogue_limit: int
+    ) -> list[MemoryRecord]:
+        rows = await self._repo.get_recent_group_turns(
+            session_id,
+            limit=limit,
+            dialogue_limit=dialogue_limit,
+            sources=GROUP_DIALOGUE_SOURCES,
+        )
+        return [_row_to_record(row) for row in rows]
 
     async def search_turns(
         self,
@@ -883,8 +903,6 @@ class SQLiteMemoryStore(MemoryStore):
             hits = await vector_index.search(
                 query_embedding, limit=max(limit * 3, limit)
             )
-            if not hits:
-                return []
             score_by_id = {hit.item_id: hit.score for hit in hits}
             rows = await self._repo.get_memory_items_by_ids(
                 [hit.item_id for hit in hits]
@@ -898,7 +916,10 @@ class SQLiteMemoryStore(MemoryStore):
                 if row.get("scope_type") == scope_type
                 and row.get("scope_id") == scope_id
             ]
-            return items[:limit]
+            if len(items) >= limit:
+                return items[:limit]
+            # A small authorized scope may be absent from the global KNN pool.
+            # Fall back to scoped stored vectors rather than returning a false miss.
 
         rows = await self._repo.list_memory_embeddings(
             provider_id=embedded[0].provider_id,

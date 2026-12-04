@@ -36,6 +36,11 @@ _VALID_SCOPE_TYPES = frozenset({"chat", "person", "account"})
 _READ_PARAMETERS: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "preference_key": {
+            "type": "string",
+            "enum": ["address"],
+            "description": "Use address to look up preferred and avoided names for the current person (or subject_account_key) exactly, without semantic ranking.",
+        },
         "subject_account_key": {
             "type": "string",
             "description": "Optional exact channel:user:id when browsing a particular person's impressions or relationships. Does not expand visibility.",
@@ -61,6 +66,18 @@ _READ_PARAMETERS: dict[str, Any] = {
 _WRITE_PARAMETERS: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "preference_key": {"type": "string", "enum": ["address"]},
+        "preferred_name": {"type": "string", "maxLength": 40},
+        "avoided_names": {
+            "type": "array",
+            "items": {"type": "string", "maxLength": 40},
+            "maxItems": 10,
+        },
+        "address_scope": {
+            "type": "string",
+            "enum": ["chat", "person"],
+            "description": "Default chat: this name applies only here. Person applies across otherwise visible contexts. Requires that person's own evidence.",
+        },
         "subject": {
             "type": "string",
             "enum": [
@@ -141,6 +158,13 @@ _WRITE_PARAMETERS: dict[str, Any] = {
 }
 
 _UPDATE_PROPERTIES: dict[str, Any] = {
+    "preferred_name": {"type": "string", "maxLength": 40},
+    "avoided_names": {
+        "type": "array",
+        "items": {"type": "string", "maxLength": 40},
+        "maxItems": 10,
+    },
+    "address_scope": {"type": "string", "enum": ["chat", "person"]},
     "item_id": {"type": "string"},
     "content": {"type": "string"},
     "title": {"type": "string"},
@@ -192,6 +216,9 @@ class _MemoryUpdateRequest:
     target_scope_id: str = ""
     sensitivity: str = ""
     portable: bool | None = None
+    preferred_name: str | None = None
+    avoided_names: list[str] | None = None
+    address_scope: str = ""
 
     @classmethod
     def from_arguments(cls, arguments: dict[str, Any]) -> _MemoryUpdateRequest:
@@ -206,6 +233,9 @@ class _MemoryUpdateRequest:
             target_scope_id=str(arguments.get("target_scope_id", "")),
             sensitivity=str(arguments.get("sensitivity", "")),
             portable=arguments.get("portable"),
+            preferred_name=arguments.get("preferred_name"),
+            avoided_names=arguments.get("avoided_names"),
+            address_scope=str(arguments.get("address_scope", "")),
         )
 
 
@@ -221,11 +251,13 @@ class MemoryTools:
             PluginToolDefinition(
                 name="memory_read",
                 description=(
-                    "Search structured durable memory visible to the current chat, "
-                    "plus compatible workspace Markdown notes. Use this before "
-                    "relying on remembered facts that are not already in context. "
+                    "Recall durable memory visible to the current chat using keyword "
+                    "and configured semantic search. Call this when prior preferences, "
+                    "names, shared experiences or decisions matter. Use this before "
+                    "relying on older recalled facts: names, preferences and decisions "
+                    "may have newer versions even when an earlier answer is in context. "
                     "Returned structured entries include item ids for memory_update "
-                    "or memory_archive."
+                    "or memory_get."
                 ),
                 parameters=_READ_PARAMETERS,
                 handler=self.read,
@@ -245,14 +277,24 @@ class MemoryTools:
             ),
             self._update_definition(),
             PluginToolDefinition(
-                name="memory_archive",
-                description=(
-                    "Archive a visible structured memory item only when it is "
-                    "obsolete, wrong, duplicated, or explicitly revoked. Read the "
-                    "item first and pass its item id."
-                ),
-                parameters=_ARCHIVE_PARAMETERS,
-                handler=self.archive,
+                name="memory_get",
+                description="Read remembered item IDs and their visible related, conflicting or newer entries. Old versions remain readable. Links never grant access to private memories.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "item_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 1,
+                            "maxItems": 20,
+                        },
+                        "include_related": {"type": "boolean"},
+                    },
+                    "required": ["item_ids"],
+                    "additionalProperties": False,
+                },
+                handler=self.get,
+                parallel_safe=True,
             ),
         )
 
@@ -261,7 +303,8 @@ class MemoryTools:
         description = (
             "Replace a visible structured memory item when its content or scope is "
             "outdated or incorrect. This creates a replacement with provenance and "
-            "archives the old item. Changing audience to 'global' requires the "
+            "keeps the old item readable. Only an operator can archive memory. "
+            "Changing audience to 'global' requires the "
             "sensitivity to be 'public'. Do not use merely to rephrase correct memory."
         )
         properties = dict(_UPDATE_PROPERTIES)
@@ -269,7 +312,7 @@ class MemoryTools:
             description = (
                 "Replace a visible structured memory item when its content or scope "
                 "is outdated or incorrect. This creates a replacement with provenance "
-                "and archives the old item. Changing audience to 'global' requires "
+                "and keeps the old item readable. Changing audience to 'global' requires "
                 "the sensitivity to be 'public'. You may also reassign an item to any "
                 "person, account, or chat scope via "
                 "target_scope_type+target_scope_id. Do not use merely to rephrase "
@@ -312,14 +355,21 @@ class MemoryTools:
         max_length: int = 10000,
         category: str = "",
         subject_account_key: str = "",
+        preference_key: str = "",
     ) -> str:
         """Read attributed durable memory through the shared retrieval policy."""
         _logger.debug("tool.memory_read", query=query)
         if subject_account_key and not category:
             category = "person"
+        if preference_key == "address":
+            category = "person"
         structured = (
             await self._api.memory_browse(
-                category, query, limit=20, account_key=subject_account_key
+                category,
+                query,
+                limit=20,
+                account_key=subject_account_key,
+                **({"preference_key": preference_key} if preference_key else {}),
             )
             if category
             else await self._api.memory_search(query, limit=20)
@@ -329,6 +379,11 @@ class MemoryTools:
 
         return format_memory_items(
             [item_from_ref(item) for item in structured], max_chars=max_chars
+        )
+
+    async def get(self, item_ids: list[str], include_related: bool = True) -> str:
+        return self.format_refs(
+            await self._api.memory_get(item_ids[:20], include_related=include_related)
         )
 
     async def write(
@@ -343,8 +398,18 @@ class MemoryTools:
         subject_account_key: str = "",
         evidence_turn_ids: list[int] | None = None,
         relationship_accounts: list[str] | None = None,
+        preference_key: str = "",
+        preferred_name: str = "",
+        avoided_names: list[str] | None = None,
+        address_scope: str = "chat",
     ) -> str:
         """Create one durable-memory item after policy validation."""
+        if (
+            preference_key == "address"
+            and subject == "unknown"
+            and not subject_account_key
+        ):
+            subject = "current_sender"
         _logger.debug(
             "tool.memory_write",
             kind=kind,
@@ -377,6 +442,16 @@ class MemoryTools:
                     "subject_account_key": subject_account_key,
                     "evidence_turn_ids": evidence_turn_ids,
                     "relationship_accounts": relationship_accounts,
+                    **(
+                        {
+                            "preference_key": preference_key,
+                            "preferred_name": preferred_name,
+                            "avoided_names": avoided_names or [],
+                            "address_scope": address_scope,
+                        }
+                        if preference_key
+                        else {}
+                    ),
                 },
             )
         except Exception as exc:
@@ -409,7 +484,7 @@ class MemoryTools:
             return (
                 "Error: memory item is missing, inaccessible, or could not be updated."
             )
-        return f"Memory updated: {request.item_id} -> {replacement_id}"
+        return f"Memory amendment stored: {replacement_id}; original {request.item_id} preserved. Use memory_get to inspect update/conflict links."
 
     @staticmethod
     def _validate_update(request: _MemoryUpdateRequest) -> str | None:
@@ -452,6 +527,12 @@ class MemoryTools:
             metadata["sensitivity"] = request.sensitivity
         if request.portable is not None:
             metadata["portable"] = request.portable
+        if request.preferred_name is not None:
+            metadata["preferred_name"] = request.preferred_name
+        if request.avoided_names is not None:
+            metadata["avoided_names"] = request.avoided_names
+        if request.address_scope:
+            metadata["address_scope"] = request.address_scope
         return metadata
 
     async def archive(self, item_id: str, reason: str) -> str:

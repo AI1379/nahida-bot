@@ -273,6 +273,7 @@ class MemoryRetrievalConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="allow")
 
+    automatic_recall_enabled: bool = False
     fts_enabled: bool = True
     vector_enabled: bool = False
     hybrid_enabled: bool = True

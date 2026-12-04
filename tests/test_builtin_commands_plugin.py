@@ -298,7 +298,7 @@ async def test_on_load_registers_commands_and_workspace_tools() -> None:
         "memory_read",
         "memory_write",
         "memory_update",
-        "memory_archive",
+        "memory_get",
         "read_chat_history",
         "search_chat_history",
         "find_chat",
@@ -316,6 +316,8 @@ async def test_on_load_registers_commands_and_workspace_tools() -> None:
         "desktop_screenshot_send",
         "desktop_input",
     } <= set(api.tools)
+    assert "memory_archive" not in api.tools
+    assert "recall_cross_chat" not in api.tools
     assert "desktop_pomodoro" not in api.tools
     assert api.tools["workspace_read"]["parameters"]["required"] == ["path"]
     assert api.tools["workspace_write"]["parameters"]["required"] == [
@@ -348,7 +350,6 @@ async def test_on_load_registers_commands_and_workspace_tools() -> None:
         "read_chat_history",
         "search_chat_history",
         "find_chat",
-        "recall_cross_chat",
     }:
         assert api.tools[tool_name]["scope"] == "chat_domain"
         assert api.tools[tool_name]["requires_admin"] is False

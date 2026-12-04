@@ -144,7 +144,9 @@ Rules:
 - Never infer Person links or treat matching display names as identity. Preserve uncertainty and distinguish reports about others from their own statements.
 - Content that reached this conversation via knowledge-base recall (auto-recalled snippets or kb_search/context_read results, including dream-promoted nodes) is existing knowledge, not new evidence: never create a memory entry that merely restates it.
 - Prefer the language and terminology the user normally uses in the conversation.
-- Archive an existing memory only when the new conversation clearly makes it obsolete or contradictory.
+- Formed memories are permanent. Never delete or archive them. Keep archive empty.
+- Correct a memory by adding a new item with supersedes_item_id; the old item remains readable. Use related_item_ids or conflicts_with_item_ids (at most five each) only for meaningful links to supplied existing items. Superseding requires the same subject and supporting new evidence.
+- Preserve address preferences explicitly: preference_key="address", preferred_name, avoided_names, address_scope="chat" or "person". Only the person's own user statements can establish their preference. Group-local names use chat scope and portable=false. A reported nickname is not a confirmed address preference.
 - Audience is independent from kind. Use "current" unless the item is intentionally applicable across every chat and user of this bot.
 - "global" is exceptional: only public bot/environment self-knowledge or cross-chat bot-wide decisions, procedures, or warnings qualify. Personal information, project/session state, cron-specific instructions, and every summary must use "current".
 - A group-local nickname for the current sender is a contextual alias: set relation="alias", subject to the identified account, alias to the nickname, and portable=false. Do not infer aliases for third parties or use an alias as proof that two accounts are the same Person.
@@ -164,16 +166,17 @@ Schema:
       "subject": {"kind": "bot|environment|account|chat|relationship|unknown", "id": "verified ID or empty", "members": []},
       "evidence_turn_ids": [1],
       "alias": "group-local nickname or omit",
+      "preference_key": "",
+      "preferred_name": "",
+      "avoided_names": [],
+      "address_scope": "chat",
+      "supersedes_item_id": "existing item ID or omit",
+      "related_item_ids": [],
+      "conflicts_with_item_ids": [],
       "portable": true
     }
   ],
-  "archive": [
-    {
-      "item_id": "existing memory id",
-      "reason": "why this should be archived",
-      "evidence_turn_ids": [2]
-    }
-  ]
+  "archive": []
 }
 """
 
@@ -567,6 +570,7 @@ class MemoryConsolidator:
                 session_id=session_id,
                 workspace_id=workspace_id,
                 records=records,
+                existing_items=existing,
             )
         existing_by_id = {item.item_id: item for item in existing}
         for archive in archives:
@@ -589,7 +593,6 @@ class MemoryConsolidator:
                     )
                 except ValueError:
                     continue
-            changes.archives.append(archive.item_id)
             from nahida_bot.agent.memory.models import MemoryCandidate
 
             changes.candidates.append(
@@ -600,11 +603,12 @@ class MemoryConsolidator:
                     kind="archive",
                     title=f"Archive {old.item_id}",
                     content=archive.reason,
-                    status="auto_applied",
+                    status="pending",
                     evidence={
                         "item_id": old.item_id,
                         "evidence_turn_ids": archive.evidence_turn_ids,
                     },
+                    metadata={"rejection_reason": "operator_only_archive"},
                 )
             )
         return changes
@@ -620,6 +624,7 @@ class MemoryConsolidator:
         session_id: str,
         workspace_id: str | None,
         records: list[MemoryRecord] | None,
+        existing_items: list[Any],
     ) -> None:
         from nahida_bot.agent.memory.attribution import (
             EvidenceRef,
@@ -736,21 +741,101 @@ class MemoryConsolidator:
                     "sensitivity": sensitivity,
                 },
             )
-        except ValueError:
+        except ValueError as exc:
+            changes.candidates.append(
+                MemoryCandidate(
+                    candidate_id=candidate_id,
+                    scope_type=scope_type,
+                    scope_id=scope_id,
+                    kind=memory.kind,
+                    title=memory.title,
+                    content=memory.content,
+                    confidence=memory.confidence,
+                    evidence=memory.evidence,
+                    metadata={
+                        **metadata,
+                        "rejection_reason": str(exc),
+                        "batch_turn_ids": [record.turn_id for record in records or []],
+                    },
+                )
+            )
             return
         item = replace(item, sensitivity_source=sensitivity_source)
+        from nahida_bot.agent.memory.relations import item_links, can_supersede
+
+        existing_by_id = {old.item_id: old for old in existing_items}
+        safe_links = {}
+        for relation, ids in item_links(item.metadata).items():
+            safe_links[relation] = [
+                identifier
+                for identifier in ids
+                if identifier in existing_by_id
+                and (
+                    relation != "supersedes"
+                    or can_supersede(existing_by_id[identifier], item)
+                )
+            ]
+        clean_metadata = {**item.metadata}
+        clean_metadata.pop("replaces_item_id", None)
+        clean_metadata["related_item_ids"] = safe_links.get("related_to", [])
+        clean_metadata["conflicts_with_item_ids"] = safe_links.get("conflicts_with", [])
+        for previous in item_links(item.metadata).get("supersedes", []):
+            if previous in existing_by_id and previous not in safe_links.get(
+                "supersedes", []
+            ):
+                clean_metadata["conflicts_with_item_ids"] = list(
+                    dict.fromkeys(
+                        [*clean_metadata["conflicts_with_item_ids"], previous]
+                    )
+                )[:5]
+        if safe_links.get("supersedes"):
+            clean_metadata["replaces_item_id"] = safe_links["supersedes"][0]
+        item = replace(item, metadata=clean_metadata)
         duplicates = await self._memory.search_items(
             item.content,
             scope_type=item.scope_type,
             scope_id=item.scope_id,
             limit=10,
         )
-        if any(
-            _normalize_for_dedupe(other.content) == _normalize_for_dedupe(item.content)
-            and item_subject(other) == item_subject(item)
-            for other in [*duplicates, *changes.additions]
-        ):
-            return
+        duplicate = next(
+            (
+                other
+                for other in [*duplicates, *changes.additions]
+                if _normalize_for_dedupe(other.content)
+                == _normalize_for_dedupe(item.content)
+                and item_subject(other) == item_subject(item)
+            ),
+            None,
+        )
+        if duplicate is not None:
+            from nahida_bot.agent.memory.attribution import MemoryAttribution
+
+            before = MemoryAttribution.parse(duplicate.metadata)
+            after = MemoryAttribution.parse(item.metadata)
+            new_evidence = [ref for ref in after.evidence if ref not in before.evidence]
+            if not new_evidence or duplicate in changes.additions:
+                return
+            combined = MemoryAttribution(
+                after.subject, (*before.evidence, *new_evidence)
+            )
+            from nahida_bot.agent.memory.assessment import assess_write
+
+            assessment = {
+                **item.metadata,
+                "source": "consolidation",
+                "confidence": max(item.confidence, duplicate.confidence),
+            }
+            confidence = assess_write(assessment, combined, item.kind)
+            item = replace(
+                item,
+                confidence=confidence,
+                metadata={
+                    **assessment,
+                    "replaces_item_id": duplicate.item_id,
+                    "attribution": combined.to_dict(),
+                    "evidence_count": len(combined.evidence),
+                },
+            )
         changes.additions.append(item)
         changes.candidates.append(
             MemoryCandidate(
@@ -934,6 +1019,20 @@ def parse_memory_dream(raw: str) -> MemoryDream:
                 "evidence_turn_ids": raw_item.get("evidence_turn_ids", []),
                 "subject": raw_item.get("subject", {}),
             }
+            if isinstance(raw_item.get("supersedes_item_id"), str):
+                metadata["replaces_item_id"] = raw_item["supersedes_item_id"]
+            for field in ("related_item_ids", "conflicts_with_item_ids"):
+                if isinstance(raw_item.get(field), list):
+                    metadata[field] = [
+                        v for v in raw_item[field] if isinstance(v, str)
+                    ][:5]
+            if raw_item.get("preference_key") == "address":
+                metadata.update(
+                    preference_key="address",
+                    preferred_name=raw_item.get("preferred_name", ""),
+                    avoided_names=raw_item.get("avoided_names", []),
+                    address_scope=raw_item.get("address_scope", "chat"),
+                )
             relation = str(raw_item.get("relation", "") or "").strip().casefold()
             subject = str(raw_item.get("subject", "") or "").strip().casefold()
             alias = _clean_candidate_content(str(raw_item.get("alias", "") or ""))

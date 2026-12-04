@@ -892,7 +892,9 @@ async def test_memory_service_updates_and_archives_only_visible_items(
     )
 
     assert replacement_id is not None
-    assert await memory_store.get_items_by_ids([old_id]) == []
+    assert (await memory_store.get_items_by_ids([old_id]))[
+        0
+    ].content == "User prefers verbose answers."
     replacements = await memory_store.get_items_by_ids([replacement_id])
     assert replacements[0].scope_type == "chat"
     assert replacements[0].scope_id == session_id
@@ -900,9 +902,10 @@ async def test_memory_service_updates_and_archives_only_visible_items(
     assert not await service.archive_item_for_context(
         foreign_id, ctx=None, session_id=session_id
     )
-    assert await service.archive_item_for_context(
+    assert not await service.archive_item_for_context(
         replacement_id, ctx=None, session_id=session_id
     )
+    assert await service.archive_item(replacement_id)
 
 
 @pytest.mark.asyncio
@@ -929,7 +932,7 @@ async def test_memory_service_update_promotes_and_demotes_scope(
         metadata={"kind": "fact", "audience": "global"},
     )
     assert promoted_id is not None
-    assert await memory_store.get_items_by_ids([chat_id]) == []
+    assert await memory_store.get_items_by_ids([chat_id])
     promoted = await memory_store.get_items_by_ids([promoted_id])
     assert promoted[0].scope_type == "global"
     assert promoted[0].scope_id == "__global__"
@@ -980,7 +983,7 @@ async def test_memory_service_update_reassigns_to_target_scope(
         },
     )
     assert reassigned_id is not None
-    assert await memory_store.get_items_by_ids([global_id]) == []
+    assert await memory_store.get_items_by_ids([global_id])
     reassigned = await memory_store.get_items_by_ids([reassigned_id])
     assert reassigned[0].scope_type == "person"
     assert reassigned[0].scope_id == "owner"
@@ -1161,5 +1164,11 @@ async def test_memory_consolidator_applies_llm_dream_add_and_archive(
     assert provider.model == "memory-model"
     assert applied >= 2
     assert any(item.content == "用户偏好用中文讨论技术实现。" for item in new_items)
-    assert all(item.item_id != old_id for item in old_items)
-    assert any(candidate.kind == "archive" for candidate in candidates)
+    assert any(item.item_id == old_id for item in old_items)
+    assert not any(candidate.kind == "archive" for candidate in candidates)
+    pending = await memory_store.list_candidates(status="pending")
+    assert any(
+        candidate.kind == "archive"
+        and candidate.metadata["rejection_reason"] == "operator_only_archive"
+        for candidate in pending
+    )

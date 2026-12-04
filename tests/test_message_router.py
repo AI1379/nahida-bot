@@ -2225,8 +2225,7 @@ class TestGroupDialogueContinuity:
             self._record("assistant", "recent answer", recent + timedelta(seconds=5)),
         ]
         cutoff = self._cutoff(records, timestamp=now.timestamp())
-        assert cutoff is not None
-        assert all(record.turn.created_at >= cutoff for record in records)
+        assert cutoff is None  # No earlier segment to exclude, including its first run.
 
     def test_internal_segment_boundary_drops_older_segment(self) -> None:
         now = datetime.now(UTC)
@@ -2346,19 +2345,29 @@ class TestGroupDialogueContinuity:
                 "old-message", session_id="test:group:c1"
             )
 
-    async def test_stale_group_dialogue_dropped_on_trigger(self) -> None:
+    @pytest.mark.parametrize("minutes", [28, 46, 80])
+    async def test_group_dialogue_survives_ambient_gap_on_trigger(
+        self, minutes
+    ) -> None:
         memory = _MockMemoryStore()
-        stale_at = datetime.now(UTC) - timedelta(hours=2)
+        stale_at = datetime.now(UTC) - timedelta(minutes=minutes)
         memory.sessions["test:group:c1"] = [
             ConversationTurn(
                 role="user",
-                content="stale question from hours ago",
+                content="an older bystander topic",
+                source="group_observation",
+                metadata={"observed_only": True},
+                created_at=stale_at,
+            ),
+            ConversationTurn(
+                role="user",
+                content="save the game UID roster",
                 source="user_input",
                 created_at=stale_at,
             ),
             ConversationTurn(
                 role="assistant",
-                content="stale answer from hours ago",
+                content="saved the roster",
                 source="agent",
                 created_at=stale_at + timedelta(seconds=5),
             ),
@@ -2408,8 +2417,10 @@ class TestGroupDialogueContinuity:
 
         assert len(agent.calls) == 1
         prompt = agent.calls[0]["user_message"]
-        assert "stale question" not in prompt
-        assert "stale answer" not in prompt
+        assert "an older bystander topic" not in prompt
+        assert prompt.count("save the game UID roster") == 1
+        assert prompt.count("saved the roster") == 1
+        assert prompt.count('role="current_request"') == 1
         assert prompt.index("someone chatting recently") < prompt.index(
             "@bot now please"
         )

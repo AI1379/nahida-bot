@@ -569,6 +569,29 @@ _SCHEMA_MIGRATIONS = [
       AND EXISTS (SELECT 1 FROM person_accounts WHERE person_id=NEW.person_id AND channel=NEW.channel AND account_key!=NEW.account_key AND status='active')
     BEGIN SELECT RAISE(ABORT, 'a Person may only link different channels'); END;
     """,
+    # Migration 032: invalidate cached context after corrections or operator edits.
+    """
+    CREATE TABLE IF NOT EXISTS memory_revision (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        revision INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO memory_revision(singleton, revision) VALUES (1, 0);
+    CREATE TRIGGER IF NOT EXISTS memory_revision_insert
+    AFTER INSERT ON memory_items
+    WHEN json_extract(NEW.metadata_json, '$.replaces_item_id') IS NOT NULL
+      OR COALESCE(json_array_length(NEW.metadata_json, '$.conflicts_with_item_ids'), 0)>0
+    BEGIN UPDATE memory_revision SET revision=revision+1 WHERE singleton=1; END;
+    CREATE TRIGGER IF NOT EXISTS memory_revision_update
+    AFTER UPDATE OF content, status, sensitivity, metadata_json ON memory_items
+    BEGIN UPDATE memory_revision SET revision=revision+1 WHERE singleton=1; END;
+    CREATE TRIGGER IF NOT EXISTS memory_revision_delete
+    AFTER DELETE ON memory_items
+    BEGIN UPDATE memory_revision SET revision=revision+1 WHERE singleton=1; END;
+    CREATE INDEX IF NOT EXISTS idx_memory_replaces
+        ON memory_items(json_extract(metadata_json, '$.replaces_item_id'), status);
+    CREATE INDEX IF NOT EXISTS idx_memory_preference
+        ON memory_items(json_extract(metadata_json, '$.preference_key'), status);
+    """,
 ]
 
 

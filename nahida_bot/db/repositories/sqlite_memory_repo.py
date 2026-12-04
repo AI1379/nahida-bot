@@ -279,6 +279,31 @@ class SQLiteMemoryRepository:
         )
         return [self._row_to_dict(row) for row in reversed(rows)]
 
+    async def get_recent_group_turns(
+        self,
+        session_id: str,
+        *,
+        limit: int,
+        dialogue_limit: int,
+        sources: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        """Select both windows from the same SQLite snapshot before merging by turn ID."""
+        placeholders = ",".join("?" for _ in sources)
+        rows = await self._engine.fetch_all(
+            "WITH recent AS (SELECT id FROM memory_turns WHERE session_id=? "
+            "ORDER BY created_at DESC, id DESC LIMIT ?), "
+            "dialogue AS (SELECT id FROM memory_turns WHERE session_id=? "
+            f"AND source IN ({placeholders}) AND role IN ('user','assistant') "
+            "AND COALESCE(json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json END,"
+            "'$.observed_only'),0)=0 "
+            "ORDER BY created_at DESC, id DESC LIMIT ?) "
+            "SELECT * FROM memory_turns WHERE id IN "
+            "(SELECT id FROM recent UNION ALL SELECT id FROM dialogue) "
+            "ORDER BY created_at, id",
+            (session_id, limit, session_id, *sources, dialogue_limit),
+        )
+        return [self._row_to_dict(row) for row in rows]
+
     async def search_by_keywords(
         self, session_id: str, keywords: list[str], *, limit: int = 10
     ) -> list[dict[str, Any]]:
@@ -935,6 +960,27 @@ class SQLiteMemoryRepository:
         )
         by_id = {row["item_id"]: self._memory_item_row_to_dict(row) for row in rows}
         return [by_id[item_id] for item_id in item_ids if item_id in by_id]
+
+    async def related_memory_items(self, item_ids: list[str]) -> list[dict[str, Any]]:
+        if not item_ids:
+            return []
+        ids = list(dict.fromkeys(item_ids))[:20]
+        slots = ",".join("?" for _ in ids)
+        rows = await self._engine.fetch_all(
+            "SELECT *, 0.0 AS score FROM memory_items WHERE status='active' AND ("
+            f"json_extract(metadata_json,'$.replaces_item_id') IN ({slots}) OR "
+            f"EXISTS (SELECT 1 FROM json_each(metadata_json,'$.related_item_ids') WHERE value IN ({slots})) OR "
+            f"EXISTS (SELECT 1 FROM json_each(metadata_json,'$.conflicts_with_item_ids') WHERE value IN ({slots}))) "
+            "ORDER BY created_at DESC, item_id LIMIT 100",
+            tuple(ids * 3),
+        )
+        return [self._memory_item_row_to_dict(row) for row in rows]
+
+    async def get_memory_revision(self) -> int:
+        row = await self._engine.fetch_one(
+            "SELECT revision FROM memory_revision WHERE singleton=1"
+        )
+        return int(row["revision"]) if row else 0
 
     async def upsert_memory_embedding(
         self,

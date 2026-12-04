@@ -198,7 +198,7 @@ async def test_injects_workspace_persona_prefix(tmp_path: Path) -> None:
     user_contents = [m.content for m in messages if m.role == "user"]
     assert system_contents[0] == "系统基线提示词"
     assert any("温柔而清醒" in content for content in system_contents)
-    assert any("喜欢简洁" in content for content in system_contents)
+    assert not any("喜欢简洁" in content for content in system_contents)
     assert len(user_contents) == 1
     assert "场景：专注时段刚刚开始" in user_contents[0]
     assert "上一句用过的" in user_contents[0]

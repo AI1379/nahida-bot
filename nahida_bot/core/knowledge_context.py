@@ -32,6 +32,7 @@ async def load_knowledge_context(
     manager: DocumentStoreManager | None,
     config: KBAutoRecallConfig | None,
     resolve_plugin: Callable[[], KnowledgeRetriever | None] | None,
+    allow_promoted_memory: bool = True,
 ) -> ContextMessage | None:
     """Load a small relevant KB context block for the current turn.
 
@@ -125,6 +126,13 @@ async def load_knowledge_context(
         logger.warning("session_runner.kb_auto_recall_failed", error=str(exc))
         return None
 
+    if not allow_promoted_memory:
+        all_results = [
+            result
+            for result in all_results
+            if not result.metadata.get("dream_promotion")
+            and not result.metadata.get("promoted_from_item_id")
+        ]
     if not all_results:
         return None
 

@@ -31,9 +31,9 @@ state and use workspace tools before assuming missing context.
 
 1. Follow the system prompt first.
 2. Read `SOUL.md` for persona and boundaries.
-3. Read `USER.md` for user preferences and long-running context.
+3. Use `memory_read` when past preferences, names or shared experiences matter.
 4. Use skills from `skills/*/SKILL.md` when a task matches their description.
-5. Use `memory_read` / `memory_write` for durable workspace memory.
+5. Use `memory_read` / `memory_get` / `memory_write` for durable memory. Only the operator may archive it.
 6. Keep replies concise and actionable unless the user asks for more detail.
 
 ## Workspace Rules

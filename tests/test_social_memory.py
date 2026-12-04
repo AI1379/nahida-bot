@@ -485,6 +485,16 @@ async def test_passive_appraisal_reads_only_its_audience(stores, tmp_path):
         is_group=True,
     )
     sections = await api.memory_context((event,), session_id="milky:group:room")
+    assert sections == {}  # Passive context does not perform tool-only memory recall.
+    from types import SimpleNamespace
+    from nahida_bot.core.config import MemoryConfig, MemoryRetrievalConfig
+
+    api._event_bus.context.app.settings = SimpleNamespace(
+        memory=MemoryConfig(
+            retrieval=MemoryRetrievalConfig(automatic_recall_enabled=True)
+        )
+    )
+    sections = await api.memory_context((event,), session_id="milky:group:room")
     assert [item.content for item in sections["person"]] == ["coffee public"]
 
 

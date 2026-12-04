@@ -251,6 +251,7 @@ export interface MemoryOverviewResponse {
   scopes: MemoryScopeSummary[];
   scopes_truncated: boolean;
   soft_scope: boolean;
+  automatic_recall_enabled: boolean;
 }
 
 export interface MemoryEvidence {
@@ -277,6 +278,10 @@ export interface MemoryDetailResponse {
   evidence: MemoryEvidence[];
   evidence_truncated: boolean;
   replaces_item_id: string;
+  confidence_basis: string;
+  address_preference: { preferred_name: string; avoided_names: string[]; applies_to: string } | null;
+  links: { item_id: string; relation: string; title: string; status: string }[];
+  links_truncated: boolean;
 }
 
 export interface MemoryItem {

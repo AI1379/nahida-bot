@@ -76,6 +76,7 @@ _REVIEW_EXEMPT_TOOLS = frozenset(
         "web_fetch",
         "send_local_attachment",
         "memory_read",
+        "memory_get",
         "memory_write",
         "memory_update",
         "memory_archive",

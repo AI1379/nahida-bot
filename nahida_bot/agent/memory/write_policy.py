@@ -74,6 +74,21 @@ def prepare_memory_item(
         sensitivity_source = "dream"
     request = write_request or memory_write_request_from_context(ctx, session_id)
     attribution = _write_attribution(values, ctx, request)
+    from nahida_bot.agent.memory.address_preferences import normalize_address_preference
+
+    confirmed_accounts = values.pop("_subject_accounts", [])
+    if normalize_address_preference(values, attribution, confirmed_accounts):
+        kind = "preference"
+        if ":private:" in request.chat_scope_id and sensitivity == "public":
+            sensitivity, sensitivity_source = "private", "default"
+        if (
+            ":private:" in request.chat_scope_id
+            and values.get("address_scope") == "person"
+        ):
+            values.update(scope_type="account", scope_id=attribution.subject.id)
+    from nahida_bot.agent.memory.assessment import assess_write
+
+    confidence = assess_write(values, attribution, kind, confirmed_accounts)
     values["attribution"] = attribution.to_dict()
     scope_type, scope_id = _resolve_scope(
         request, attribution, kind, sensitivity, values
@@ -89,7 +104,7 @@ def prepare_memory_item(
         scope_id=str(scope_id),
         kind=kind,
         source=str(values.pop("source", "plugin")),
-        confidence=float(values.pop("confidence", 1.0)),
+        confidence=confidence,
         importance=float(values.pop("importance", 0.5)),
         sensitivity=sensitivity,
         sensitivity_source=sensitivity_source,

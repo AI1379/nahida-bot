@@ -70,6 +70,12 @@ class MemoryStore(ABC):
         """Look up an explicit quote in one session when the store supports it."""
         return None
 
+    async def get_recent_group_history(
+        self, session_id: str, *, limit: int, dialogue_limit: int
+    ) -> list[MemoryRecord]:
+        """Read a group snapshot. Indexed stores can backfill dialogue past busy chatter."""
+        return await self.get_recent(session_id, limit=limit)
+
     @abstractmethod
     async def evict_before(self, cutoff: datetime) -> int:
         """Delete memories older than cutoff. Returns deleted count."""

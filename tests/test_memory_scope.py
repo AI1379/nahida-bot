@@ -320,11 +320,23 @@ async def test_group_local_self_alias_stays_in_chat_with_subject_metadata(
         default_scope_id=group_chat,
     )
 
+    from nahida_bot.agent.memory.models import ConversationTurn
+
+    await memory_store.ensure_session(group_chat)
+    turn_id = await memory_store.append_turn(
+        group_chat,
+        ConversationTurn(
+            "user",
+            "请记住：在这个群里大家都叫我老王。",
+            metadata={"message_context": {"sender_id": "10001"}},
+        ),
+    )
     applied = await consolidator.consolidate_turn(
         session_id=group_chat,
         user_message="请记住：在这个群里大家都叫我老王。",
         person_id="owner",
         sender_account_key="milky:user:10001",
+        records=await memory_store.get_turns_by_ids([turn_id]),
     )
 
     assert applied == 1
@@ -467,7 +479,12 @@ async def test_load_relevant_memory_cascade_isolates_chats(memory_store: Any) ->
         title="stack",
     )
 
-    runner = SessionRunner(memory_store=cast(Any, memory_store))
+    from nahida_bot.core.config import MemoryRetrievalConfig
+
+    runner = SessionRunner(
+        memory_store=cast(Any, memory_store),
+        memory_retrieval_config=MemoryRetrievalConfig(automatic_recall_enabled=True),
+    )
     message = await runner._load_relevant_memory(
         "Python", session_id="milky:private:10001"
     )
@@ -553,6 +570,17 @@ async def test_dreaming_persists_group_alias_as_non_portable_chat_fact(
     memory_store: Any,
 ) -> None:
     group_chat = "milky:group:20001"
+    from nahida_bot.agent.memory.models import ConversationTurn
+
+    await memory_store.ensure_session(group_chat)
+    turn_id = await memory_store.append_turn(
+        group_chat,
+        ConversationTurn(
+            "user",
+            "在这个群里叫我老王。",
+            metadata={"message_context": {"sender_id": "10001"}},
+        ),
+    )
     provider = _FakeDreamProvider(
         """{
           "add": [{
@@ -561,12 +589,13 @@ async def test_dreaming_persists_group_alias_as_non_portable_chat_fact(
             "title": "群内称呼",
             "content": "在当前群聊中，当前发送者被称为老王。",
             "relation": "alias",
-            "subject": "current_sender",
+            "subject": {"kind": "account", "id": "milky:user:10001"},
+            "evidence_turn_ids": [TURN_ID],
             "alias": "老王",
             "portable": false
           }],
           "archive": []
-        }"""
+        }""".replace("TURN_ID", str(turn_id))
     )
     consolidator = MemoryConsolidator(
         memory_store,
@@ -581,6 +610,7 @@ async def test_dreaming_persists_group_alias_as_non_portable_chat_fact(
         run_rules=False,
         person_id="owner",
         sender_account_key="milky:user:10001",
+        records=await memory_store.get_turns_by_ids([turn_id]),
     )
 
     assert applied == 1
@@ -680,6 +710,6 @@ async def test_dreaming_does_not_archive_other_chat_items(
     b_hits = await memory_store.search_items(
         "", scope_type="chat", scope_id="milky:private:10002", limit=10
     )
-    # item_a (in scope) is archived; item_b (other chat) survives.
-    assert all(h.item_id != item_a for h in a_hits)
+    # Both formed memories survive; only an operator can archive either one.
+    assert any(h.item_id == item_a for h in a_hits)
     assert any(h.item_id == item_b for h in b_hits)

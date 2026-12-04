@@ -22,6 +22,7 @@ class SQLiteMemoryCatalog:
         chat_owner: str = "",
         query: str = "",
         limit: int = 5,
+        preference_key: str = "",
     ) -> list[dict[str, Any]]:
         from nahida_bot.db.repositories.sqlite_memory_repo import SQLiteMemoryRepository
         from nahida_bot.agent.memory.subjects import MEMORY_CATEGORIES
@@ -46,6 +47,10 @@ class SQLiteMemoryCatalog:
             kind = f"COALESCE({kind},'unknown')"
         identity = "json_extract(metadata_json, '$.attribution.subject.id')"
         conditions = ["status='active'", "(" + " OR ".join(visibility) + ")"]
+        if preference_key == "address":
+            conditions.append(
+                "(json_extract(metadata_json,'$.preference_key')='address' OR json_extract(metadata_json,'$.relation')='alias')"
+            )
         conditions.append(
             "(sensitivity!='secret_like' OR (scope_type='chat' AND scope_id=?) OR (EXISTS (SELECT 1 FROM json_each(metadata_json,'$.attribution.evidence') e WHERE json_extract(e.value,'$.chat_id')=?) AND NOT EXISTS (SELECT 1 FROM json_each(metadata_json,'$.attribution.evidence') e WHERE COALESCE(json_extract(e.value,'$.chat_id'),'') NOT IN ('',?))))"
         )
@@ -76,7 +81,11 @@ class SQLiteMemoryCatalog:
         rows = await self._engine.fetch_all(
             "SELECT *, 0.0 AS score FROM memory_items WHERE "
             + " AND ".join(conditions)
-            + " ORDER BY importance DESC, updated_at DESC, item_id LIMIT ?",
+            + (
+                " ORDER BY updated_at DESC, item_id LIMIT ?"
+                if preference_key
+                else " ORDER BY importance DESC, updated_at DESC, item_id LIMIT ?"
+            ),
             (*params, min(limit, 100)),
         )
         return [SQLiteMemoryRepository._memory_item_row_to_dict(row) for row in rows]

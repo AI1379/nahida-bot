@@ -227,9 +227,21 @@ class BotAPI(Protocol):
         ...
 
     async def memory_browse(
-        self, category: str, query: str = "", *, limit: int = 10, account_key: str = ""
+        self,
+        category: str,
+        query: str = "",
+        *,
+        limit: int = 10,
+        account_key: str = "",
+        preference_key: str = "",
     ) -> list[MemoryRef]:
         """Browse a category in the current conversation; subject scope is server-resolved."""
+        ...
+
+    async def memory_get(
+        self, item_ids: list[str], *, include_related: bool = True
+    ) -> list[MemoryRef]:
+        """Read visible durable entries by ID, optionally expanding one link hop."""
         ...
 
     async def identity_manage(
@@ -691,11 +703,11 @@ class BotAPI(Protocol):
         key: str = "",
         metadata: dict[str, Any] | None = None,
     ) -> str | None:
-        """Replace a visible memory item and return the replacement id."""
+        """Append a linked revision while preserving the original memory item."""
         ...
 
     async def memory_archive(self, item_id: str) -> bool:
-        """Archive a visible memory item."""
+        """Deprecated: returns False; archival is an operator-only management action."""
         ...
 
     async def search_chat_history(

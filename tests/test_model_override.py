@@ -834,7 +834,12 @@ class _SearchableMemoryStore(_RecordingMemoryStore):
 
 @pytest.mark.asyncio
 async def test_session_runner_loads_relevant_durable_memory() -> None:
-    runner = SessionRunner(memory_store=cast(Any, _SearchableMemoryStore()))
+    from nahida_bot.core.config import MemoryRetrievalConfig
+
+    runner = SessionRunner(
+        memory_store=cast(Any, _SearchableMemoryStore()),
+        memory_retrieval_config=MemoryRetrievalConfig(automatic_recall_enabled=True),
+    )
 
     message = await runner._load_relevant_memory("Chinese technical discussion")
 

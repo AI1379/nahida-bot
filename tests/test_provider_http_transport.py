@@ -7,6 +7,7 @@ import pytest
 
 from nahida_bot.agent.providers._http_transport import HttpProviderTransportMixin
 from nahida_bot.agent.providers.errors import (
+    ProviderInputRejectedError,
     ProviderAuthError,
     ProviderBadResponseError,
     ProviderRateLimitError,
@@ -51,6 +52,23 @@ async def test_stream_status_mapping_reads_response_body() -> None:
 
     with pytest.raises(ProviderAuthError, match="stream auth detail"):
         await transport._raise_for_stream_status(response)
+
+
+@pytest.mark.asyncio
+async def test_input_policy_error_is_specific_to_the_upstream_rejection():
+    transport = _Transport()
+    response = httpx.Response(
+        500,
+        json={"error": {"type": "api_error", "message": "input new_sensitive (1026)"}},
+    )
+    with pytest.raises(ProviderInputRejectedError):
+        transport._raise_for_status(response)
+    with pytest.raises(ProviderInputRejectedError):
+        await transport._raise_for_stream_status(response)
+    with pytest.raises(ProviderTransportError):
+        transport._raise_for_status(
+            httpx.Response(500, json={"error": {"message": "request 1026 timed out"}})
+        )
 
 
 @pytest.mark.asyncio

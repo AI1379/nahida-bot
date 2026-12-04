@@ -158,7 +158,7 @@ class MemoryService:
             RetrievalRequest(
                 query=query,
                 source_type="memory",
-                limit=limit,
+                limit=min(max(limit * 3, limit), 100),
                 scopes=tuple(RetrievalScope(*scope) for scope in scopes),
                 fts_enabled=fts_enabled,
                 vector_enabled=vector_enabled,
@@ -181,7 +181,9 @@ class MemoryService:
                 else result
                 for result in results
             ]
-        return results
+        from nahida_bot.agent.memory.assessment import rank_memory_versions
+
+        return rank_memory_versions(results, limit)
 
     async def search_items_cascade(
         self,
@@ -236,6 +238,7 @@ class MemoryService:
         category: str = "",
         query: str = "",
         limit_per_category: int = 3,
+        preference_key: str = "",
     ) -> dict[str, list[MemoryItem]]:
         """A bounded dossier of the present people/chat, not a global biography dump."""
         from nahida_bot.agent.memory.subjects import MEMORY_CATEGORIES
@@ -279,15 +282,86 @@ class MemoryService:
                 category=name,
                 subjects=subjects,
                 public_recall=self._soft_scope,
-                query=query,
+                query="" if preference_key == "address" else query,
                 limit=limit_per_category,
                 account_owner=ctx.sender_account_key,
                 chat_owner=ctx.chat_address.chat_key,
+                preference_key=preference_key,
             )
             result[name] = [
                 with_present_accounts(item, matches) for item in result[name]
             ]
+            if preference_key == "address":
+                from nahida_bot.agent.memory.address_preferences import (
+                    rank_address_preferences,
+                )
+
+                result[name] = rank_address_preferences(
+                    result[name], ctx.chat_address.chat_key
+                )
         return result
+
+    async def get_items_for_context(
+        self,
+        item_ids: list[str],
+        *,
+        ctx: SessionContext | None,
+        include_related: bool = True,
+    ) -> list[MemoryItem]:
+        """Read explicit IDs and one link hop, applying visibility to every endpoint."""
+        from nahida_bot.agent.memory.relations import item_links, annotate_visible_links
+
+        ids = list(dict.fromkeys(item_ids))[:20]
+        scopes = set(await self.read_scopes(ctx, ctx.session_id if ctx else ""))
+        primary = [
+            item
+            for item in await self._store.get_items_by_ids(ids)
+            if self._visible_item(item, ctx, scopes)
+        ]
+        items = list(primary)
+        if include_related and primary:
+            forward = list(
+                dict.fromkeys(
+                    target
+                    for item in primary
+                    for targets in item_links(item.metadata).values()
+                    for target in targets
+                )
+            )[:100]
+            linked = await self._store.get_items_by_ids(forward)
+            reverse = getattr(self._store, "related_items", None)
+            if callable(reverse):
+                linked.extend(
+                    await cast(Any, reverse)([item.item_id for item in primary])
+                )
+            items.extend(
+                [item for item in linked if self._visible_item(item, ctx, scopes)]
+            )
+        return annotate_visible_links(items)[:100]
+
+    def _visible_item(
+        self, item: MemoryItem, ctx: SessionContext | None, scopes: set[tuple[str, str]]
+    ) -> bool:
+        from nahida_bot.agent.memory.attribution import secret_visible_in_chat
+
+        scoped = (item.scope_type, item.scope_id) in scopes
+        portable = normalize_portable(item.metadata.get("portable"))
+        if not scoped and not (
+            self._soft_scope and item.sensitivity == "public" and portable
+        ):
+            return False
+        if item.scope_type == "global" and item.sensitivity != "public":
+            return False
+        if (
+            item.scope_type == "account"
+            and ctx
+            and item.scope_id != ctx.sender_account_key
+            and (item.sensitivity == "secret_like" or not portable)
+        ):
+            return False
+        return secret_visible_in_chat(
+            item, ctx.chat_address.chat_key if ctx and ctx.chat_address else ""
+        )
 
     def prepare_item(
         self,
@@ -376,6 +450,8 @@ class MemoryService:
 
     async def apply_changes(self, changes: MemoryChanges) -> int:
         """Use an atomic backend when available, retaining external-store support."""
+        if changes.archives:
+            raise ValueError("Archiving durable memory requires an operator action")
         apply = getattr(self._store, "apply_memory_changes", None)
         if callable(apply):
             return await cast(Any, apply)(changes)
@@ -420,11 +496,8 @@ class MemoryService:
         ctx: "SessionContext | None",
         session_id: str = "",
     ) -> bool:
-        """Archive an item only when it is visible to the current context."""
-        item = await self._accessible_item(item_id, ctx=ctx, session_id=session_id)
-        if item is None:
-            return False
-        return await self._store.archive_item(item.item_id)
+        """Compatibility entry: conversation contexts cannot archive memory."""
+        return False
 
     async def update_item_for_context(
         self,
@@ -438,9 +511,8 @@ class MemoryService:
     ) -> str | None:
         """Replace a visible item, preserving provenance.
 
-        Durable memory is append-oriented: an update creates a replacement and
-        archives the old item. This keeps a recoverable provenance chain and
-        avoids mutating historical evidence in place.
+        An update appends a new version linked to the still-readable old item.
+        Only an operator may archive either version.
 
         When *metadata* contains ``audience``, scope is re-resolved: ``global``
         promotes a public item to the shared global scope; ``current``
@@ -450,6 +522,30 @@ class MemoryService:
         old = await self._accessible_item(item_id, ctx=ctx, session_id=session_id)
         if old is None or not content.strip():
             return None
+        from nahida_bot.agent.memory.attribution import item_subject
+
+        owner = item_subject(old).id
+        actor = ctx.actor_account_key if ctx else ""
+        confirmed_accounts = [actor] if actor and owner == actor else []
+        identity = getattr(self._store, "memory_identity", None)
+        if (
+            actor
+            and ctx
+            and ctx.person_id
+            and not confirmed_accounts
+            and callable(identity)
+        ):
+            actor_person, accounts = await cast(Any, identity)(actor)
+            if actor_person == ctx.person_id and (
+                owner == actor_person or owner in accounts
+            ):
+                confirmed_accounts = [actor]
+        if (
+            old.metadata.get("preference_key") == "address"
+            or old.metadata.get("relation") == "alias"
+        ):
+            if not confirmed_accounts:
+                return None
 
         from dataclasses import replace
         from nahida_bot.agent.memory.models import MemoryChanges
@@ -473,9 +569,10 @@ class MemoryService:
             "sensitivity": sensitivity,
             "confidence": updates.get("confidence", old.confidence),
             "importance": updates.get("importance", old.importance),
-            "evidence": old.evidence,
+            "evidence": {"previous_item_id": old.item_id},
             "replaces_item_id": old.item_id,
             "updated_via": "memory_update",
+            "_subject_accounts": confirmed_accounts,
         }
         target_type = str(values.pop("target_scope_type", "") or "")
         target_id = str(values.pop("target_scope_id", "") or "")
@@ -486,11 +583,10 @@ class MemoryService:
         elif "audience" not in updates:
             values.update(scope_type=old.scope_type, scope_id=old.scope_id)
         attribution = MemoryAttribution.parse(old.metadata)
-        if ctx is not None:
-            values["attribution"] = MemoryAttribution(
-                attribution.subject,
-                (*attribution.evidence, EvidenceRef.from_context(ctx)),
-            ).to_dict()
+        values["attribution"] = MemoryAttribution(
+            attribution.subject,
+            (EvidenceRef.from_context(ctx),) if ctx is not None else (),
+        ).to_dict()
         if values.get("audience") == "global" and (
             sensitivity != "public" or not normalize_portable(values.get("portable"))
         ):
@@ -506,18 +602,19 @@ class MemoryService:
         except ValueError:
             return None
         replacement = replace(replacement, sensitivity_source=sensitivity_source)
-        changes = MemoryChanges(additions=[replacement], archives=[old.item_id])
+        from nahida_bot.agent.memory.relations import can_supersede
+
+        if not can_supersede(old, replacement, confirmed_accounts):
+            linked = dict(replacement.metadata)
+            linked.pop("replaces_item_id", None)
+            linked["conflicts_with_item_ids"] = [old.item_id]
+            replacement = replace(replacement, metadata=linked)
+        changes = MemoryChanges(additions=[replacement])
         if callable(getattr(self._store, "apply_memory_changes", None)):
             applied = await self.apply_changes(changes)
             return replacement.item_id if applied >= 0 else None
-        # External backends without batch transactions retain compensating rollback.
-        additions = MemoryChanges(additions=[replacement])
-        await self.apply_changes(additions)
-        assigned_id = additions.additions[0].item_id
-        if await self._store.archive_item(old.item_id):
-            return assigned_id
-        await self._store.archive_item(assigned_id)
-        return None
+        await self.apply_changes(changes)
+        return changes.additions[0].item_id
 
     async def _accessible_item(
         self,

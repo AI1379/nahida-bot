@@ -203,7 +203,7 @@ class SQLiteAgentRunStore(AgentRunStore):
         self, session_id: str, *, limit: int = 20
     ) -> list[dict[str, Any]]:
         rows = await self._engine.fetch_all(
-            "SELECT run_id, started_at, terminal_state, transcript_json "
+            "SELECT run_id, workspace_id, started_at, ended_at, terminal_state, transcript_json "
             "FROM agent_runs "
             "WHERE session_id = ? AND transcript_json IS NOT NULL "
             "ORDER BY started_at DESC LIMIT ?",

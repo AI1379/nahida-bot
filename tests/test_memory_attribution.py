@@ -1,5 +1,6 @@
 """Behavioral regressions across authorship, scopes, tools and dreaming."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -17,6 +18,7 @@ from nahida_bot.agent.memory.models import ConversationTurn, MemoryChanges
 from nahida_bot.agent.memory.rendering import format_memory_items, memory_ref_metadata
 from nahida_bot.agent.memory.service import MemoryService, project_workspace_memory
 from nahida_bot.agent.memory.sqlite import SQLiteMemoryStore
+from nahida_bot.agent.providers.errors import ProviderInputRejectedError
 from nahida_bot.core.chat_address import ChatAddress
 from nahida_bot.core.context import SessionContext
 from nahida_bot.db.engine import DatabaseEngine
@@ -297,17 +299,43 @@ async def test_batches_consume_oldest_complete_messages_and_keep_final_correctio
     assert all_ids == [*ids, correction]
 
 
-async def test_oversized_single_record_is_visible_failure_without_skipping(memory):
+@pytest.mark.parametrize("rejected", [False, True], ids=["oversized", "input-policy"])
+async def test_dream_defers_unprocessable_evidence_and_continues_after_restart(
+    memory, rejected
+):
     store, _ = memory
-    await turn(store, "alice", "oversize " * 1000)
+    session = "milky:group:100"
+    first = await turn(store, "alice", "first" if rejected else "oversize " * 1000)
+    deferred_ids = [first]
+    if rejected:
+        deferred_ids.append(await turn(store, "bob", "same batch"))
+    last = await turn(store, "alice", "a later correctable fact")
     model = provider()
+    if rejected:
+        model.chat.side_effect = ProviderInputRejectedError()
     result = await MemoryDreamingService(store).run_session(
-        "milky:group:100", provider=model, max_chars=500
+        session, provider=model, turn_limit=2, max_chars=12000 if rejected else 500
     )
-    assert result.status == "failed" and "review required" in result.error
-    model.chat.assert_not_awaited()
-    assert not (await store.get_session_meta("milky:group:100")).get(
-        "memory_dream_last_turn_id"
+    assert result.status == "deferred" and result.last_turn_id == deferred_ids[-1]
+    assert model.chat.await_count == int(rejected)
+    candidates = await store.list_candidates(
+        scope_type="chat", scope_id=session, status="pending"
+    )
+    assert len(candidates) == 1
+    assert candidates[0].metadata["batch_turn_ids"] == deferred_ids
+    assert candidates[0].metadata["rejection_reason"] == result.error
+    assert [r.turn_id for r in await store.get_turns_after(session, 0, limit=10)] == [
+        *deferred_ids,
+        last,
+    ]
+    assert not await store.search_items("", scope_type="chat", scope_id=session)
+    resumed = await MemoryDreamingService(store).run_session(
+        session, provider=provider([claim("alice", [last])])
+    )
+    assert (
+        resumed.status == "applied"
+        and resumed.applied == 1
+        and resumed.last_turn_id == last
     )
 
 
@@ -352,6 +380,31 @@ async def test_atomic_commit_rolls_back_items_and_cursor_and_rejects_stale_retry
     )
 
 
+async def test_two_dream_workers_defer_the_same_batch_once(memory):
+    store, _ = memory
+    session = "milky:group:100"
+    last = await turn(store, "alice", "pending review")
+    barrier = asyncio.Barrier(2)
+
+    async def reject(**kwargs):
+        await barrier.wait()
+        raise ProviderInputRejectedError()
+
+    service = MemoryDreamingService(store)
+    provider_with_rejection = SimpleNamespace(chat=reject)
+    results = await asyncio.gather(
+        *(
+            service.run_session(session, provider=provider_with_rejection)
+            for _ in range(2)
+        )
+    )
+    assert sorted(result.status for result in results) == ["deferred", "stale"]
+    reviews = await store.list_candidates(
+        scope_type="chat", scope_id=session, status="pending"
+    )
+    assert [candidate.metadata["batch_turn_ids"] for candidate in reviews] == [[last]]
+
+
 async def test_update_preserves_original_subject_in_new_speaker_context(memory):
     store, _ = memory
     service = MemoryService(store)
@@ -370,7 +423,7 @@ async def test_update_preserves_original_subject_in_new_speaker_context(memory):
     )
     replacement = (await store.get_items_by_ids([replacement_id]))[0]
     assert item_subject(replacement).id == "milky:user:alice"
-    assert not await store.get_items_by_ids([original.item_id])
+    assert await store.get_items_by_ids([original.item_id])
 
 
 async def test_literal_search_keeps_scope_and_sensitivity(memory):

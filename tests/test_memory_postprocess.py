@@ -352,9 +352,10 @@ async def test_application_abort_does_not_wait_for_maintenance_grace_period():
     assert cleaned.is_set()
 
 
-async def test_explicit_archive_cannot_be_undone_by_older_queued_consolidation():
-    from unittest.mock import MagicMock
-    from nahida_bot.plugins.api_bridge import RealBotAPI
+async def test_explicit_archive_cannot_be_undone_by_older_queued_consolidation(
+    monkeypatch,
+):
+    from nahida_bot.gateway.routes import memory as memory_routes
 
     queue = PostprocessQueue()
     entered, release = asyncio.Event(), asyncio.Event()
@@ -370,22 +371,20 @@ async def test_explicit_archive_cannot_be_undone_by_older_queued_consolidation()
         facts.remove(item_id)
         return True
 
-    api = object.__new__(RealBotAPI)
-    api._permissions = SimpleNamespace(check_memory_write=lambda: None)
-    api._memory = object()
-    api._memory_service_cache = SimpleNamespace(archive_item_for_context=archive)
-    api._event_bus = SimpleNamespace(
-        context=SimpleNamespace(app=SimpleNamespace(memory_postprocessor=queue))
+    app = SimpleNamespace(memory_postprocessor=queue)
+    monkeypatch.setattr(
+        memory_routes,
+        "_memory_service",
+        lambda app: SimpleNamespace(archive_item=archive),
     )
-    api._logger = MagicMock()
     await queue.submit(old_consolidation, size_bytes=1, label="old")
     await entered.wait()
-    task = asyncio.create_task(api.memory_archive("fact"))
+    task = asyncio.create_task(memory_routes.archive_memory_item("fact", app=app))
     try:
         await asyncio.sleep(0)
         assert not task.done()
         release.set()
-        assert await task
+        assert (await task).status == "archived"
         await queue.join()
         assert not facts
     finally:

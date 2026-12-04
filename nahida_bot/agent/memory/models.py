@@ -14,6 +14,15 @@ from typing import Any, Literal
 Sensitivity = Literal["public", "private", "secret_like"]
 SensitivitySource = Literal["default", "dream", "explicit"]
 
+# Public dialogue rows, including replies persisted before channel acknowledgements.
+GROUP_DIALOGUE_SOURCES = (
+    "user_input",
+    "proactive_join",
+    "group_delivery",
+    "agent_response",
+    "agent",
+)
+
 
 def normalize_sensitivity(value: object) -> Sensitivity:
     """Coerce an arbitrary value to a canonical ``Sensitivity``.
@@ -156,7 +165,7 @@ class MemoryChanges:
 
 @dataclass(slots=True, frozen=True)
 class ConsolidationOutcome:
-    status: Literal["applied", "empty", "failed", "stale"]
+    status: Literal["applied", "deferred", "empty", "failed", "stale"]
     applied: int = 0
     last_turn_id: int = 0
     error: str = ""

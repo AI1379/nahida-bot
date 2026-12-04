@@ -7,7 +7,8 @@ repair, the projector) and the migration 020 ``transcript_json`` column.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -277,7 +278,7 @@ async def test_project_since_keeps_run_when_started_at_unparseable(store) -> Non
         started_at="2026-06-25T00:00:00Z",
         messages=[_user("keep me"), _assistant("ok")],
     )
-    # Corrupt the started_at directly so _run_started_before hits the
+    # Corrupt the started_at directly to exercise the
     # unparseable branch.
     await store._engine.db.execute(
         "UPDATE agent_runs SET started_at = ? WHERE run_id = ?",
@@ -483,6 +484,214 @@ async def test_runner_window_preserves_newest_oversized_tool_group(store):
 
 
 # ── legacy fallback ────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_group_followup_retains_public_dialogue_and_tool_receipts(
+    store, engine, monkeypatch, legacy
+):
+    from types import SimpleNamespace
+
+    from nahida_bot.agent.loop import LoopEvent
+    from nahida_bot.agent.memory.models import ConversationTurn
+    from nahida_bot.agent.memory.sqlite import SQLiteMemoryStore
+    from nahida_bot.core.group_timeline import GroupRunInput
+    from nahida_bot.core.session_runner import SessionRunner
+    from nahida_bot_sdk.messaging import InboundMessage, MessageContext
+
+    session = "milky:group:123:thread"
+    memory = SQLiteMemoryStore(engine)
+    await memory.ensure_session(session)
+    started = datetime.now(UTC) - timedelta(minutes=47)
+    written = started + timedelta(minutes=1)
+    # The SQLite store stamps incoming rows at persistence, just after the run.
+    monkeypatch.setattr(
+        "nahida_bot.db.repositories.sqlite_memory_repo._utc_now_iso",
+        lambda: written.isoformat(),
+    )
+    await memory.update_session_meta(
+        session, {"history_reset_at": (started - timedelta(hours=1)).isoformat()}
+    )
+    for role, text, source in [
+        ("user", "save our game roster", "user_input"),
+        ("assistant", "roster saved", "group_delivery"),
+    ]:
+        await memory.append_turn(
+            session,
+            ConversationTurn(
+                role,
+                text,
+                source,
+                metadata={
+                    "message_id": "roster-request"
+                    if role == "user"
+                    else "roster-answer"
+                },
+                created_at=written,
+            ),
+        )
+    # More observations than the underlying recent-row fetch, before the new topic.
+    for i in range(65):
+        await memory.append_turn(
+            session,
+            ConversationTurn(
+                "user",
+                f"old bystander {i}",
+                "group_observation",
+                metadata={"observed_only": True},
+                created_at=written + timedelta(seconds=i + 1),
+            ),
+        )
+    prior_input = _user(
+        '<message_context trust="untrusted" role="user">\nmessage_id: roster-request\ntext:\n  save our game roster\n</message_context>'
+    )
+    messages = [
+        prior_input
+        if legacy
+        else replace(prior_input, metadata={"run_origin": "user_input"}),
+        _assistant(
+            "",
+            ("workspace_write", "wc", {"path": "memory/game-roster.md"}),
+            ("memory_read", "mc", {}),
+        ),
+        _tool("workspace_write", "wc", "written"),
+        _tool("memory_read", "mc", "obsolete raw memory"),
+        _assistant("unsent draft"),
+    ]
+    await _seed(
+        store,
+        "saved",
+        session_id=session,
+        started_at=started.isoformat(),
+        messages=messages,
+    )
+    for run_id, scope, when in [
+        ("before-reset", session, started - timedelta(hours=2)),
+        ("other-group", "milky:group:999", written),
+        ("future", session, datetime.now(UTC) + timedelta(hours=1)),
+        ("other-workspace", session, written),
+    ]:
+        await _seed(
+            store,
+            run_id,
+            session_id=scope,
+            started_at=when.isoformat(),
+            messages=messages,
+        )
+    await engine.execute(
+        "UPDATE agent_runs SET workspace_id='elsewhere' WHERE run_id='other-workspace'"
+    )
+    await engine.db.commit()
+    cron = replace(prior_input, metadata={"run_origin": "cron_trigger"})
+    await _seed(
+        store,
+        "internal",
+        session_id=session,
+        started_at=written.isoformat(),
+        messages=[cron, *messages[1:]],
+    )
+    calls = []
+
+    async def capture(**kwargs):
+        calls.append(kwargs)
+        yield LoopEvent(type="done", final_response="ok")
+
+    runner = SessionRunner(
+        agent_loop=SimpleNamespace(run_stream=capture),
+        memory_store=memory,
+        transcript_projector=TranscriptProjector(store),
+        max_history_turns=4,
+        group_context_max_messages=4,
+        memory_consolidation_rule_based_enabled=False,
+    )
+
+    async def route(runtime):
+        runtime.capabilities = ModelCapabilities(tool_calling=True)
+
+    monkeypatch.setattr(runner, "_resolve_session_route", route)
+    ctx = MessageContext(
+        channel="milky",
+        chat_type="group",
+        chat_id="123",
+        sender_id="someone",
+        message_id="request",
+    )
+    message = InboundMessage(
+        platform="milky",
+        chat_id="123",
+        user_id="someone",
+        message_id="request",
+        text="群友uid发给我",
+        is_group=True,
+        raw_event={},
+        message_context=ctx,
+    )
+    async for _ in runner.run_stream(
+        user_message=message.text,
+        session_id=session,
+        system_prompt="",
+        message_context=ctx,
+        group_input=GroupRunInput((message,)),
+    ):
+        pass
+    prompt = calls[0]["user_message"]
+    assert "save our game roster" in prompt and prompt.count("roster saved") == 1
+    assert "old bystander" not in prompt and "unsent draft" not in prompt
+    assert prompt.count('role="current_request"') == 1
+    history = calls[0]["history_messages"]
+    assert [m.role for m in history] == ["user", "assistant", "tool", "tool"]
+    assert {m.source for m in history[1:]} == {"transcript_replay:saved"}
+    assert (
+        history[1].metadata["tool_calls"][0]["arguments"]["path"]
+        == "memory/game-roster.md"
+    )
+    assert [m.metadata["tool_call_id"] for m in history[2:]] == ["wc", "mc"]
+    assert (
+        "obsolete raw memory" not in history[3].content
+        and "requery_memory" in history[3].content
+    )
+
+
+@pytest.mark.asyncio
+async def test_legacy_segment_uses_prior_segment_end_to_replay_first_tool_run(store):
+    from nahida_bot.agent.memory.models import ConversationTurn, MemoryRecord
+    from nahida_bot.core.session_runner import SessionRunner
+    from nahida_bot_sdk.messaging import MessageContext
+
+    started = datetime.now(UTC) - timedelta(minutes=3)
+    written = started + timedelta(minutes=1)
+    earlier = started - timedelta(hours=2)
+    for rid, at in [("stale", earlier), ("first", started)]:
+        await _seed(
+            store,
+            rid,
+            started_at=at.isoformat(),
+            messages=[
+                _user("save"),
+                _assistant("", ("workspace_write", rid, {})),
+                _tool("workspace_write", rid),
+            ],
+        )
+    records = [
+        MemoryRecord(
+            i,
+            "sess_1",
+            ConversationTurn("user", "save", source="user_input", created_at=at),
+        )
+        for i, at in enumerate([earlier, written], 1)
+    ]
+    runner = SessionRunner(transcript_projector=TranscriptProjector(store))
+    history = await runner._build_history_context(
+        "sess_1",
+        records,
+        capabilities=ModelCapabilities(tool_calling=True),
+        message_context=MessageContext(
+            chat_type="group", timestamp=datetime.now(UTC).timestamp()
+        ),
+    )
+    assert {m.source for m in history} == {"transcript_replay:first"}
+    assert history[-1].metadata["tool_call_id"] == "first"
 
 
 @pytest.mark.asyncio

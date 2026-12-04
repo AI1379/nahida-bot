@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
+import structlog
 
 from nahida_bot_sdk.chat_address import chat_key_from_session_id
 
@@ -24,6 +25,21 @@ from nahida_bot.agent.retrieval.models import (
 from nahida_bot.agent.storage.tokenization import build_fts_query
 
 VectorReadyCallback = Callable[[], Awaitable[tuple[Any | None, Any | None]]]
+logger = structlog.get_logger(__name__)
+
+
+class _QueryEmbedding:
+    """Share the query vector across scopes within one retrieval call."""
+
+    def __init__(self, provider: Any) -> None:
+        self.provider = provider
+        self.cache: dict[tuple[str, ...], Any] = {}
+
+    async def embed_texts(self, texts: list[str]) -> Any:
+        key = tuple(texts)
+        if key not in self.cache:
+            self.cache[key] = await self.provider.embed_texts(texts)
+        return self.cache[key]
 
 
 class DocumentStoreRetrievalAdapter:
@@ -277,65 +293,63 @@ class MemoryStoreRetrievalAdapter:
         *,
         soft_scope: bool = False,
     ) -> list[RetrievalResult]:
-        """Search each scope in order, filling the budget, deduped by id.
+        """Collect authorized candidates first; rank across scopes and evidence quality."""
+        from nahida_bot.agent.memory.attribution import allows_automatic_cross_recall
+        from nahida_bot.agent.retrieval.memory_ranking import MemoryCandidatePool
 
-        Each scope is searched with only the *remaining* budget so an earlier
-        scope can't starve later ones by over-fetching. Per-scope
-        ``min_score`` filtering means a below-threshold hit does not steal a
-        slot that a stronger match in a later scope could fill.
+        fetch = min(max(limit * 4, 20), 100)
+        modes: tuple[RetrievalMode, ...] = (
+            ("fts", "vector")
+            if mode == "hybrid" and query
+            else (mode if query else "fts",)
+        )
+        candidates = MemoryCandidatePool(min_score)
+        provider = (
+            _QueryEmbedding(self._embedding_provider)
+            if self._embedding_provider is not None
+            else None
+        )
 
-        When ``soft_scope`` is on and budget remains after the in-scope
-        cascade, a supplementary pass admits only public, portable items from
-        outside the cascade. SQLite enforces both predicates before LIMIT;
-        the adapter repeats portability as a defensive backend invariant.
-        """
-        results: list[RetrievalResult] = []
-        seen: set[str] = set()
-        remaining = limit
+        vector_failed = False
         for scope in scopes:
-            if remaining <= 0:
-                break
-            scoped = _above_threshold(
-                await self._search_scope(scope, query, remaining, mode=mode),
-                min_score,
+            for search_mode in modes:
+                if search_mode == "vector" and vector_failed:
+                    continue
+                try:
+                    hits = await self._search_scope(
+                        scope,
+                        query,
+                        fetch,
+                        mode=search_mode,
+                        embedding_provider=provider,
+                    )
+                except Exception as exc:
+                    if search_mode != "vector" or "fts" not in modes:
+                        raise
+                    vector_failed = True
+                    logger.warning(
+                        "memory.vector_lookup_failed", error_type=type(exc).__name__
+                    )
+                    continue
+                candidates.add(hits)
+        if soft_scope:
+            public = await self._search_public_all_scopes(query, fetch)
+            candidates.add(
+                [
+                    item
+                    for item in public
+                    if item_is_portable(item.raw)
+                    and (
+                        not self._automatic
+                        or (
+                            item.raw is not None
+                            and allows_automatic_cross_recall(item.raw)
+                        )
+                    )
+                ]
             )
-            for item in scoped:
-                if item.result_id in seen:
-                    continue
-                seen.add(item.result_id)
-                results.append(item)
-                remaining -= 1
-                if remaining <= 0:
-                    break
 
-        if soft_scope and remaining > 0:
-            # Over-fetch by len(seen): the all-scopes public pool includes the
-            # in-scope public items already in ``seen``, so fetching only
-            # ``remaining`` can return items that dedupe to nothing and starve
-            # cross-scope recall (the pool's top hits may all be already-seen
-            # in-scope items). At most ``len(seen)`` fetched items can already
-            # be in ``seen``, so ``remaining + len(seen)`` guarantees enough
-            # headroom to fill the remaining budget with genuinely new items.
-            fetch = remaining + len(seen)
-            public_items = _above_threshold(
-                await self._search_public_all_scopes(query, fetch),
-                min_score,
-            )
-            for item in public_items:
-                if item.result_id in seen or not item_is_portable(item.raw):
-                    continue
-                from nahida_bot.agent.memory.attribution import (
-                    allows_automatic_cross_recall,
-                )
-
-                if self._automatic and not allows_automatic_cross_recall(item.raw):
-                    continue
-                seen.add(item.result_id)
-                results.append(item)
-                remaining -= 1
-                if remaining <= 0:
-                    break
-        return results
+        return candidates.rank(query=query, limit=limit)
 
     async def _search_public_all_scopes(
         self,
@@ -371,6 +385,7 @@ class MemoryStoreRetrievalAdapter:
         limit: int,
         *,
         mode: RetrievalMode,
+        embedding_provider: Any = None,
     ) -> list[RetrievalResult]:
         if (
             self._account_owner
@@ -398,7 +413,7 @@ class MemoryStoreRetrievalAdapter:
             search_items = cast(Any, search_items)
             items = await search_items(
                 query,
-                self._embedding_provider,
+                embedding_provider or self._embedding_provider,
                 scope_type=scope.scope_type,
                 scope_id=scope.scope_id,
                 limit=limit,
@@ -411,7 +426,7 @@ class MemoryStoreRetrievalAdapter:
             search_items = cast(Any, search_items)
             items = await search_items(
                 query,
-                self._embedding_provider,
+                embedding_provider or self._embedding_provider,
                 scope_type=scope.scope_type,
                 scope_id=scope.scope_id,
                 limit=limit,

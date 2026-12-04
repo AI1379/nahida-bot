@@ -68,7 +68,7 @@ class EvidenceRef:
             context.message_id if context else "",
             context.reply_to_message_id if context else "",
             datetime.fromtimestamp(context.timestamp, UTC).isoformat()
-            if context
+            if context and context.timestamp > 0
             else "",
             "user",
             ctx.origin,
