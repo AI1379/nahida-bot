@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -629,6 +631,29 @@ class DatabaseEngine:
     def write_lock(self) -> asyncio.Lock:
         """Lock for serializing write operations."""
         return self._write_lock
+
+    @asynccontextmanager
+    async def write_transaction(self) -> AsyncIterator[None]:
+        """Own one write until commit or rollback has finished on the DB thread."""
+        async with self.write_lock:
+            db = self.db
+            if db.in_transaction:
+                raise RuntimeError("Cannot adopt an existing SQLite transaction")
+            try:
+                # Cancellation of an await does not stop a queued SQLite operation.
+                # Include BEGIN itself and queue rollback behind any pending work.
+                await self.execute("BEGIN IMMEDIATE")
+                yield
+                await db.commit()
+            except BaseException:
+                rollback = asyncio.create_task(db.rollback())
+                while not rollback.done():
+                    try:
+                        await asyncio.shield(rollback)
+                    except asyncio.CancelledError:
+                        continue
+                rollback.result()
+                raise
 
     async def initialize(self) -> None:
         """Open the database connection and run pending migrations."""

@@ -112,74 +112,66 @@ class SQLiteMemoryRepository:
         last_turn_id: int = 0,
     ) -> int:
         """Commit a prepared batch and its checkpoint together; -1 is stale."""
-        async with self._engine.write_lock:
-            await self._engine.execute("BEGIN IMMEDIATE")
-            try:
-                metadata = (
-                    await self.get_session_metadata(session_id)
-                    if expected_turn_id is not None
-                    else {}
+        async with self._engine.write_transaction():
+            metadata = (
+                await self.get_session_metadata(session_id)
+                if expected_turn_id is not None
+                else {}
+            )
+            if (
+                expected_turn_id is not None
+                and int(metadata.get("memory_dream_last_turn_id", 0))
+                != expected_turn_id
+            ):
+                return -1
+            for item_id in archives:
+                active = await self._engine.fetch_one(
+                    "SELECT item_id FROM memory_items WHERE item_id=? AND status='active'",
+                    (item_id,),
                 )
-                if (
-                    expected_turn_id is not None
-                    and int(metadata.get("memory_dream_last_turn_id", 0))
-                    != expected_turn_id
-                ):
-                    await self._engine.db.rollback()
+                if active is None:
                     return -1
-                for item_id in archives:
-                    active = await self._engine.fetch_one(
-                        "SELECT item_id FROM memory_items WHERE item_id=? AND status='active'",
-                        (item_id,),
-                    )
-                    if active is None:
-                        await self._engine.db.rollback()
-                        return -1
-                for item in items:
-                    await self._insert_prepared_item(item)
-                for candidate in candidates:
-                    columns = (
-                        "candidate_id",
-                        "scope_type",
-                        "scope_id",
-                        "kind",
-                        "title",
-                        "content",
-                        "status",
-                        "confidence",
-                        "evidence_json",
-                        "metadata_json",
-                        "created_at",
-                        "updated_at",
-                    )
-                    await self._engine.execute(
-                        f"INSERT INTO memory_candidates ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
-                        tuple(candidate[name] for name in columns),
-                    )
-                archived = 0
-                for item_id in archives:
-                    cursor = await self._engine.execute(
-                        "UPDATE memory_items SET status='archived', updated_at=? WHERE item_id=? AND status='active'",
-                        (_utc_now_iso(), item_id),
-                    )
-                    archived += cursor.rowcount
-                if expected_turn_id is not None:
-                    metadata.update(
-                        memory_dream_last_turn_id=last_turn_id,
-                        memory_dream_last_at=_utc_now_iso(),
-                        memory_dream_error="",
-                    )
-                    cursor = await self._engine.execute(
-                        "UPDATE sessions SET metadata_json=? WHERE session_id=?",
-                        (json.dumps(metadata, ensure_ascii=False), session_id),
-                    )
-                    if cursor.rowcount != 1:
-                        raise ValueError("memory batch session no longer exists")
-                await self._engine.db.commit()
-                return len(items) + archived
-            except BaseException:
-                await self._engine.db.rollback()
-                raise
+            for item in items:
+                await self._insert_prepared_item(item)
+            for candidate in candidates:
+                columns = (
+                    "candidate_id",
+                    "scope_type",
+                    "scope_id",
+                    "kind",
+                    "title",
+                    "content",
+                    "status",
+                    "confidence",
+                    "evidence_json",
+                    "metadata_json",
+                    "created_at",
+                    "updated_at",
+                )
+                await self._engine.execute(
+                    f"INSERT INTO memory_candidates ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
+                    tuple(candidate[name] for name in columns),
+                )
+            archived = 0
+            for item_id in archives:
+                cursor = await self._engine.execute(
+                    "UPDATE memory_items SET status='archived', updated_at=? WHERE item_id=? AND status='active'",
+                    (_utc_now_iso(), item_id),
+                )
+                archived += cursor.rowcount
+            if expected_turn_id is not None:
+                metadata.update(
+                    memory_dream_last_turn_id=last_turn_id,
+                    memory_dream_last_at=_utc_now_iso(),
+                    memory_dream_error="",
+                )
+                cursor = await self._engine.execute(
+                    "UPDATE sessions SET metadata_json=? WHERE session_id=?",
+                    (json.dumps(metadata, ensure_ascii=False), session_id),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError("memory batch session no longer exists")
+            return len(items) + archived
 
     async def _insert_prepared_item(self, item: dict[str, Any]) -> None:
         columns = (
@@ -692,45 +684,33 @@ class SQLiteMemoryRepository:
         now_iso = _utc_now_iso()
         evidence_json = json.dumps(evidence, ensure_ascii=False) if evidence else None
         metadata_json = json.dumps(metadata, ensure_ascii=False) if metadata else None
-        async with self._engine.write_lock:
-            await self._engine.execute(
-                "INSERT INTO memory_items "
-                "(item_id, scope_type, scope_id, kind, title, content, status, "
-                "confidence, importance, sensitivity, sensitivity_source, source, "
-                "evidence_json, metadata_json, created_at, updated_at, "
-                "parent_id, root_id, node_type, path, source_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    item_id,
-                    scope_type,
-                    scope_id,
-                    kind,
-                    title,
-                    content,
-                    status,
-                    confidence,
-                    importance,
-                    sensitivity,
-                    sensitivity_source,
-                    source,
-                    evidence_json,
-                    metadata_json,
-                    now_iso,
-                    now_iso,
-                    parent_id,
-                    root_id,
-                    node_type,
-                    path,
-                    source_id,
-                ),
-            )
-            await self._engine.execute(
-                "INSERT INTO memory_item_fts "
-                "(item_id, scope_type, scope_id, title_index, content_index) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (item_id, scope_type, scope_id, title_index, content_index),
-            )
-            await self._engine.db.commit()
+        item = dict(
+            item_id=item_id,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            kind=kind,
+            title=title,
+            content=content,
+            status=status,
+            confidence=confidence,
+            importance=importance,
+            sensitivity=sensitivity,
+            sensitivity_source=sensitivity_source,
+            source=source,
+            evidence_json=evidence_json,
+            metadata_json=metadata_json,
+            created_at=now_iso,
+            updated_at=now_iso,
+            parent_id=parent_id,
+            root_id=root_id,
+            node_type=node_type,
+            path=path,
+            source_id=source_id,
+            title_index=title_index,
+            content_index=content_index,
+        )
+        async with self._engine.write_transaction():
+            await self._insert_prepared_item(item)
         return item_id
 
     async def search_memory_items(
