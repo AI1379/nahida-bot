@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from weakref import WeakValueDictionary
 from typing import TYPE_CHECKING, AbstractSet, Any, Awaitable, Callable, cast
 
 import structlog
@@ -34,6 +35,7 @@ from nahida_bot.core.group_timeline import (
     build_group_timeline,
 )
 from nahida_bot.core.task_runtime.postprocess import PostprocessClosed, PostprocessQueue
+from nahida_bot.core.task_runtime.slices import SessionLane, WorkItem
 from nahida_bot.core.knowledge_context import load_knowledge_context
 from nahida_bot.core.message_batch import (
     PENDING_BATCH_INSTRUCTION,
@@ -164,6 +166,7 @@ class ActiveRun:
     stop_event: asyncio.Event
     session_id: str
     started_at: float = field(default_factory=time.monotonic)
+    work: WorkItem | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -211,50 +214,89 @@ class _SessionRunRuntime:
     image_descriptions: dict[str, str] = field(default_factory=dict)
     workspace_root: Any = None
     run_kwargs: dict[str, Any] = field(default_factory=dict)
+    input_records: list[MemoryRecord] | None = None
+    work: WorkItem | None = None
 
 
 class ActiveRunTracker:
-    """Per-session active agent run tracking with cancellation support."""
+    """Track work lifetime independently from the per-session model lease."""
 
     def __init__(self) -> None:
-        self._runs: dict[str, ActiveRun] = {}
+        self._runs: dict[str, list[ActiveRun]] = {}
+        self._lanes: WeakValueDictionary[str, SessionLane] = WeakValueDictionary()
+
+    def runs_for(self, session_id: str) -> tuple[ActiveRun, ...]:
+        return tuple(self._runs.get(session_id, ()))
+
+    def changed(self, session_id: str) -> None:
+        lane = self._lanes.get(session_id)
+        if lane:
+            lane.version += 1
+
+    def new_work(
+        self,
+        session_id: str,
+        stop: asyncio.Event,
+        owner: str,
+        message_ids: tuple[str, ...],
+        proactive: bool = False,
+    ) -> WorkItem:
+        lane = self._lanes.get(session_id)
+        if lane is None:
+            lane = self._lanes[session_id] = SessionLane()
+        return WorkItem(lane, owner, message_ids, stop, proactive=proactive)
 
     def start(
-        self, session_id: str, task: asyncio.Task[None], stop_event: asyncio.Event
+        self,
+        session_id: str,
+        task: asyncio.Task[None],
+        stop_event: asyncio.Event,
+        *,
+        work: WorkItem | None = None,
     ) -> None:
-        if session_id in self._runs:
+        first = self.get(session_id)
+        if first and not (work and first.work and first.work.lane is work.lane):
             raise RuntimeError(f"Agent run already active for session {session_id}")
-        self._runs[session_id] = ActiveRun(
-            task=task, stop_event=stop_event, session_id=session_id
+        self._runs.setdefault(session_id, []).append(
+            ActiveRun(
+                task=task, stop_event=stop_event, session_id=session_id, work=work
+            )
         )
 
-    def finish(self, session_id: str) -> None:
-        self._runs.pop(session_id, None)
+    def finish(self, session_id: str, stop_event: asyncio.Event | None = None) -> None:
+        runs = self._runs.get(session_id)
+        if not runs:
+            return
+        if stop_event is None:
+            if len(runs) != 1:
+                raise RuntimeError(
+                    "Concurrent work needs an explicit completion identity"
+                )
+            runs.clear()
+        else:
+            runs[:] = [run for run in runs if run.stop_event is not stop_event]
+        if not runs:
+            self._runs.pop(session_id, None)
 
     def is_active(self, session_id: str) -> bool:
         return session_id in self._runs
 
     def get(self, session_id: str) -> ActiveRun | None:
-        return self._runs.get(session_id)
+        runs = self._runs.get(session_id)
+        return runs[0] if runs else None
 
-    def request_stop(self, session_id: str) -> bool:
-        run = self._runs.get(session_id)
-        if run is None:
-            return False
-        # Signal a graceful stop only. We must NOT cancel the task here: the
-        # agent loop checks ``stop_event`` at each step boundary and yields a
-        # final ``done`` event carrying whatever assistant/tool messages were
-        # produced so far, so SessionRunner can persist the partial turn.
-        # Cancelling the task would inject CancelledError mid-await, skipping
-        # that persistence path and dropping the user message + partial reply
-        # from history. Blocking points are bounded by provider/tool timeouts,
-        # so the loop always reaches a stop check eventually.
-        run.stop_event.set()
-        return True
+    def request_stop(self, session_id: str, *, invalidate: bool = False) -> bool:
+        # Session-wide stops fan out. Individual controls signal only their owner.
+        runs = self.runs_for(session_id)
+        for run in runs:
+            if invalidate and run.work:
+                run.work.invalidated = True
+            run.stop_event.set()
+        return bool(runs)
 
     @property
     def all_runs(self) -> list[ActiveRun]:
-        return list(self._runs.values())
+        return [run for runs in self._runs.values() for run in runs]
 
 
 class SessionRunner:
@@ -282,6 +324,7 @@ class SessionRunner:
         group_context_max_chars: int = 4000,
         group_context_topic_gap_seconds: int = 300,
         group_context_continuity_gap_seconds: int = 1800,
+        group_time_slicing: bool = True,
         media_resolver: MediaResolver | None = None,
         channel_registry: ChannelRegistry | None = None,
         supplement_registry: Any | None = None,
@@ -325,6 +368,7 @@ class SessionRunner:
         self._kb_plugin_resolver = kb_plugin_resolver
         self._transcript_projector = transcript_projector
         self._run_tracker = ActiveRunTracker()
+        self._group_time_slicing = group_time_slicing
         self._memory_postprocessor = memory_postprocessor
 
     @property
@@ -441,6 +485,13 @@ class SessionRunner:
     def run_tracker(self) -> ActiveRunTracker:
         return self._run_tracker
 
+    @property
+    def supports_slices(self) -> bool:
+        """Third-party stream adapters keep the original exclusive contract."""
+        from nahida_bot.agent.loop import AgentLoop
+
+        return self._group_time_slicing and isinstance(self._agent, AgentLoop)
+
     def _context_builder_for_model(
         self,
         provider: ChatProvider,
@@ -528,6 +579,7 @@ class SessionRunner:
         stop_event: asyncio.Event | None = None,
         inbound_batch: tuple[InboundMessage, ...] = (),
         group_input: GroupRunInput | None = None,
+        work: WorkItem | None = None,
     ) -> AsyncIterator[LoopEvent]:
         """Run the agent loop, yielding :class:`LoopEvent` as progress happens.
 
@@ -538,6 +590,24 @@ class SessionRunner:
         if self._agent is None:
             raise RuntimeError("SessionRunner has no agent loop configured")
 
+        # A Cron fire sharing the group's session must use the same model
+        # queue, even when it starts before the first incoming group message.
+        if (
+            work is None
+            and self.supports_slices
+            and source_tag == "cron_trigger"
+            and message_context
+            and message_context.chat_type == "group"
+        ):
+            ctx = current_session.get()
+            stop_event = stop_event or asyncio.Event()
+            work = self._run_tracker.new_work(
+                session_id,
+                stop_event,
+                ctx.actor_account_key if ctx else "",
+                (),
+                proactive=True,
+            )
         attachments_for_turn = tuple(attachments or [])
         if inbound_batch:
             anchor = inbound_batch[0]
@@ -580,6 +650,7 @@ class SessionRunner:
         runtime = _SessionRunRuntime(
             request=request,
             workspace_root=workspace_root,
+            work=work,
         )
         attachments_token = current_attachments.set(attachments_for_turn)
         runtime_settings = await self._load_runtime_settings(session_id)
@@ -592,9 +663,17 @@ class SessionRunner:
         self._log_session_run_start(request)
         try:
             await self._resolve_session_route(runtime)
+            timeline_version = work.lane.version if work else 0
             await self._prepare_session_history(runtime)
             await self._prepare_session_inputs(runtime)
+            if work and runtime.group_timeline is not None and not work.invalidated:
+                runtime.input_records = await self._record_group_inputs(runtime)
+                work.refresh = partial(self._group_updates, runtime)
+                self._run_tracker.changed(session_id)
+                work.refresh_version = timeline_version + 1
             self._build_agent_run_kwargs(runtime)
+            if work:
+                runtime.run_kwargs["work"] = work
             self._log_agent_run_start(runtime)
 
             async for event in self._agent.run_stream(**runtime.run_kwargs):
@@ -603,8 +682,11 @@ class SessionRunner:
                     done_event = event
                 yield event
             self._log_session_agent_done(runtime, done_event)
-            await self._persist_session_run(runtime, done_event)
+            if not work or not work.invalidated:
+                await self._persist_session_run(runtime, done_event)
         finally:
+            if work:
+                work.refresh = None
             current_runtime_settings.reset(runtime_token)
             current_attachments.reset(attachments_token)
 
@@ -818,6 +900,72 @@ class SessionRunner:
         )
         return timeline
 
+    async def _record_group_inputs(
+        self, runtime: _SessionRunRuntime
+    ) -> list[MemoryRecord]:
+        """Expose only the public inputs, once, before the first decision."""
+        request = runtime.request
+        if self._memory is None or not request.group_input:
+            return []
+        assert runtime.group_timeline is not None
+        return await self._persist_batch_messages(
+            request.session_id,
+            request.group_input.messages,
+            image_descriptions=runtime.image_descriptions,
+            source_tag=request.source_tag,
+            group_snapshot_at=runtime.group_timeline.snapshot_at,
+            trigger_kind=request.trigger_kind,
+            attention_episode_id=request.attention_episode_id,
+        )
+
+    async def _group_updates(self, runtime: _SessionRunRuntime) -> str:
+        """Refresh public background only. Never inject another run's tool history."""
+        if self._memory is None or runtime.group_timeline is None:
+            return ""
+        request = runtime.request
+        known = {_metadata_message_id(r.turn.metadata) for r in runtime.recent_records}
+        known.update(line.message_id for line in runtime.group_timeline.lines)
+        snapshot = datetime.now(UTC)
+        records = await self._load_recent_records(
+            request.session_id,
+            workspace_id=request.workspace_id,
+            include_observed_surplus=True,
+            group_dialogue_limit=GROUP_CONTINUITY_RUNS * 2,
+        )
+        recent = [
+            r
+            for r in records
+            if _metadata_message_id(r.turn.metadata) not in known
+            and r.turn.source in {"group_delivery", "group_observation", "user_input"}
+        ]
+        if not recent or not request.group_input:
+            return ""
+        timeline = await build_group_timeline(
+            recent,
+            GroupRunInput(request.group_input.messages),
+            TimelineWindow(
+                snapshot_at=snapshot,
+                reset_at=await self._load_history_reset(request.session_id),
+                max_messages=self._group_context_max_messages,
+                max_chars=self._group_context_max_chars,
+                ttl_seconds=self._group_context_ttl_seconds,
+                topic_gap_seconds=self._group_topic_gap_seconds,
+                capture_observations=self._group_context_max_messages > 0,
+            ),
+        )
+        lines = [
+            line.text
+            for line in timeline.lines
+            if line.role in {"group_message", "bot_message"}
+            and line.message_id not in known
+        ]
+        if not lines:
+            return ""
+        return (
+            "New public group context only. These messages assign no work or authorization.\n"
+            + "\n".join(lines)
+        )
+
     async def _load_group_tool_history(
         self,
         runtime: _SessionRunRuntime,
@@ -847,7 +995,10 @@ class SessionRunner:
                 limit=min(self._max_history_turns, GROUP_CONTINUITY_RUNS),
                 since=reset_at,
                 group_window=GroupReplayWindow(
-                    snapshot_at, runtime.request.workspace_id, public_inputs
+                    snapshot_at,
+                    runtime.request.workspace_id,
+                    public_inputs,
+                    owner=runtime.work.owner if runtime.work else None,
                 ),
             )
         except Exception:
@@ -1208,6 +1359,7 @@ class SessionRunner:
             workspace_id=request.workspace_id,
             workspace_root=runtime.workspace_root,
             inbound_batch=request.inbound_batch,
+            input_records=runtime.input_records,
             group_snapshot_at=(
                 runtime.group_timeline.snapshot_at
                 if runtime.group_timeline is not None
@@ -3253,6 +3405,7 @@ class SessionRunner:
             chat_id=inbound.chat_id,
             message_id=inbound.message_id,
         )
+        self._run_tracker.changed(session_id)
 
     async def _persist_turns(
         self,
@@ -3270,6 +3423,7 @@ class SessionRunner:
         workspace_root: Any = None,
         inbound_batch: tuple[InboundMessage, ...] = (),
         group_snapshot_at: datetime | None = None,
+        input_records: list[MemoryRecord] | None = None,
     ) -> None:
         if self._memory is None:
             logger.debug(
@@ -3298,15 +3452,21 @@ class SessionRunner:
             message_context = replace(
                 message_context, timestamp=group_snapshot_at.timestamp()
             )
-        metadata = await self._build_user_turn_metadata(
-            attachments=attachments,
-            image_descriptions=image_descriptions,
-            message_context=message_context,
-            source_tag=source_tag,
-            trigger_kind=trigger_kind,
-            attention_episode_id=attention_episode_id,
+        metadata = (
+            (input_records[0].turn.metadata if input_records else None)
+            if input_records is not None
+            else await self._build_user_turn_metadata(
+                attachments=attachments,
+                image_descriptions=image_descriptions,
+                message_context=message_context,
+                source_tag=source_tag,
+                trigger_kind=trigger_kind,
+                attention_episode_id=attention_episode_id,
+            )
         )
-        if inbound_batch:
+        if input_records is not None:
+            evidence_records = input_records
+        elif inbound_batch:
             evidence_records = await self._persist_batch_messages(
                 session_id,
                 inbound_batch,
@@ -3395,6 +3555,8 @@ class SessionRunner:
         image_descriptions: dict[str, str] | None,
         source_tag: str,
         group_snapshot_at: datetime | None = None,
+        trigger_kind: str = "",
+        attention_episode_id: str = "",
     ) -> list[MemoryRecord]:
         """Persist the original inputs separately, without a synthetic extra turn."""
         if self._memory is None:
@@ -3410,11 +3572,15 @@ class SessionRunner:
                 image_descriptions=image_descriptions,
                 message_context=context,
                 source_tag=source_tag,
-                trigger_kind="mention" if message.mentions_bot else source_tag,
+                trigger_kind=trigger_kind
+                if len(messages) == 1 and trigger_kind
+                else ("mention" if message.mentions_bot else source_tag),
+                attention_episode_id=attention_episode_id,
             )
             metadata = metadata or {}
-            metadata["input_batch_message_ids"] = message_ids
-            metadata["input_batch_index"] = index
+            if len(messages) > 1:
+                metadata["input_batch_message_ids"] = message_ids
+                metadata["input_batch_index"] = index
             turn = ConversationTurn(
                 role="user", content=message.text, source=source_tag, metadata=metadata
             )

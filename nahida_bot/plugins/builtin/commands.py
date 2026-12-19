@@ -216,13 +216,18 @@ class BuiltinCommandsPlugin(Plugin):
         self.api.register_command(
             "stop",
             self._cmd_stop,
-            description="Stop the currently running agent",
+            description="Stop the active request (/stop [#id])",
             aliases=["s"],
+        )
+        self.api.register_command(
+            "tasks",
+            self._cmd_tasks,
+            description="List your active group requests and their IDs",
         )
         self.api.register_command(
             "steer",
             self._cmd_steer,
-            description="Interrupt the current run with a new prompt (/steer <prompt>)",
+            description="Update group work or redirect a private run (/steer [#id] <prompt>)",
             arguments=[
                 CommandArgument(
                     name="prompt", description="Prompt to process next", required=True
@@ -632,6 +637,9 @@ class BuiltinCommandsPlugin(Plugin):
             platform=inbound.platform,
             chat_id=inbound.chat_id,
         )
+        router = self._get_router()
+        if router is not None:
+            router.invalidate_session(session_id)
         deleted = await self.api.clear_session(session_id)
         _logger.debug("cmd.reset.done", session_id=session_id, deleted=deleted)
         return f"✅ Session cleared. {deleted} message(s) removed."
@@ -1231,6 +1239,17 @@ class BuiltinCommandsPlugin(Plugin):
             return f"⚠️ Task {task_id} not found."
         return command_text.format_task(task)
 
+    async def _cmd_tasks(
+        self, *, args: str, inbound: InboundMessage, session_id: str
+    ) -> str:
+        router = self._get_router()
+        if router is None:
+            return "Router not available."
+        return (
+            router.control_group_work(session_id, inbound, "list")
+            or "No active group work."
+        )
+
     async def _cmd_stop(
         self, *, args: str, inbound: InboundMessage, session_id: str
     ) -> str:
@@ -1242,6 +1261,10 @@ class BuiltinCommandsPlugin(Plugin):
             return "ℹ️ No active session runner."
 
         tracker = runner.run_tracker
+        if inbound.is_group:
+            result = router.control_group_work(session_id, inbound, "stop", args)
+            if result is not None:
+                return result
         # Read tracker state only to choose the reply text. The stop *action*
         # is decoupled: it goes through the event bus (AgentStopRequested), so
         # any component can request a stop without reaching into router

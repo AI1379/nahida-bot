@@ -810,6 +810,7 @@ class Application:
             ),
             group_context_ttl_seconds=self.settings.router.group_context.ttl_seconds,
             group_context_max_chars=self.settings.router.group_context.max_chars,
+            group_time_slicing=self.settings.router.group_time_slicing,
             group_context_topic_gap_seconds=(
                 self.settings.router.group_context.topic_gap_seconds
             ),
@@ -1121,6 +1122,9 @@ class Application:
                     show_reasoning=self.settings.router.show_reasoning,
                     reasoning_max_chars=self.settings.router.reasoning_max_chars,
                     group_context_enabled=self.settings.router.group_context.enabled,
+                    group_time_slicing=self.settings.router.group_time_slicing,
+                    group_max_active_runs=self.settings.router.group_max_active_runs,
+                    group_progress_seconds=self.settings.router.group_progress_seconds,
                     pending_messages=self.settings.router.pending_messages,
                     enable_silent_reply=self.settings.enable_silent_reply,
                 ),

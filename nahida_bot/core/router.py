@@ -18,6 +18,7 @@ from nahida_bot.core.chat_address import ChatAddress, SessionKey, classify_sessi
 from nahida_bot.core.chat_address import address_from_inbound as _address_from_inbound
 from nahida_bot.core.chat_mute import ChatMuteService
 from nahida_bot.core.config import PendingMessagesConfig
+from nahida_bot.core.task_runtime.slices import Phase, WorkItem
 from nahida_bot.core.system_text import format_system_text
 from nahida_bot.core.context import SessionContext, current_session
 from nahida_bot.core.events import (
@@ -86,6 +87,9 @@ class RouterConfig:
     pending_messages: PendingMessagesConfig = field(
         default_factory=PendingMessagesConfig
     )
+    group_time_slicing: bool = True
+    group_max_active_runs: int = 4
+    group_progress_seconds: float = 8.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -105,6 +109,7 @@ class _AgentDispatchRequest:
     session_id: str
     workspace_id: str | None
     stop_event: asyncio.Event
+    work: WorkItem | None = None
     source_tag: str = "user_input"
     agent_instruction: str = ""
     reply_to_override: str | None = None
@@ -122,6 +127,8 @@ class _AgentDeliveryState:
     crashed: bool = False
     done_error: str = ""
     terminal_state: str = ""
+    progress: asyncio.Task[None] | None = None
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass(slots=True, frozen=True)
@@ -486,7 +493,7 @@ class MessageRouter:
             return
 
         for run in runs:
-            tracker.request_stop(run.session_id)
+            run.stop_event.set()
 
         tasks = [run.task for run in runs if not run.task.done()]
         if tasks and abort_timeout_seconds > 0:
@@ -529,6 +536,11 @@ class MessageRouter:
             return result
 
         result["active"] = True
+        if run.work:
+            result["active_work_count"] = len(
+                self._runner.run_tracker.runs_for(session_id)
+            )
+            result["ready_decisions"] = run.work.lane.queued
         result["elapsed_seconds"] = round(time.monotonic() - run.started_at, 1)
 
         task = run.task
@@ -641,7 +653,7 @@ class MessageRouter:
             and self._runner is not None
             and self._runner.run_tracker.is_active(old)
         ):
-            self._runner.run_tracker.request_stop(old)
+            self.invalidate_session(old)
 
         self._active_sessions[key] = session_id
         self._persist_override(key, session_id)
@@ -651,6 +663,12 @@ class MessageRouter:
             old_session_id=old,
             new_session_id=session_id,
         )
+
+    def invalidate_session(self, session_id: str) -> None:
+        """Retire in-flight inputs and queued deliveries on reset or session switch."""
+        self._pending.pop(session_id, None)
+        if self._runner:
+            self._runner.run_tracker.request_stop(session_id, invalidate=True)
 
     async def _handle_message_received(
         self, event: MessageReceived, ctx: EventContext
@@ -795,6 +813,8 @@ class MessageRouter:
                 address, payload.delivered_message_id, outbound, event.occurred_at
             ),
         )
+        if self._runner:
+            self._runner.run_tracker.changed(session_id)
 
     async def _handle_agent_response_requested(
         self, event: AgentResponseRequested, ctx: EventContext
@@ -913,7 +933,7 @@ class MessageRouter:
             context.actor_account_key if context is not None else "",
         )
         if result.stop_agent and self._runner is not None:
-            self._runner.run_tracker.request_stop(session_id)
+            self._runner.run_tracker.request_stop(session_id, invalidate=True)
         return result.text
 
     async def _check_chat_mute(self, inbound: InboundMessage, session_id: str) -> bool:
@@ -947,6 +967,16 @@ class MessageRouter:
         if self._stopping:
             return "Agent is shutting down. Please try again later."
 
+        edit = self.control_group_work(session_id, inbound, "steer", prompt)
+        if edit is not None:
+            return edit
+        if (
+            inbound.is_group
+            and prompt.startswith("#")
+            and self._config.group_time_slicing
+        ):
+            return "No matching active work for your account."
+
         self._expire_pending(session_id)
         queue = self._pending.setdefault(session_id, deque())
         if len(queue) >= self._config.pending_messages.max_messages:
@@ -969,6 +999,61 @@ class MessageRouter:
             return "Steering prompt queued. Stopping the current agent run."
         await self._drain_pending(session_id)
         return "Prompt submitted."
+
+    def control_group_work(
+        self,
+        session_id: str,
+        inbound: InboundMessage,
+        action: Literal["list", "stop", "steer"],
+        args: str = "",
+    ) -> str | None:
+        """Control only the authenticated caller's work. None selects legacy routing."""
+        if not inbound.is_group or self._runner is None:
+            return None
+        runs = self._runner.run_tracker.runs_for(session_id)
+        items = [run.work for run in runs if run.work and not run.task.done()]
+        if not items:
+            return None
+        context = current_session.get()
+        owner = (
+            context.actor_account_key
+            if context and context.session_id == session_id
+            else ""
+        )
+        owned = [item for item in items if owner and item.owner == owner]
+        if action == "list":
+            return (
+                "\n".join(
+                    f"#{w.key} · {w.phase.value} · {w.decisions} decisions"
+                    for w in owned
+                )
+                or "No active work for your account."
+            )
+        text = args.strip()
+        target = ""
+        if action == "stop":
+            target = text.removeprefix("#")
+        elif text.startswith("#"):
+            target, _, text = text[1:].partition(" ")
+            if not target or not text.strip():
+                return "Usage: /steer #id <prompt>"
+        if target:
+            owned = [w for w in owned if w.key == target]
+        elif inbound.reply_to:
+            owned = [w for w in owned if inbound.reply_to in w.message_ids]
+        if not owned:
+            return "No matching active work for your account."
+        if len(owned) != 1:
+            return "Multiple active requests. Use /tasks and specify #id."
+        work = owned[0]
+        if action == "stop":
+            if work.phase in {Phase.DELIVERING, Phase.FINISHED}:
+                return "The reply is already being delivered."
+            work.stop.set()
+            return f"Stop requested for #{work.key}."
+        if not work.amend(text.strip()):
+            return f"Cannot accept another correction for #{work.key}."
+        return f"Correction queued for #{work.key} at the next decision."
 
     async def _dispatch_message(
         self,
@@ -1096,8 +1181,27 @@ class MessageRouter:
             return
 
         tracker = runner.run_tracker
-        if tracker.is_active(session_id):
-            self._expire_pending(session_id)
+        ctx = current_session.get()
+        owner = ctx.actor_account_key if ctx and ctx.session_id == session_id else ""
+        sliced = (
+            self._config.group_time_slicing
+            and inbound.is_group
+            and source_tag in {"user_input", "proactive_join", "steer"}
+            and getattr(runner, "supports_slices", False) is True
+        )
+        if sliced and self._pending.get(session_id):
+            await self._notify_expired(session_id)
+            if (
+                self._stopping
+                or self.get_active_session_id(_address_from_inbound(inbound))
+                != session_id
+            ):
+                return
+        if tracker.is_active(session_id) and (
+            not sliced or not self._can_admit_group(session_id, owner)
+        ):
+            if not sliced:
+                self._expire_pending(session_id)
             queue = self._pending.setdefault(session_id, deque())
             if pending_batch:
                 # Another run won the slot during routing/mute checks. These
@@ -1139,6 +1243,16 @@ class MessageRouter:
             return
 
         stop_event = asyncio.Event()
+        work = None
+        if sliced:
+            work = tracker.new_work(
+                session_id,
+                stop_event,
+                owner,
+                tuple(p.inbound.message_id for p in pending_batch)
+                or (inbound.message_id,),
+                proactive=source_tag == "proactive_join",
+            )
         task = asyncio.create_task(
             self._run_agent_in_background(
                 _AgentDispatchRequest(
@@ -1147,6 +1261,7 @@ class MessageRouter:
                     session_id=session_id,
                     workspace_id=workspace_id,
                     stop_event=stop_event,
+                    work=work,
                     source_tag=source_tag,
                     agent_instruction=agent_instruction,
                     reply_to_override=reply_to_override,
@@ -1160,7 +1275,10 @@ class MessageRouter:
                 )
             )
         )
-        tracker.start(session_id, task, stop_event)
+        tracker.start(session_id, task, stop_event, work=work)
+        if work:
+            # A task cancelled before entering its coroutine cannot run finally.
+            task.add_done_callback(lambda _: tracker.finish(session_id, stop_event))
         if len(pending_batch) > 1:
             logger.debug(
                 "router.pending_batch_dispatched",
@@ -1171,6 +1289,7 @@ class MessageRouter:
         logger.debug(
             "router.agent_dispatched",
             session_id=session_id,
+            work_id=work.key if work else "",
             workspace_id=workspace_id or "",
             **_inbound_log_fields(inbound),
         )
@@ -1221,6 +1340,7 @@ class MessageRouter:
                 attention_episode_id=request.attention_episode_id,
                 stop_event=request.stop_event,
                 inbound_batch=request.inbound_batch,
+                work=request.work,
             ):
                 self._log_agent_event(request.session_id, event)
                 await self._handle_agent_event(
@@ -1259,7 +1379,48 @@ class MessageRouter:
                     session_id=request.session_id,
                 )
         finally:
+            await self._close_progress(state)
             await self._finish_agent_run(request, state)
+
+    async def _work_progress(
+        self, request: _AgentDispatchRequest, state: _AgentDeliveryState
+    ) -> None:
+        """At most one delayed acknowledgement, never a second final result."""
+        work = request.work
+        assert work is not None
+        try:
+            await asyncio.wait_for(
+                state.finished.wait(), self._config.group_progress_seconds
+            )
+            return
+        except TimeoutError:
+            pass
+        if (
+            state.finished.is_set()
+            or work.stop.is_set()
+            or self._stopping
+            or work.phase in {Phase.DELIVERING, Phase.FINISHED}
+        ):
+            return
+        try:
+            receipt = await self._send_response(
+                request.inbound,
+                request.session_id,
+                f"这件事还在处理，群里可以继续聊。任务 #{work.key}",
+                reply_to_override=request.reply_to_override,
+            )
+            if receipt:
+                work.message_ids = (*work.message_ids, receipt)
+        except Exception:
+            logger.warning(
+                "router.work_progress_failed", work_id=work.key, exc_info=True
+            )
+
+    @staticmethod
+    async def _close_progress(state: _AgentDeliveryState) -> None:
+        state.finished.set()
+        if state.progress:
+            await asyncio.gather(state.progress, return_exceptions=True)
 
     def _group_run_input(self, request: _AgentDispatchRequest) -> GroupRunInput | None:
         address = _address_from_inbound(request.inbound)
@@ -1308,6 +1469,22 @@ class MessageRouter:
         state: _AgentDeliveryState,
     ) -> None:
         """Route one loop event to its delivery behavior."""
+        if event.type in {"text", "done"}:
+            await self._close_progress(state)
+        if request.work and request.work.invalidated:
+            state.cancelled = True
+            return
+        if request.work and request.stop_event.is_set() and event.type != "done":
+            return
+        if (
+            event.type == "tool_start"
+            and request.work
+            and state.progress is None
+            and request.source_tag == "user_input"
+            and request.inbound.mentions_bot
+            and self._config.group_progress_seconds > 0
+        ):
+            state.progress = asyncio.create_task(self._work_progress(request, state))
         if event.type == "text":
             await self._handle_agent_text(
                 request,
@@ -1418,7 +1595,7 @@ class MessageRouter:
         state: _AgentDeliveryState,
     ) -> None:
         """Publish one terminal event, release tracking, and drain the queue."""
-        request.runner.run_tracker.finish(request.session_id)
+        request.runner.run_tracker.finish(request.session_id, request.stop_event)
         terminal = self._terminal_status(state)
         event_type = AgentRunCancelled if state.cancelled else AgentRunFinished
         self._event_bus.publish_nowait(
@@ -1450,12 +1627,51 @@ class MessageRouter:
             return state.terminal_state
         return "completed"
 
-    def _expire_pending(self, session_id: str) -> None:
+    def _can_admit_group(self, session_id: str, owner: str) -> bool:
+        assert self._runner is not None
+        runs = self._runner.run_tracker.runs_for(session_id)
+        capacity = self._config.group_max_active_runs
+        # One prolific requester cannot fill all four default slots. Two
+        # independent turns by the same actor can still run side by side.
+        return (
+            len(runs) < capacity
+            and all(run.work for run in runs)
+            and sum(1 for run in runs if run.work and run.work.owner == owner)
+            < max(2, capacity - 1)
+        )
+
+    async def _notify_expired(self, session_id: str) -> None:
+        for pending in self._expire_pending(session_id):
+            if not (
+                self._config.group_time_slicing
+                and pending.inbound.is_group
+                and pending.source_tag == "user_input"
+                and not self._stopping
+                and self.get_active_session_id(_address_from_inbound(pending.inbound))
+                == session_id
+            ):
+                continue
+            token = current_session.set(pending.session_context)
+            try:
+                await self._send_response(
+                    pending.inbound,
+                    session_id,
+                    "这条请求排队太久，已过期，尚未执行。如果仍然需要，请重新发一次。",
+                    reply_to_override=pending.reply_to_override,
+                )
+            except Exception:
+                logger.warning(
+                    "router.expiry_notice_failed", session_id=session_id, exc_info=True
+                )
+            finally:
+                current_session.reset(token)
+
+    def _expire_pending(self, session_id: str) -> list[PendingMessage]:
         """Discard stale queued inputs before admission or dispatch."""
         queue = self._pending.get(session_id)
         cutoff = time.monotonic() - self._config.pending_messages.ttl_seconds
         if queue is None:
-            return
+            return []
         # Steering inserts at the front, so queue order is not timestamp order.
         remaining = deque(item for item in queue if item.queued_at > cutoff)
         expired = len(queue) - len(remaining)
@@ -1467,14 +1683,33 @@ class MessageRouter:
             logger.warning(
                 "router.pending_messages_expired", session_id=session_id, count=expired
             )
+        return [item for item in queue if item.queued_at <= cutoff]
 
     async def _drain_pending(self, session_id: str) -> None:
         """Dispatch a bounded compatible batch under its original actor context."""
-        self._expire_pending(session_id)
+        await self._notify_expired(session_id)
         while queue := self._pending.get(session_id):
-            batch = take_pending_batch(
-                queue, self._config.pending_messages, self._matcher
-            )
+            index = 0
+            if self._runner and self._runner.run_tracker.is_active(session_id):
+                first = self._runner.run_tracker.get(session_id)
+                if first and first.work:
+                    # Leave ineligible requests in place. Never join messages
+                    # across an intervening actor or an independent reply chain.
+                    for index, candidate in enumerate(queue):
+                        ctx = candidate.session_context
+                        if self._can_admit_group(
+                            session_id, ctx.actor_account_key if ctx else ""
+                        ):
+                            break
+                    else:
+                        return
+            if index:
+                batch = (queue[index],)
+                del queue[index]
+            else:
+                batch = take_pending_batch(
+                    queue, self._config.pending_messages, self._matcher
+                )
             pending = batch_anchor(batch)
             if not queue:
                 del self._pending[session_id]
@@ -1543,7 +1778,7 @@ class MessageRouter:
         *,
         reasoning: str = "",
         reply_to_override: str | None = None,
-    ) -> None:
+    ) -> str | None:
         """Send response through the originating channel."""
         if await self._check_chat_mute(inbound, session_id):
             return
@@ -1569,7 +1804,7 @@ class MessageRouter:
             default_reply_to=reply_to,
             **_inbound_log_fields(inbound),
         )
-        await self._send_outbound(
+        return await self._send_outbound(
             inbound,
             session_id,
             OutboundMessage(
@@ -1597,7 +1832,7 @@ class MessageRouter:
 
     async def _send_outbound(
         self, inbound: InboundMessage, session_id: str, outbound: OutboundMessage
-    ) -> None:
+    ) -> str | None:
         """Send an outbound message through the originating channel."""
         if not outbound.text and not outbound.attachments:
             logger.debug(
@@ -1690,6 +1925,7 @@ class MessageRouter:
             msg_id=msg_id,
             **_outbound_log_fields(outbound_message),
         )
+        return msg_id
 
     async def _cleanup_message_temp_files(
         self, outbound: OutboundMessage, *, session_id: str

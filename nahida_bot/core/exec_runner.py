@@ -23,6 +23,7 @@ from nahida_bot.core.task_runtime import (
     remaining_seconds,
 )
 from nahida_bot.core.task_runtime.admission import ServiceClass
+from nahida_bot.core.task_runtime.slices import group_tool_active
 
 EXEC_CLEANUP_BUDGET_SECONDS = 30.0
 _MAX_REQUEST_BYTES = 1_048_576
@@ -187,9 +188,14 @@ class ExecRunner:
             context.actor_account_key or context.session_id if context else "internal"
         )
         if service_class is None:
-            background = context is not None and (
-                context.platform == "agent"
-                or context.origin in {"cron_trigger", "subagent_task", "proactive_join"}
+            background = (
+                group_tool_active.get()
+                or context is not None
+                and (
+                    context.platform == "agent"
+                    or context.origin
+                    in {"cron_trigger", "subagent_task", "proactive_join"}
+                )
             )
             service_class = "background" if background else "interactive"
         return owner, service_class

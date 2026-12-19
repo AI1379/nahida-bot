@@ -330,6 +330,7 @@ class GroupReplayWindow:
     snapshot_at: datetime
     workspace_id: str | None
     input_ids: frozenset[str]
+    owner: str | None = None
 
     def includes(
         self, run: dict[str, Any], first: ContextMessage, started: datetime | None
@@ -340,6 +341,12 @@ class GroupReplayWindow:
         if started is None or ended is None or max(started, ended) > self.snapshot_at:
             return False
         if first.role != "user":
+            return False
+        # Group dialogue remains public. Tool receipts belong to the authenticated
+        # actor who requested the work, even after its execution has finished.
+        if self.owner is not None and (
+            not self.owner or (first.metadata or {}).get("work_owner") != self.owner
+        ):
             return False
         origin = (first.metadata or {}).get("run_origin")
         if origin is not None:

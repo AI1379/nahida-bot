@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -16,6 +17,7 @@ from nahida_bot.agent.tool_output import READ_OUTPUT
 from nahida_bot.core.task_runtime.deadlines import remaining_seconds
 
 if TYPE_CHECKING:
+    from nahida_bot.core.task_runtime.slices import WorkItem
     from nahida_bot.agent.providers.base import ChatProvider, ProviderResponse
 
 logger = structlog.get_logger(__name__)
@@ -137,6 +139,7 @@ class ModelCompactor:
         model: str | None = None,
         previous_summary: str = "",
         stop_event: asyncio.Event | None = None,
+        work: WorkItem | None = None,
     ) -> str | None:
         """Return a validated summary, or None so the caller can clip as before."""
         budget = self.builder.budget
@@ -149,7 +152,7 @@ class ModelCompactor:
         if timeout <= 0:
             return None
         task = asyncio.create_task(
-            self._summarize(messages, provider, model, previous_summary, timeout)
+            self._summarize(messages, provider, model, previous_summary, timeout, work)
         )
         stopped = asyncio.create_task(stop_event.wait()) if stop_event else None
         try:
@@ -179,6 +182,7 @@ class ModelCompactor:
         model: str | None,
         summary: str,
         timeout: float,
+        work: WorkItem | None = None,
     ) -> str | None:
         # This is a data-only projection: no images, reasoning, provider tools,
         # or workspace/persona instructions are sent to the summarizer.
@@ -208,9 +212,15 @@ class ModelCompactor:
                 prompt, length = self._fit_fragment(summary, text[offset:])
                 if length == 0:
                     return self._failed("input_budget")
-                response = await provider.chat(
-                    messages=prompt, tools=[], timeout_seconds=timeout, model=model
-                )
+                # Give direct requests a scheduling point between fragments.
+                async with (
+                    work.lane.decision(work) if work else nullcontext(True)
+                ) as granted:
+                    if not granted:
+                        return None
+                    response = await provider.chat(
+                        messages=prompt, tools=[], timeout_seconds=timeout, model=model
+                    )
                 summary = (response.content or "").strip()
                 if not self._valid_response(response):
                     return self._failed("invalid_response")

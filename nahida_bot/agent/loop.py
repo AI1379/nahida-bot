@@ -14,6 +14,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from nahida_bot.core.task_runtime import deadline_scope
+from nahida_bot.core.task_runtime.slices import (
+    Phase,
+    SliceDriver,
+    WorkItem,
+    group_tool_active,
+)
 from nahida_bot.core.tool_scope import restrict_delegation
 from nahida_bot.agent.tool_batch import execute_tool_batch
 from nahida_bot.agent.tool_output import (
@@ -242,6 +248,7 @@ class _LoopRequest:
     # by the authorization gate to resolve chat-domain scoped tools.
     chat_address: str
     group_reply_first: bool = False
+    work: WorkItem | None = None
 
 
 @dataclass(slots=True)
@@ -265,6 +272,10 @@ class _LoopRuntime:
     assistant_messages: list[ContextMessage] = field(default_factory=list)
     total_usage: TokenUsage = field(default_factory=TokenUsage)
     step: int = 0
+    phase: Phase = Phase.READY
+    pending: ProviderResponse | None = None
+    routed: bool = False
+    revision: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -361,6 +372,7 @@ class AgentLoop:
         sender_account_key: str = "",
         chat_address: str = "",
         group_reply_first: bool = False,
+        work: WorkItem | None = None,
     ) -> AsyncIterator[LoopEvent]:
         """Run the agent loop, yielding :class:`LoopEvent` as progress happens.
 
@@ -387,100 +399,22 @@ class AgentLoop:
             sender_account_key=sender_account_key,
             chat_address=chat_address,
             group_reply_first=group_reply_first,
+            work=work,
         )
         runtime = await self._start_loop_runtime(request)
+        driver = (
+            SliceDriver(f"work:{work.key}", lambda: self._advance(runtime))
+            if work
+            else None
+        )
         try:
-            for step in range(1, self.config.max_steps + 1):
-                runtime.step = step
-                if request.stop_event is not None and request.stop_event.is_set():
-                    yield await self._cancel_runtime(
-                        runtime,
-                        steps=max(step - 1, 0),
-                        final_response=self._latest_assistant_content(runtime),
-                    )
-                    return
-
-                outcome = await self._call_loop_step(runtime)
-                if outcome.display or outcome.reasoning:
-                    yield LoopEvent(
-                        type="text",
-                        text=outcome.display or None,
-                        reasoning=outcome.reasoning,
-                    )
-                await self._record_step_response(runtime, outcome)
-                response = outcome.response
-
-                if not response.tool_calls:
-                    yield await self._complete_without_tools(
-                        runtime,
-                        response=response,
-                        display=outcome.display,
-                    )
-                    return
-
-                if request.stop_event is not None and request.stop_event.is_set():
-                    yield await self._cancel_runtime(
-                        runtime,
-                        steps=step,
-                        final_response=outcome.display,
-                    )
-                    return
-
-                if self.tool_executor is None:
-                    logger.error(
-                        "agent_loop.tool_executor_missing",
-                        trace_id=runtime.trace.trace_id if runtime.trace else "",
-                        step=step,
-                        requested_tool_count=len(response.tool_calls),
-                        requested_tool_names=[tc.name for tc in response.tool_calls],
-                    )
-                    raise RuntimeError(
-                        "Provider requested tools but no tool executor is set"
-                    )
-
-                yield LoopEvent(
-                    type="tool_start",
-                    tool_names=[tc.name for tc in response.tool_calls],
+            terminal = False
+            while not terminal:
+                events, terminal = (
+                    await driver.receive() if driver else await self._advance(runtime)
                 )
-
-                executed_messages = await self._execute_tools(
-                    response=response,
-                    tools=request.tools,
-                    outputs=runtime.outputs,
-                    step=step,
-                    trace=runtime.trace,
-                    recorder=runtime.recorder,
-                    sender_account_key=request.sender_account_key,
-                    chat_address=request.chat_address,
-                    user_request=request.user_message,
-                    stop_event=request.stop_event,
-                )
-                runtime.tool_messages.extend(executed_messages)
-                runtime.active_turn_messages.extend(executed_messages)
-                self._append_tool_previews(runtime, executed_messages)
-                logger.debug(
-                    "agent_loop.tools_executed",
-                    trace_id=runtime.trace.trace_id if runtime.trace else "",
-                    step=step,
-                    tool_call_count=len(response.tool_calls),
-                    tool_message_count=len(executed_messages),
-                    tool_message_sources=[m.source for m in executed_messages],
-                )
-
-                yield LoopEvent(
-                    type="tool_end",
-                    tool_summary=f"{len(executed_messages)} tool(s) completed",
-                )
-
-                if request.stop_event is not None and request.stop_event.is_set():
-                    yield await self._cancel_runtime(
-                        runtime,
-                        steps=step,
-                        final_response=self._latest_assistant_content(runtime),
-                    )
-                    return
-
-            yield await self._max_steps_event(runtime)
+                for event in events:
+                    yield event
         except _StopRequested:
             yield await self._stop_during_provider_event(runtime)
         except ProviderError as exc:
@@ -489,8 +423,191 @@ class AgentLoop:
             # Guarantee the ledger run is finalized even if an unexpected
             # exception escapes the known exit paths. A no-op when an exit
             # path already recorded a terminal event.
+            if driver:
+                await driver.close()
+            runtime.phase = Phase.FINISHED
+            if request.work:
+                request.work.phase = Phase.FINISHED
             runtime.outputs.clear()
             await runtime.recorder.ensure_finalized()
+
+    async def _advance(self, runtime: _LoopRuntime) -> tuple[list[LoopEvent], bool]:
+        """Dispatch one state transition. Only a terminal transition ends the run."""
+        request = runtime.request
+        if runtime.phase == Phase.WAITING_TOOLS:
+            response = runtime.pending
+            if response is None:
+                raise RuntimeError("Missing pending tool batch")
+            messages = await self._tool_batch(runtime, response)
+            self.accept_batch(runtime, messages)
+            return [
+                LoopEvent(
+                    type="tool_end", tool_summary=f"{len(messages)} tool(s) completed"
+                )
+            ], False
+
+        if request.stop_event is not None and request.stop_event.is_set():
+            return [
+                await self._cancel_runtime(
+                    runtime,
+                    steps=runtime.step,
+                    final_response=self._latest_assistant_content(runtime),
+                )
+            ], True
+        if runtime.step >= self.config.max_steps:
+            return [await self._max_steps_event(runtime)], True
+
+        outcome = await self.step(runtime)
+        if outcome is None:
+            return [], False
+        response = outcome.response
+        events = []
+        # Tool preambles go stale when other people speak in between.
+        if (outcome.display or outcome.reasoning) and not (
+            request.work and response.tool_calls
+        ):
+            events.append(
+                LoopEvent(
+                    type="text",
+                    text=outcome.display or None,
+                    reasoning=outcome.reasoning,
+                )
+            )
+        if not response.tool_calls:
+            events.append(
+                await self._complete_without_tools(
+                    runtime, response=response, display=outcome.display
+                )
+            )
+            return events, True
+        if self.tool_executor is None:
+            raise RuntimeError("Provider requested tools but no tool executor is set")
+        runtime.pending = response
+        events.append(
+            LoopEvent(
+                type="tool_start", tool_names=[tc.name for tc in response.tool_calls]
+            )
+        )
+        return events, False
+
+    async def step(self, runtime: _LoopRuntime) -> _StepResponse | None:
+        """Commit one model decision. A routing handoff returns to the ready queue."""
+        if runtime.phase != Phase.READY:
+            raise RuntimeError(f"Cannot advance work in {runtime.phase}")
+        runtime.step += 1
+        request = runtime.request
+        work = request.work
+        try:
+            if work and not await work.acquire():
+                raise _StopRequested
+            if request.stop_event is not None and request.stop_event.is_set():
+                raise _StopRequested
+            runtime.phase = Phase.DECIDING
+            if work:
+                await self._refresh_work(runtime, work)
+                runtime.revision = work.revision
+                if work.stop.is_set():
+                    raise _StopRequested
+            response = await self._call_loop_step(runtime)
+            if response is None:
+                runtime.step -= 1  # The group selector is outside the task budget.
+                runtime.phase = Phase.READY
+                return None
+            if work and runtime.revision != work.revision:
+                # A correction won the race with generation. No stale tool call,
+                # draft or orphan result may enter the new version.
+                if response.usage:
+                    runtime.total_usage = self._merge_usage(
+                        runtime.total_usage, response.usage
+                    )
+                runtime.phase = Phase.READY
+                return None
+            outcome = self._consume_response(runtime, response)
+            runtime.phase = (
+                Phase.WAITING_TOOLS if response.tool_calls else Phase.DELIVERING
+            )
+            if work:
+                work.phase = runtime.phase
+            await self._record_step_response(runtime, outcome)
+            return outcome
+        finally:
+            if work:
+                await work.release()
+
+    @staticmethod
+    async def _refresh_work(runtime: _LoopRuntime, work: WorkItem) -> None:
+        updates = await work.public_updates()
+        runtime.history = [m for m in runtime.history if m.source != "session_updates"]
+        if updates:
+            runtime.history.append(
+                ContextMessage(
+                    role="user",
+                    source="session_updates",
+                    content=updates,
+                    metadata={"ephemeral": True},
+                )
+            )
+        if work.changes:
+            original = runtime.active_turn_messages[0]
+            correction = (
+                "\nLatest corrections to this request from the original sender, in order:\n"
+                + json.dumps(work.changes, ensure_ascii=False)
+            )
+            runtime.active_prompt_messages[0] = replace(
+                original,
+                content=original.content + correction,
+                parts=[*original.parts, ContextPart(type="text", text=correction)]
+                if original.parts
+                else [],
+            )
+
+    async def _tool_batch(
+        self, runtime: _LoopRuntime, response: ProviderResponse
+    ) -> list[ContextMessage]:
+        request = runtime.request
+        return await self._execute_tools(
+            response=response,
+            tools=request.tools,
+            outputs=runtime.outputs,
+            step=runtime.step,
+            trace=runtime.trace,
+            recorder=runtime.recorder,
+            sender_account_key=request.sender_account_key,
+            chat_address=request.chat_address,
+            user_request=request.user_message
+            + (
+                "\n" + "\n".join(request.work.changes)
+                if request.work and request.work.changes
+                else ""
+            ),
+            stop_event=request.stop_event,
+            work=request.work,
+            revision=runtime.revision,
+        )
+
+    def accept_batch(
+        self, runtime: _LoopRuntime, messages: list[ContextMessage]
+    ) -> None:
+        """Accept one completed batch in call order without touching the public timeline."""
+        if runtime.phase != Phase.WAITING_TOOLS or runtime.pending is None:
+            raise RuntimeError("Unexpected tool completion")
+        if [c.call_id for c in runtime.pending.tool_calls] != [
+            (m.metadata or {}).get("tool_call_id") for m in messages
+        ]:
+            raise RuntimeError("Tool completion belongs to another batch")
+        runtime.pending = None
+        runtime.tool_messages.extend(messages)
+        runtime.active_turn_messages.extend(messages)
+        self._append_tool_previews(runtime, messages)
+        runtime.phase = Phase.READY
+        logger.debug(
+            "agent_loop.tools_executed",
+            trace_id=runtime.trace.trace_id if runtime.trace else "",
+            step=runtime.step,
+            tool_call_count=len(messages),
+            tool_message_count=len(messages),
+            tool_message_sources=[m.source for m in messages],
+        )
 
     @staticmethod
     def _append_tool_previews(
@@ -508,19 +625,16 @@ class AgentLoop:
         share = available // len(messages)
         active.extend(runtime.outputs.project(m, share=share) for m in messages)
 
-    async def _call_loop_step(self, runtime: _LoopRuntime) -> _StepResponse:
+    async def _call_loop_step(self, runtime: _LoopRuntime) -> ProviderResponse | None:
         """Build one prompt, call the provider, and update in-memory state."""
         request = runtime.request
         if (
-            runtime.step == 1
+            not runtime.routed
             and request.group_reply_first
             and self.config.group_reply_timeout_seconds
         ):
-            response = await self._group_reply(runtime)
-            if response is not None:
-                return self._consume_response(runtime, response)
-            if request.stop_event is not None and request.stop_event.is_set():
-                raise _StopRequested
+            runtime.routed = True
+            return await self._group_reply(runtime)
         base = runtime.context_builder
         prefix = base.build_prefix(
             system_prompt=runtime.effective_system_prompt,
@@ -572,6 +686,7 @@ class AgentLoop:
             session_id=request.session_id,
             estimated_message_tokens=estimated_messages,
             estimated_tool_tokens=base.budget.tool_tokens,
+            work=request.work,
         )
         runtime.measurement = InputMeasurement.capture(
             prompt_messages,
@@ -579,7 +694,7 @@ class AgentLoop:
             response.usage,
             getattr(runtime.provider, "api_family", ""),
         )
-        return self._consume_response(runtime, response)
+        return response
 
     async def _group_reply(self, runtime: _LoopRuntime) -> ProviderResponse | None:
         """Answer conversational turns directly, or request the normal task loop.
@@ -619,6 +734,7 @@ class AgentLoop:
                     session_id=request.session_id,
                     estimated_message_tokens=builder._estimate_tokens(messages),
                     estimated_tool_tokens=builder.budget.tool_tokens,
+                    work=request.work,
                 )
         except TimeoutError as exc:
             raise ProviderError("group_reply_timeout", "Group reply timed out") from exc
@@ -702,12 +818,18 @@ class AgentLoop:
                 attempts=guard.attempts,
             )
             return False
+        work = runtime.request.work
+        if work:
+            await work.release()
         summary = await ModelCompactor(builder).summarize(
             [*runtime.history, *older],
             provider=runtime.provider,
             model=runtime.request.model,
             stop_event=runtime.request.stop_event,
+            work=work,
         )
+        if work and not await work.acquire():
+            raise _StopRequested
         if summary is None:
             guard.stopped = "summary_failed"
             return False
@@ -805,7 +927,13 @@ class AgentLoop:
                 source="user_input",
                 content=request.user_message,
                 parts=list(request.user_parts or []),
-                metadata={"run_origin": request.origin} if request.origin else None,
+                metadata=(
+                    {"run_origin": request.origin, "work_owner": request.work.owner}
+                    if request.work
+                    else {"run_origin": request.origin}
+                    if request.origin
+                    else None
+                ),
             )
         ]
         logger.debug(
@@ -1171,6 +1299,7 @@ class AgentLoop:
         session_id: str | None = None,
         estimated_message_tokens: int = 0,
         estimated_tool_tokens: int = 0,
+        work: WorkItem | None = None,
     ) -> ProviderResponse:
         active_provider = provider or self.provider
         attempts = 0
@@ -1274,6 +1403,8 @@ class AgentLoop:
                 )
                 if not can_retry:
                     raise
+                if work:
+                    await work.release()
                 if stop_event is not None:
                     # Honor a stop that arrived during the failed call, and make
                     # the backoff itself interruptible so /stop during retry is
@@ -1293,6 +1424,8 @@ class AgentLoop:
                         raise _StopRequested
                 else:
                     await asyncio.sleep(self.config.retry_backoff_seconds)
+                if work and not await work.acquire():
+                    raise _StopRequested
 
     async def _call_chat_interruptible(
         self,
@@ -1571,6 +1704,8 @@ class AgentLoop:
         response: ProviderResponse,
         tools: list[ToolDefinition] | None,
         outputs: ToolOutputWindow | None = None,
+        work: WorkItem | None = None,
+        revision: int = 0,
         step: int = 0,
         trace: Trace | None = None,
         recorder: RunRecorder | None = None,
@@ -1614,6 +1749,12 @@ class AgentLoop:
                     tool_call=tool_call, definitions=definitions
                 )
             )
+            if work and work.revision != revision:
+                validation_error = ToolExecutionResult.error(
+                    code="request_updated",
+                    message="Request changed before dispatch. Reconsider the action.",
+                    retryable=False,
+                )
             if validation_error is not None:
                 logger.warning(
                     "agent_loop.tool_call_rejected",
@@ -1648,6 +1789,8 @@ class AgentLoop:
                 user_request=user_request,
                 tool_description=definitions[tool_call.name].description,
                 stop_event=stop_event,
+                work=work,
+                revision=revision,
             )
             message = self._build_tool_message(
                 tool_call=tool_call,
@@ -1717,6 +1860,8 @@ class AgentLoop:
         user_request: str = "",
         tool_description: str = "",
         stop_event: asyncio.Event | None = None,
+        work: WorkItem | None = None,
+        revision: int = 0,
     ) -> tuple[ToolExecutionResult, int, str]:
         if self.tool_executor is None:
             raise RuntimeError("Tool executor is not set")
@@ -1808,6 +1953,8 @@ class AgentLoop:
                     tool_call,
                     timeout_seconds=timeout_seconds,
                     stop_event=stop_event,
+                    work=work,
+                    revision=revision,
                 )
                 result = self._coerce_tool_result(raw_result)
             except TimeoutError:
@@ -1904,13 +2051,41 @@ class AgentLoop:
         *,
         timeout_seconds: float,
         stop_event: asyncio.Event | None,
+        work: WorkItem | None = None,
+        revision: int = 0,
     ) -> ToolExecutionResult:
         """Stop the tool locally while letting the outer run persist its transcript."""
         assert self.tool_executor is not None
         if stop_event is not None and stop_event.is_set():
             return self._cancelled_tool_result()
+        executor = self.tool_executor
+
+        async def execute() -> ToolExecutionResult:
+            if work is None:
+                return await executor.execute(tool_call)
+            # Recheck after authorization, retries and the side-effect barrier.
+            # Cancelling a waiter must not start an obsolete command.
+            token = group_tool_active.set(True)
+            try:
+                async with (
+                    nullcontext()
+                    if executor.parallel_safe(tool_call)
+                    else work.lane.side_effects
+                ):
+                    if work.stop.is_set():
+                        return self._cancelled_tool_result()
+                    if work.revision != revision:
+                        return ToolExecutionResult.error(
+                            code="request_updated",
+                            message="Request changed before execution.",
+                            retryable=False,
+                        )
+                    return await executor.execute(tool_call)
+            finally:
+                group_tool_active.reset(token)
+
         with deadline_scope(timeout_seconds):
-            operation = asyncio.ensure_future(self.tool_executor.execute(tool_call))
+            operation = asyncio.create_task(execute())
             stop = (
                 asyncio.create_task(stop_event.wait())
                 if stop_event is not None
