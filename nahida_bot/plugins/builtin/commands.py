@@ -46,7 +46,7 @@ from nahida_bot.core.chat_address import (
 from nahida_bot.core.context import current_session
 from nahida_bot.core.events import AgentStopPayload, AgentStopRequested
 from nahida_bot.core.exec_env import build_exec_env, exec_venv_path
-from nahida_bot.core.exec_runner import ExecCommandError, ExecRunner
+from nahida_bot.core.exec_runner import ExecCommandError, ExecOutcome, ExecRunner
 from nahida_bot.core.runtime_settings import (
     REASONING_EFFORTS,
     runtime_settings_from_meta,
@@ -368,7 +368,13 @@ class BuiltinCommandsPlugin(Plugin):
         output += (
             f"Working directory: {self._format_working_directory(cwd, cwd_notes)}\n"
         )
-        if result.termination_reason == "timeout":
+        if result.outcome is ExecOutcome.INDETERMINATE:
+            output += (
+                f"Execution outcome uncertain ({result.termination_reason}). "
+                "Check for side effects before retrying. "
+                f"{result.error}\n"
+            )
+        elif result.termination_reason == "timeout":
             effective_timeout = result.execution_timeout_seconds or actual_timeout
             output += f"Command timed out after {effective_timeout:g}s.\n"
         elif not result.succeeded:
@@ -410,7 +416,10 @@ class BuiltinCommandsPlugin(Plugin):
                 reason=result.termination_reason,
                 peak_rss_bytes=result.peak_rss_bytes,
             )
-            raise ExecCommandError(result.termination_reason, output)
+            code = result.termination_reason
+            if code == "completed":
+                code = "indeterminate"
+            raise ExecCommandError(code, output)
         return output
 
     @staticmethod

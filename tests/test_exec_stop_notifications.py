@@ -56,6 +56,19 @@ async def test_memory_limit_has_actionable_tool_result(tmp_path):
     assert "Resize images" in output
 
 
+async def test_unconfirmed_cleanup_overrides_zero_exit(tmp_path):
+    api = _FakeAPI()
+    api.workspace_root = tmp_path
+    plugin = BuiltinCommandsPlugin(api, _manifest())
+    plugin._exec_runner.run = AsyncMock(
+        return_value=ExecResult(0, started=True, cleanup_succeeded=False)
+    )
+    with pytest.raises(ExecCommandError) as caught:
+        await plugin._tool_exec("synthetic")
+    assert caught.value.code == "indeterminate"
+    assert "side effects" in str(caught.value)
+
+
 async def test_exec_cancellation_propagates(tmp_path):
     api = _FakeAPI()
     api.workspace_root = tmp_path

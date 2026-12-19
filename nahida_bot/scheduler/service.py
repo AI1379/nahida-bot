@@ -16,7 +16,7 @@ from croniter import croniter
 from nahida_bot.core.chat_address import ChatAddress
 from nahida_bot.core.system_text import format_system_text
 from nahida_bot.core.context import SessionContext, current_session
-from nahida_bot.core.exec_runner import ExecRunner
+from nahida_bot.core.exec_runner import ExecOutcome, ExecRunner
 from nahida_bot.core.task_runtime import deadline_scope
 from nahida_bot.core.tool_scope import restrict_delegation
 from nahida_bot.core.outbound import (
@@ -60,6 +60,10 @@ class _Unchanged(Enum):
 
 class _ExecutionDeferred(Exception):
     """The script never started; this is not an Agent fallback condition."""
+
+
+class _ExecutionBlocked(Exception):
+    """Automatic retry or alternative execution would be unsafe."""
 
 
 class SchedulerService:
@@ -780,12 +784,22 @@ class SchedulerService:
                 await self.on_job_event(
                     "blocked", job.job_id, success=False, error="chat_access_denied"
                 )
+        except _ExecutionBlocked as exc:
+            await self._repo.cancel_job(job.job_id, reason=str(exc))
+            logger.warning(
+                "scheduler.script_blocked", job_id=job.job_id, reason=str(exc)
+            )
+            if self.on_job_event is not None:
+                await self.on_job_event(
+                    "blocked", job.job_id, success=False, error=str(exc)
+                )
         except _ExecutionDeferred as exc:
             self._admission_retries[job.job_id] = monotonic() + min(
                 self._config.failure_retry_seconds, 30
             )
             await self._repo.release_claim(job.job_id, scheduled_at=job.next_fire_at)
-            logger.info("scheduler.fire_deferred", job_id=job.job_id, reason=str(exc))
+            log = logger.warning if str(exc) == "execution_unavailable" else logger.info
+            log("scheduler.fire_deferred", job_id=job.job_id, reason=str(exc))
             if self.on_job_event is not None:
                 await self.on_job_event("deferred", job.job_id, reason=str(exc))
         except TimeoutError:
@@ -1011,6 +1025,10 @@ class SchedulerService:
                     duration_seconds=round(script_result.duration_seconds, 3),
                 )
                 return
+            if script_result.outcome is not ExecOutcome.FAILED:
+                raise _ExecutionBlocked(
+                    f"script_{script_result.outcome.value}: {script_result.termination_reason}"
+                )
             logger.warning(
                 "scheduler.script_fallback",
                 job_id=job.job_id,

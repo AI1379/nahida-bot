@@ -7,6 +7,7 @@ import json
 import math
 import sys
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -28,6 +29,52 @@ from nahida_bot.core.task_runtime.slices import group_tool_active
 EXEC_CLEANUP_BUDGET_SECONDS = 30.0
 _MAX_REQUEST_BYTES = 1_048_576
 logger = structlog.get_logger(__name__)
+
+
+class ExecOutcome(StrEnum):
+    """Decisions shared by interactive execution and scheduled scripts."""
+
+    DEFERRED = "deferred"
+    REJECTED = "rejected"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    INDETERMINATE = "indeterminate"
+
+
+def classify_execution(
+    reason: str,
+    returncode: int | None,
+    started: bool | None,
+    cleanup_succeeded: bool | None,
+) -> ExecOutcome:
+    """Only a known, completed attempt can justify an Agent fallback."""
+    if cleanup_succeeded is False:
+        return ExecOutcome.INDETERMINATE
+    if started is False and returncode is None:
+        if reason in {
+            "busy",
+            "queue_full",
+            "queue_timeout",
+            "execution_unavailable",
+            "host_memory_pressure",
+        }:
+            return ExecOutcome.DEFERRED
+        if reason in {"request_too_large", "spawn_error"}:
+            return ExecOutcome.REJECTED
+    # Older in-process callers only reported the exit code. The wire decoder
+    # requires explicit startup and cleanup evidence from both supervisors.
+    if started is False or type(returncode) is not int:
+        return ExecOutcome.INDETERMINATE
+    if reason == "completed" and returncode == 0:
+        return ExecOutcome.SUCCEEDED
+    if (reason == "exit_error" and returncode != 0) or reason in {
+        "timeout",
+        "memory_limit_exceeded",
+        "process_limit_exceeded",
+        "host_memory_pressure",
+    }:
+        return ExecOutcome.FAILED
+    return ExecOutcome.INDETERMINATE
 
 
 class ExecCommandError(RuntimeError):
@@ -54,8 +101,17 @@ class ExecResult:
     execution_timeout_seconds: float | None = None
 
     @property
+    def outcome(self) -> ExecOutcome:
+        return classify_execution(
+            self.termination_reason,
+            self.returncode,
+            self.started,
+            self.cleanup_succeeded,
+        )
+
+    @property
     def succeeded(self) -> bool:
-        return self.returncode == 0 and self.termination_reason == "completed"
+        return self.outcome is ExecOutcome.SUCCEEDED
 
     @property
     def memory_limited(self) -> bool:
@@ -225,7 +281,7 @@ class ExecRunner:
                 command, timeout=timeout, cwd=cwd, env=env, reservation=lease
             )
             if (
-                result.termination_reason in {"cleanup_failed", "supervisor_error"}
+                result.outcome is ExecOutcome.INDETERMINATE
                 and result.cleanup_succeeded is not True
             ):
                 self.admission.quarantine(lease)
@@ -352,7 +408,7 @@ class ExecRunner:
                     termination_reason="supervisor_error",
                     error=diagnostic or f"Supervisor exited {proc.returncode}",
                 )
-            return ExecResult(**json.loads(raw))
+            return self._decode_response(raw)
         except asyncio.CancelledError:
             if proc is None:
                 try:
@@ -375,6 +431,21 @@ class ExecRunner:
                 if response is not None:
                     response.cancel()
                     await asyncio.gather(response, return_exceptions=True)
+
+    @staticmethod
+    def _decode_response(raw: str) -> ExecResult:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or "termination_reason" not in payload:
+            raise ValueError("Missing supervisor termination reason")
+        result = ExecResult(**payload)
+        if (
+            type(result.started) is not bool
+            or type(result.cleanup_succeeded) is not bool
+            or not isinstance(result.termination_reason, str)
+            or (result.returncode is not None and type(result.returncode) is not int)
+        ):
+            raise ValueError("Missing or invalid supervisor evidence")
+        return result
 
     @staticmethod
     async def _wait_retained(task: asyncio.Task[Any]) -> bool:

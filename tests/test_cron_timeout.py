@@ -57,6 +57,100 @@ async def test_admission_deferral_keeps_occurrence_without_agent_or_failure(reas
         await engine.close()
 
 
+async def test_c1_last_slot_quarantined_defers_without_start_or_fallback(monkeypatch):
+    from nahida_bot.core.exec_runner import ExecResult, ExecRunner
+
+    engine, repo = await _repo()
+    try:
+        job = replace(
+            _job(),
+            executor_type="script_then_agent",
+            script_command="synthetic",
+            failure_count=2,
+        )
+        await repo.insert_job(job)
+        runner = ExecRunner(max_concurrency=1, min_available_memory_mb=0)
+        pool = runner.admission
+        async with pool.slot("previous", "interactive", 1) as lease:
+            pool.quarantine(lease)
+        start = AsyncMock(
+            return_value=ExecResult(0, started=True, cleanup_succeeded=True)
+        )
+        monkeypatch.setattr(runner, "_run", start)
+        service = SchedulerService(repo, exec_runner=runner)
+        service._execute_agent_fire = AsyncMock()
+        service.on_job_event = AsyncMock()
+        (claimed,) = await repo.claim_due_jobs(datetime.now(UTC).isoformat(), limit=1)
+        await service._fire_job(claimed)
+
+        start.assert_not_awaited()
+        service._execute_agent_fire.assert_not_awaited()
+        service.on_job_event.assert_awaited_once_with(
+            "deferred", job.job_id, reason="execution_unavailable"
+        )
+        assert await repo.get_job(job.job_id) == job
+        assert job.job_id in service._admission_retries
+        assert pool.snapshot["quarantined"] == 1
+
+        # Simulate the next poll after cooldown and verified cleanup.
+        pool.release_quarantine(lease)
+        (claimed,) = await repo.claim_due_jobs(datetime.now(UTC).isoformat(), limit=1)
+        await service._fire_job(claimed)
+        start.assert_awaited_once()
+        service._execute_agent_fire.assert_not_awaited()
+        assert (await repo.get_job(job.job_id)).run_count == 1
+    finally:
+        await engine.close()
+
+
+@pytest.mark.parametrize(
+    "reason,started,code,clean",
+    [
+        ("request_too_large", False, None, None),
+        ("spawn_error", False, None, True),
+        ("supervisor_error", None, None, None),
+        ("cleanup_failed", True, 0, False),
+        ("completed", True, 0, False),
+        ("parent_disconnected", True, 1, True),
+        ("new_reason", True, 1, True),
+        ("exit_error", False, 1, True),
+    ],
+)
+async def test_c1_unsafe_attempt_is_not_retried_or_replaced(
+    reason, started, code, clean
+):
+    from nahida_bot.core.exec_runner import ExecResult, ExecRunner
+
+    engine, repo = await _repo()
+    try:
+        job = replace(
+            _job(), executor_type="script_then_agent", script_command="synthetic"
+        )
+        await repo.insert_job(job)
+        (claimed,) = await repo.claim_due_jobs(datetime.now(UTC).isoformat(), limit=1)
+        runner = ExecRunner()
+        runner.run = AsyncMock(
+            return_value=ExecResult(
+                code,
+                termination_reason=reason,
+                started=started,
+                cleanup_succeeded=clean,
+            )
+        )
+        service = SchedulerService(repo, exec_runner=runner)
+        service._execute_agent_fire = AsyncMock()
+        await service._fire_job(claimed)
+        service._execute_agent_fire.assert_not_awaited()
+        stored = await repo.get_job(job.job_id)
+        assert not stored.is_active and stored.claimed_at is None
+        assert stored.run_count == stored.failure_count == 0
+        assert stored.next_fire_at == job.next_fire_at
+        assert reason in stored.last_error
+        assert not await repo.claim_due_jobs(datetime.now(UTC).isoformat(), limit=1)
+    finally:
+        await engine.close()
+
+
 async def test_running_memory_pressure_is_not_mistaken_for_admission():
     from nahida_bot.core.exec_runner import ExecResult, ExecRunner
 

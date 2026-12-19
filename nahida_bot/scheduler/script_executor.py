@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from time import monotonic
 
 from nahida_bot.core.exec_env import build_exec_env
-from nahida_bot.core.exec_runner import ExecRunner
+from nahida_bot.core.exec_runner import ExecOutcome, ExecRunner, classify_execution
 from nahida_bot.scheduler.models import CronJob
 
 _OUTPUT_LIMIT_CHARS = 12000
@@ -33,20 +33,27 @@ class ScriptExecutionResult:
     started: bool | None = None
     queue_wait_seconds: float = 0.0
     execution_timeout_seconds: float | None = None
+    cleanup_succeeded: bool | None = None
+
+    @property
+    def outcome(self) -> ExecOutcome:
+        return classify_execution(
+            self.termination_reason,
+            self.return_code,
+            self.started,
+            self.cleanup_succeeded,
+        )
 
     @property
     def admission_deferred(self) -> bool:
-        return self.termination_reason in {"busy", "queue_full", "queue_timeout"} or (
-            self.termination_reason == "host_memory_pressure" and self.started is False
-        )
+        return self.outcome is ExecOutcome.DEFERRED
 
     @property
     def succeeded(self) -> bool:
         return (
-            self.return_code == 0
+            self.outcome is ExecOutcome.SUCCEEDED
             and not self.timed_out
             and not self.spawn_error
-            and self.termination_reason == "completed"
         )
 
 
@@ -75,8 +82,8 @@ async def execute_script(
             working_dir=job.script_working_dir,
             return_code=None,
             duration_seconds=monotonic() - started_at,
-            spawn_error=f"{type(exc).__name__}: {exc}",
-            termination_reason="spawn_error",
+            error=f"{type(exc).__name__}: {exc}",
+            termination_reason="supervisor_error",
         )
     return ScriptExecutionResult(
         command=job.script_command,
@@ -91,6 +98,7 @@ async def execute_script(
         peak_rss_bytes=result.peak_rss_bytes,
         error=result.error,
         started=result.started,
+        cleanup_succeeded=result.cleanup_succeeded,
         queue_wait_seconds=result.queue_wait_seconds,
         execution_timeout_seconds=result.execution_timeout_seconds,
         truncated=result.truncated
@@ -110,6 +118,7 @@ def render_fallback_context(job: CronJob, result: ScriptExecutionResult) -> str:
         "spawn_error": result.spawn_error,
         "termination_reason": result.termination_reason,
         "started": result.started,
+        "cleanup_succeeded": result.cleanup_succeeded,
         "queue_wait_seconds": result.queue_wait_seconds,
         "execution_timeout_seconds": result.execution_timeout_seconds,
         "peak_rss_bytes": result.peak_rss_bytes,
