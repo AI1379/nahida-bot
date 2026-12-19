@@ -467,7 +467,6 @@ class RouterConfigModel(BaseModel):
     agent_enabled: bool = True
     group_time_slicing: bool = True
     group_max_active_runs: int = Field(default=4, ge=1, le=16)
-    group_progress_seconds: float = Field(default=8.0, ge=0, allow_inf_nan=False)
     command_timeout_seconds: float = Field(default=30.0, ge=0)
     command_timeout_message: str = "Command timed out. Please try again later."
     reply_to_inbound: bool = True

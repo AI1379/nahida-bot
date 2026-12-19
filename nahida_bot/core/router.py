@@ -89,7 +89,6 @@ class RouterConfig:
     )
     group_time_slicing: bool = True
     group_max_active_runs: int = 4
-    group_progress_seconds: float = 8.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -127,8 +126,6 @@ class _AgentDeliveryState:
     crashed: bool = False
     done_error: str = ""
     terminal_state: str = ""
-    progress: asyncio.Task[None] | None = None
-    finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass(slots=True, frozen=True)
@@ -1379,48 +1376,7 @@ class MessageRouter:
                     session_id=request.session_id,
                 )
         finally:
-            await self._close_progress(state)
             await self._finish_agent_run(request, state)
-
-    async def _work_progress(
-        self, request: _AgentDispatchRequest, state: _AgentDeliveryState
-    ) -> None:
-        """At most one delayed acknowledgement, never a second final result."""
-        work = request.work
-        assert work is not None
-        try:
-            await asyncio.wait_for(
-                state.finished.wait(), self._config.group_progress_seconds
-            )
-            return
-        except TimeoutError:
-            pass
-        if (
-            state.finished.is_set()
-            or work.stop.is_set()
-            or self._stopping
-            or work.phase in {Phase.DELIVERING, Phase.FINISHED}
-        ):
-            return
-        try:
-            receipt = await self._send_response(
-                request.inbound,
-                request.session_id,
-                f"这件事还在处理，群里可以继续聊。任务 #{work.key}",
-                reply_to_override=request.reply_to_override,
-            )
-            if receipt:
-                work.message_ids = (*work.message_ids, receipt)
-        except Exception:
-            logger.warning(
-                "router.work_progress_failed", work_id=work.key, exc_info=True
-            )
-
-    @staticmethod
-    async def _close_progress(state: _AgentDeliveryState) -> None:
-        state.finished.set()
-        if state.progress:
-            await asyncio.gather(state.progress, return_exceptions=True)
 
     def _group_run_input(self, request: _AgentDispatchRequest) -> GroupRunInput | None:
         address = _address_from_inbound(request.inbound)
@@ -1469,22 +1425,11 @@ class MessageRouter:
         state: _AgentDeliveryState,
     ) -> None:
         """Route one loop event to its delivery behavior."""
-        if event.type in {"text", "done"}:
-            await self._close_progress(state)
         if request.work and request.work.invalidated:
             state.cancelled = True
             return
         if request.work and request.stop_event.is_set() and event.type != "done":
             return
-        if (
-            event.type == "tool_start"
-            and request.work
-            and state.progress is None
-            and request.source_tag == "user_input"
-            and request.inbound.mentions_bot
-            and self._config.group_progress_seconds > 0
-        ):
-            state.progress = asyncio.create_task(self._work_progress(request, state))
         if event.type == "text":
             await self._handle_agent_text(
                 request,

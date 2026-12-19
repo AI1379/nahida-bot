@@ -683,7 +683,6 @@ agent_runtime:
 #   agent_enabled: true                 # 是否启用 Agent
 #   group_time_slicing: true            # 同群模型决策串行，工具等待期间可以处理其他请求
 #   group_max_active_runs: 4            # 每群同时保留的工作数，达到上限后走待处理队列
-#   group_progress_seconds: 8           # 群里直接提及时，从首批工具开始计时，0 关闭进度回执
 #   command_timeout_seconds: 30.0       # 命令执行超时（秒）
 #   command_timeout_message: "Command timed out. Please try again later."
 #   reply_to_inbound: true              # 默认是否引用回复触发消息；平台插件可覆盖

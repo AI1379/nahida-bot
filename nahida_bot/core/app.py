@@ -1124,7 +1124,6 @@ class Application:
                     group_context_enabled=self.settings.router.group_context.enabled,
                     group_time_slicing=self.settings.router.group_time_slicing,
                     group_max_active_runs=self.settings.router.group_max_active_runs,
-                    group_progress_seconds=self.settings.router.group_progress_seconds,
                     pending_messages=self.settings.router.pending_messages,
                     enable_silent_reply=self.settings.enable_silent_reply,
                 ),

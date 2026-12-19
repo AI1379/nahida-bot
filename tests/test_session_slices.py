@@ -136,7 +136,14 @@ class TestModel(ChatProvider):
 
 @asynccontextmanager
 async def scenario(
-    *, parallel=1, retry=False, enabled=True, cap=4, reply_first=True, safe=True
+    *,
+    parallel=1,
+    retry=False,
+    enabled=True,
+    cap=4,
+    reply_first=True,
+    safe=True,
+    timeout=8,
 ):
     provider = TestModel(parallel=parallel, retry=retry)
     memory = _MockMemoryStore()
@@ -180,7 +187,7 @@ async def scenario(
     channel = channels.get("test")
     await router.start()
     try:
-        async with asyncio.timeout(8):
+        async with asyncio.timeout(timeout):
             yield (
                 provider,
                 memory,
@@ -573,19 +580,25 @@ async def test_paging_and_run_budget_survive_many_yields():
     api.workspace_read.assert_awaited_once()
 
 
-async def test_long_mention_gets_one_receipt_usable_as_control_target():
+async def test_long_mention_stays_quiet_and_original_message_still_controls_work(
+    monkeypatch,
+):
     from nahida_bot.core.chat_address import ChatAddress
 
-    async with scenario() as case:
-        _, _, router, bus, tracker, channel, started, gates, _ = case
-        router._config.group_progress_seconds = 0.01
+    async with scenario(timeout=20) as case:
+        _, memory, router, bus, tracker, channel, started, gates, _ = case
         await _publish(bus, replace(msg("alice"), mentions_bot=True))
         await started[0].wait()
         work = tracker.get(SESSION_ID).work
-        while "msg_1" not in work.message_ids:
-            await asyncio.sleep(0.005)
-        assert len(channel.sent) == 1 and work.key in channel.sent[0][1].text
-        command = replace(msg("alice"), reply_to="msg_1")
+        # Move past the old eight-second timer while the tool is still blocked.
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        monkeypatch.setattr(loop, "time", lambda: clock() + 9)
+        await asyncio.sleep(0.01)
+        assert not channel.sent
+        assert not any(t.role == "assistant" for t in memory.sessions[SESSION_ID])
+        assert work.message_ids == ("in-alice",)
+        command = replace(msg("alice"), reply_to="in-alice")
         context = await router._build_session_context(
             command, ChatAddress("test", "group", "c1"), SESSION_ID, None
         )
@@ -598,14 +611,15 @@ async def test_long_mention_gets_one_receipt_usable_as_control_target():
             current_session.reset(token)
         gates[0].set()
         await _finish_runs(router)
-        assert len(channel.sent) == 2
-        assert channel.sent[1][1].text == "reply to alice"
+        assert [m.text for _, m in channel.sent] == ["reply to alice"]
+        assert [
+            t.content for t in memory.sessions[SESSION_ID] if t.role == "assistant"
+        ] == ["reply to alice"]
 
 
-async def test_brief_mention_cancels_delayed_notice_without_waiting():
+async def test_brief_mention_only_sends_the_answer():
     async with scenario() as case:
         _, _, router, bus, _, channel, started, gates, _ = case
-        router._config.group_progress_seconds = 30
         await _publish(bus, replace(msg("alice"), mentions_bot=True))
         await started[0].wait()
         gates[0].set()
