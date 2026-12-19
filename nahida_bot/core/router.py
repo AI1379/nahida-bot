@@ -1360,9 +1360,8 @@ class MessageRouter:
             )
         )
         tracker.start(session_id, task, stop_event, work=work)
-        if work:
-            # A task cancelled before entering its coroutine cannot run finally.
-            task.add_done_callback(lambda _: tracker.finish(session_id, stop_event))
+        # A task cancelled before entering its coroutine cannot run finally.
+        task.add_done_callback(lambda _: tracker.finish(session_id, stop_event))
         if len(pending_batch) > 1:
             logger.debug(
                 "router.pending_batch_dispatched",

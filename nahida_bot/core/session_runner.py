@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -18,7 +19,7 @@ from nahida_bot.agent.context import (
     ContextPart,
     truncate_messages_to_window,
 )
-from nahida_bot.agent.loop import AgentRunResult
+from nahida_bot.agent.loop import AgentRunResult, LoopEvent
 from nahida_bot.agent.memory.consolidation import MemoryConsolidator
 from nahida_bot.agent.memory.models import ConversationTurn, MemoryRecord
 from nahida_bot.agent.memory.scope import resolve_scope_from_session
@@ -66,10 +67,10 @@ from nahida_bot.core.runtime_settings import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator
     from nahida_bot_sdk.messaging import AgentContextRequest
 
-    from nahida_bot.agent.loop import AgentLoop, LoopEvent
+    from nahida_bot.agent.loop import AgentLoop
     from nahida_bot.agent.media.resolver import MediaResolver, ResolvedMedia
     from nahida_bot.agent.runtime.transcript import TranscriptProjector
     from nahida_bot.agent.storage.embedding import EmbeddingProvider
@@ -167,6 +168,7 @@ class ActiveRun:
     session_id: str
     started_at: float = field(default_factory=time.monotonic)
     work: WorkItem | None = None
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass(slots=True, frozen=True)
@@ -270,14 +272,42 @@ class ActiveRunTracker:
         if stop_event is None and len(runs) != 1:
             raise RuntimeError("Concurrent work needs an explicit completion identity")
         for run in runs:
-            if run.work and (stop_event is None or run.stop_event is stop_event):
-                run.work.lane.attention.finish(run.work)
+            if stop_event is None or run.stop_event is stop_event:
+                if run.work:
+                    run.work.lane.attention.finish(run.work)
+                run.finished.set()
         if stop_event is None:
             runs.clear()
         else:
             runs[:] = [run for run in runs if run.stop_event is not stop_event]
         if not runs:
             self._runs.pop(session_id, None)
+
+    @asynccontextmanager
+    async def turn(
+        self, request: _SessionRunRequest, work: WorkItem | None
+    ) -> AsyncIterator[bool]:
+        """Serialize unsliced runs from snapshot through persistence."""
+        # Router registers a chat synchronously, before its background task
+        # gets to run_stream. Respect that reservation even during setup.
+        active = self.get(request.session_id)
+        if active and active.work is None and active.task is not asyncio.current_task():
+            await active.finished.wait()
+        if work is not None:
+            # Native group decisions acquire the same lane inside AgentLoop.
+            # An outer lease would deadlock and hold the lane across tool I/O.
+            yield True
+            return
+        ctx = current_session.get()
+        turn = self.new_work(
+            request.session_id,
+            request.stop_event or asyncio.Event(),
+            ctx.actor_account_key if ctx else "",
+            (),
+            proactive=request.source_tag == "cron_trigger",
+        )
+        async with turn.lane.decision(turn) as granted:
+            yield granted
 
     def is_active(self, session_id: str) -> bool:
         return session_id in self._runs
@@ -637,8 +667,10 @@ class SessionRunner:
             provider_id=provider_id,
             model=model,
             reasoning_effort=reasoning_effort,
-            tool_allowlist=tool_allowlist,
-            tool_filter=tool_filter,
+            tool_allowlist=frozenset(tool_allowlist)
+            if tool_allowlist is not None
+            else None,
+            tool_filter=frozenset(tool_filter) if tool_filter is not None else None,
             source_tag=source_tag,
             agent_instruction=agent_instruction,
             trigger_kind=trigger_kind,
@@ -653,12 +685,28 @@ class SessionRunner:
             workspace_root=workspace_root,
             work=work,
         )
-        attachments_token = current_attachments.set(attachments_for_turn)
+        async with self._run_tracker.turn(request, work) as granted:
+            if not granted:
+                yield LoopEvent(
+                    type="done", terminal_state="cancelled", error="cancelled"
+                )
+                return
+            async with aclosing(self._run_session(runtime)) as stream:
+                async for event in stream:
+                    yield event
+
+    async def _run_session(
+        self, runtime: _SessionRunRuntime
+    ) -> AsyncGenerator[LoopEvent]:
+        assert self._agent is not None
+        request, work = runtime.request, runtime.work
+        session_id = request.session_id
         runtime_settings = await self._load_runtime_settings(session_id)
         runtime_settings = self._apply_runtime_overrides(
             runtime_settings,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=request.reasoning_effort,
         )
+        attachments_token = current_attachments.set(request.attachments)
         runtime_token = current_runtime_settings.set(runtime_settings)
         done_event: LoopEvent | None = None
         self._log_session_run_start(request)
