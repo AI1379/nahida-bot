@@ -78,6 +78,23 @@ def _ctx(run_id: str, session_id: str = "sess_1") -> AgentRunContext:
     )
 
 
+def test_group_tool_history_bounds_whole_exchanges_including_arguments():
+    from nahida_bot.agent.group_reply import bounded_group_exchanges
+
+    pairs = [
+        [_assistant("", ("lookup", str(i), {})), _tool("lookup", str(i))]
+        for i in range(20)
+    ]
+    large = [
+        _assistant("", ("workspace_write", "large", {"content": "a" * 16000})),
+        _tool("workspace_write", "large"),
+    ]
+    flat = [message for pair in pairs for message in pair]
+    assert bounded_group_exchanges(flat) == flat[-12:]
+    assert bounded_group_exchanges(flat + large + pairs[0]) == pairs[0]
+    assert not bounded_group_exchanges(flat + large)
+
+
 @pytest.fixture
 async def engine():
     eng = DatabaseEngine(":memory:")
@@ -636,6 +653,7 @@ async def test_group_followup_retains_public_dialogue_and_tool_receipts(
     ):
         pass
     prompt = calls[0]["user_message"]
+    assert calls[0]["group_reply_first"] is True
     assert "save our game roster" in prompt and prompt.count("roster saved") == 1
     assert "old bystander" not in prompt and "unsent draft" not in prompt
     assert prompt.count('role="current_request"') == 1

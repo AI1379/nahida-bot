@@ -391,6 +391,25 @@ def test_running_host_memory_pressure_stops_owned_task(monkeypatch):
     assert closed
 
 
+def test_cleanup_confirmation_requires_every_original_identity(monkeypatch):
+    from unittest.mock import Mock
+
+    proc = Mock()
+    proc.create_time.return_value = 42.0
+    proc.is_running.return_value = True
+    proc.status.return_value = psutil.STATUS_SLEEPING
+    monkeypatch.setattr(psutil, "Process", lambda pid: proc)
+    assert not exec_process.cleanup_confirmed([])
+    assert not exec_process.cleanup_confirmed([(1, 41.0), (2, 42.0)])
+    assert exec_process.cleanup_confirmed([(1, 41.0)])  # PID reused
+    proc.status.return_value = psutil.STATUS_ZOMBIE
+    assert exec_process.cleanup_confirmed([(2, 42.0)])
+    proc.status.side_effect = OSError(22, "Invalid argument")
+    assert not exec_process.cleanup_confirmed([(2, 42.0)])
+    proc.status.side_effect = psutil.NoSuchProcess(2)
+    assert exec_process.cleanup_confirmed([(2, 42.0)])
+
+
 def test_output_capture_errors_are_observable():
     import io
 

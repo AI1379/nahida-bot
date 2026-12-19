@@ -344,8 +344,53 @@ async def test_uncertain_cleanup_does_not_reuse_execution_slot(monkeypatch):
     assert result.termination_reason == "cleanup_failed"
     assert runner.admission.snapshot["quarantined"] == 1
     refused = await runner.run("must wait", timeout=5, cwd=None, env=None)
-    assert refused.termination_reason == "queue_timeout"
+    assert refused.termination_reason == "execution_unavailable"
     execute.assert_awaited_once()
+
+
+async def test_last_quarantine_fails_waiters_and_later_work_recovers():
+    pool = ExecutionAdmission(1, 10, 10)
+
+    async def wait():
+        async with pool.slot("other", "interactive", 30):
+            pytest.fail("a quarantined slot was granted")
+
+    async with pool.slot("owner", "interactive", 1) as lease:
+        waiting = asyncio.create_task(wait())
+        await asyncio.sleep(0)
+        assert pool.snapshot["queued"] == 1
+        pool.quarantine(lease)
+    with pytest.raises(AdmissionError) as err:
+        await asyncio.wait_for(waiting, 1)
+    assert err.value.code == "execution_unavailable"
+    pool.release_quarantine(lease)
+    async with pool.slot("next", "interactive", 1):
+        assert pool.snapshot == dict(capacity=1, running=1, quarantined=0, queued=0)
+
+
+async def test_recheck_delayed_cleanup_before_admission(monkeypatch):
+    runner = ExecRunner(max_concurrency=4, min_available_memory_mb=0)
+    delayed = ExecResult(
+        termination_reason="cleanup_failed",
+        started=True,
+        cleanup_succeeded=False,
+        cleanup_watch=[(123, 1.0)],
+    )
+    execute = AsyncMock(side_effect=[delayed] * 4 + [ExecResult(returncode=0)])
+    monkeypatch.setattr(runner, "_run", execute)
+    check = Mock(return_value=False)
+    monkeypatch.setattr("nahida_bot.core.exec_runner.cleanup_confirmed", check)
+    for _ in range(4):
+        assert (await runner.run("fake", timeout=1, cwd=None, env=None)).started
+    blocked = await runner.run("blocked", timeout=1, cwd=None, env=None)
+    assert blocked.termination_reason == "execution_unavailable"
+    assert runner.admission.snapshot["quarantined"] == 4
+    assert execute.await_count == 4
+    check.return_value = True
+    result = await runner.run("recovered", timeout=1, cwd=None, env=None)
+    assert result.succeeded and execute.await_count == 5
+    assert runner.admission.snapshot["quarantined"] == 0
+    assert not runner._processes
 
 
 async def test_oversized_payload_is_rejected_before_queueing(monkeypatch):

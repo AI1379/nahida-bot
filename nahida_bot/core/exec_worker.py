@@ -127,6 +127,7 @@ def supervise(request: dict[str, Any], cancelled: threading.Event) -> dict[str, 
                 result["cleanup_succeeded"] = False
                 result["termination_reason"] = "cleanup_failed"
                 result["error"] = f"{type(exc).__name__}: {exc}"
+                result["cleanup_watch"] = getattr(command, "cleanup_watch", [])
         for key, capture in zip(("stdout", "stderr"), captures):
             result[key], truncated = capture.finish()
             result["truncated"] |= truncated

@@ -828,6 +828,7 @@ class SessionRunner:
         if self._transcript_projector is None:
             return []
         from nahida_bot.agent.compaction import memory_safe_history
+        from nahida_bot.agent.group_reply import bounded_group_exchanges
         from nahida_bot.agent.runtime.transcript import GroupReplayWindow
 
         public_inputs = frozenset(
@@ -856,8 +857,10 @@ class SessionRunner:
                 exc_info=True,
             )
             return []
-        exchanges = truncate_messages_to_window(
-            memory_safe_history(messages), self._max_history_turns
+        exchanges = bounded_group_exchanges(
+            truncate_messages_to_window(
+                memory_safe_history(messages), self._max_history_turns
+            )
         )
         if not exchanges:
             return []
@@ -1085,6 +1088,16 @@ class SessionRunner:
             "workspace_id": request.workspace_id,
             "origin": request.source_tag,
         }
+        if (
+            runtime.group_timeline is not None
+            and request.source_tag in {"user_input", "proactive_join"}
+            and request.trigger_kind != "command"
+            and not request.attachments
+            and not runtime.user_parts
+            and request.tool_allowlist is None
+            and (runtime.capabilities is None or runtime.capabilities.tool_calling)
+        ):
+            run_kwargs["group_reply_first"] = True
         if runtime.user_parts:
             run_kwargs["user_parts"] = runtime.user_parts
         if runtime.workspace_root is not None:

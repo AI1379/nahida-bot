@@ -92,6 +92,20 @@ def _o200k_encoding() -> tiktoken.Encoding | None:
         return None
 
 
+def _offline_tokens(text: str) -> int:
+    """Estimate mixed text without counting every UTF-8 byte as a token."""
+    # ASCII identifiers, numbers and whitespace typically merge. Keep
+    # punctuation, CJK characters and non-BMP symbols separately budgeted.
+    total = run = 0
+    for ch in text:
+        if ch.isascii() and (ch.isalnum() or ch.isspace() or ch == "_"):
+            run += 1
+        else:
+            total += (run + 2) // 3 + (2 if ord(ch) > 0xFFFF else 1)
+            run = 0
+    return total + (run + 2) // 3
+
+
 class O200kTokenizer:
     """Text token estimate shared by model routes."""
 
@@ -100,8 +114,7 @@ class O200kTokenizer:
             return 0
         encoding = _o200k_encoding()
         if encoding is None:
-            # Reserve one token per UTF-8 byte if the BPE vocabulary is unavailable.
-            return len(text.encode("utf-8", errors="replace"))
+            return _offline_tokens(text)
         return sum(len(encoding.encode_ordinary(chunk)) for chunk in _bpe_chunks(text))
 
     def prefix_within_tokens(self, text: str, limit: int) -> str:
@@ -110,9 +123,15 @@ class O200kTokenizer:
             return ""
         encoding = _o200k_encoding()
         if encoding is None:
-            return text.encode("utf-8", errors="replace")[:limit].decode(
-                "utf-8", errors="ignore"
-            )
+            # The same monotone estimate must be used to clip and count.
+            lo, hi = 0, min(len(text), limit * 3)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _offline_tokens(text[:mid]) <= limit:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return text[:lo]
         retained_chars = 0
         for chunk in _bpe_chunks(text):
             tokens = encoding.encode_ordinary(chunk)

@@ -78,6 +78,7 @@ class AgentConfig(BaseModel):
 
     # A small default steps to prevent unexpected long-running loops.
     max_steps: int = Field(default=8, ge=1)
+    group_reply_timeout_seconds: float = Field(default=30.0, ge=0, allow_inf_nan=False)
     provider_timeout_seconds: float = Field(default=120.0, ge=0)
     retry_attempts: int = Field(default=2, ge=0)
     retry_backoff_seconds: float = Field(default=0.2, ge=0)

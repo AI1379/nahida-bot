@@ -41,6 +41,7 @@ class _QueuedProvider(ChatProvider):
     responses: list[ProviderResponse] = field(default_factory=list)
     failures: list[Exception] = field(default_factory=list)
     observed_messages: list[list[ContextMessage]] = field(default_factory=list)
+    observed_tools: list[list[str]] = field(default_factory=list)
     observed_request_contexts: list[ProviderRequestContext] = field(
         default_factory=list
     )
@@ -56,6 +57,7 @@ class _QueuedProvider(ChatProvider):
     ):  # noqa: ANN001
         self.calls += 1
         self.observed_messages.append(list(messages))
+        self.observed_tools.append([tool.name for tool in tools or []])
         self.observed_request_contexts.append(current_provider_request_context.get())
         if self.failures:
             failure = self.failures.pop(0)
@@ -1535,3 +1537,138 @@ async def test_canonical_ledger_disabled_by_default_is_noop() -> None:
 
     assert result.final_response == "hello"
     # Null store → nothing persisted; run unaffected (Phase 0 behaviour preserved).
+
+
+async def _run_group(loop, **kwargs):
+    return [
+        event
+        async for event in loop.run_stream(
+            user_message="current group turn",
+            system_prompt="persona",
+            group_reply_first=True,
+            tools=[ToolDefinition("lookup", "lookup", {"type": "object"})],
+            **kwargs,
+        )
+    ]
+
+
+async def test_group_direct_reply_omits_tool_history_and_compaction():
+    provider = _QueuedProvider(responses=[ProviderResponse(content="晚安")])
+    executor = _RecorderToolExecutor()
+    loop = AgentLoop(
+        provider=provider,
+        tool_executor=executor,
+        context_builder=ContextBuilder(
+            budget=ContextBudget(
+                max_tokens=4000, reserved_tokens=500, model_compaction_enabled=True
+            ),
+        ),
+    )
+    events = await _run_group(
+        loop,
+        history_messages=[
+            ContextMessage(
+                role="user", source="group_tool_history", content="old tools"
+            ),
+            ContextMessage(
+                role="assistant",
+                source="transcript_replay:previous",
+                content="old calls" * 5000,
+            ),
+            ContextMessage(
+                role="user", source="plugin_context:social", content="recent mood"
+            ),
+        ],
+    )
+    assert provider.observed_tools == [["request_task_tools"]]
+    assert [m.source for m in provider.observed_messages[0]] == [
+        "system_baseline",
+        "plugin_context:social",
+        "user_input",
+    ]
+    assert not executor.calls
+    assert events[-1].final_response == "晚安" and events[-1].steps == 1
+
+
+async def test_group_task_restores_original_tools_and_does_not_replay_routing():
+    provider = _QueuedProvider(
+        responses=[
+            ProviderResponse(
+                content="internal draft",
+                tool_calls=[ToolCall("gate", "request_task_tools")],
+                usage=TokenUsage(input_tokens=11),
+            ),
+            ProviderResponse(
+                content="",
+                tool_calls=[ToolCall("real", "lookup")],
+                usage=TokenUsage(input_tokens=22),
+            ),
+            ProviderResponse(content="done", usage=TokenUsage(input_tokens=33)),
+        ]
+    )
+    executor = _RecorderToolExecutor()
+    loop = AgentLoop(
+        provider=provider,
+        tool_executor=executor,
+        context_builder=ContextBuilder(),
+        config=AgentLoopConfig(max_steps=2),
+    )
+    events = await _run_group(
+        loop,
+        history_messages=[
+            ContextMessage(
+                role="user", source="group_tool_history", content="recent receipt"
+            )
+        ],
+    )
+    assert provider.observed_tools == [["request_task_tools"], ["lookup"], ["lookup"]]
+    assert "recent receipt" in [m.content for m in provider.observed_messages[1]]
+    assert [c.call_id for c in executor.calls] == ["real"]
+    assert [e.text for e in events if e.type == "text"] == ["done"]
+    done = events[-1]
+    assert done.steps == 2 and done.total_usage.input_tokens == 66
+    assert [m.role for m in done.ordered_transcript] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert "internal draft" not in str(done.ordered_transcript)
+
+
+async def test_group_unadvertised_calls_are_never_executed():
+    provider = _QueuedProvider(
+        responses=[
+            ProviderResponse(content="", tool_calls=[ToolCall("bad", "lookup")]),
+        ]
+    )
+    executor = _RecorderToolExecutor()
+    events = await _run_group(
+        AgentLoop(
+            provider=provider, tool_executor=executor, context_builder=ContextBuilder()
+        )
+    )
+    assert not executor.calls and events[-1].error == "unexpected_group_tool"
+
+
+async def test_group_budget_cancels_provider_and_releases_waiter():
+    provider = _BlockingProvider()
+    loop = AgentLoop(
+        provider=provider,
+        context_builder=ContextBuilder(),
+        config=AgentLoopConfig(group_reply_timeout_seconds=0.1),
+    )
+    events = await asyncio.wait_for(_run_group(loop, stop_event=asyncio.Event()), 2)
+    assert provider.cancelled and events[-1].error == "group_reply_timeout"
+
+
+async def test_group_reply_can_be_disabled():
+    provider = _QueuedProvider(responses=[ProviderResponse(content="ok")])
+    await _run_group(
+        AgentLoop(
+            provider=provider,
+            context_builder=ContextBuilder(),
+            config=AgentLoopConfig(group_reply_timeout_seconds=0),
+        )
+    )
+    assert provider.observed_tools == [["lookup"]]

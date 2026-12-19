@@ -649,6 +649,20 @@ def test_default_budget_counts_chinese_with_o200k() -> None:
     )
 
 
+def test_offline_estimate_and_prefix_agree_for_mixed_group_text(monkeypatch):
+    monkeypatch.setattr(tokenization, "_o200k_encoding", lambda: None)
+    tokenizer = tokenization.O200kTokenizer()
+    text = "群里说晚安了🌱 abcdef, JSON_123中文" * 10
+    assert tokenizer.count_tokens("纳西妲" * 1000) == 3000
+    assert tokenizer.count_tokens("a" * 3000) == 1000
+    for limit in range(tokenizer.count_tokens(text) + 1):
+        prefix = tokenizer.prefix_within_tokens(text, limit)
+        assert text.startswith(prefix)
+        assert tokenizer.count_tokens(prefix) <= limit
+        if prefix != text:
+            assert tokenizer.count_tokens(text[: len(prefix) + 1]) > limit
+
+
 def test_o200k_bounds_long_encoding_spans(monkeypatch: pytest.MonkeyPatch) -> None:
     chunks: list[str] = []
 

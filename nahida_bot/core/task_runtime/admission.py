@@ -108,6 +108,12 @@ class ExecutionAdmission:
                         "queue_timeout",
                         "Execution did not start within its queue budget",
                     ) from None
+                if not ticket.granted:
+                    raise AdmissionError(
+                        "execution_unavailable",
+                        "All execution slots are isolated after cleanup failures. "
+                        "Do not retry this command in this turn.",
+                    )
             yield ticket
         finally:
             if ticket.granted and ticket not in self._quarantined:
@@ -118,8 +124,14 @@ class ExecutionAdmission:
             self._dispatch()
 
     def quarantine(self, lease: object) -> None:
-        """Keep an uncertain executor's slot unavailable until service restart."""
+        """Keep an uncertain executor's slot unavailable until cleanup is verified."""
         self._quarantined.add(lease)
+
+    def release_quarantine(self, lease: object) -> None:
+        """Return a previously isolated slot after the owner verifies termination."""
+        self._quarantined.remove(lease)
+        self._active -= 1
+        self._dispatch()
 
     def is_quarantined(self, lease: object) -> bool:
         return lease in self._quarantined
@@ -127,7 +139,7 @@ class ExecutionAdmission:
     def _remove(self, ticket: _Ticket) -> None:
         owners = self._queues[ticket.service_class]
         queue = owners.get(ticket.owner)
-        if queue is not None:
+        if queue is not None and ticket in queue:
             queue.remove(ticket)
             if not queue:
                 del owners[ticket.owner]
@@ -138,6 +150,12 @@ class ExecutionAdmission:
         if self._memory_poll is not None:
             self._memory_poll.cancel()
             self._memory_poll = None
+        if len(self._quarantined) == self.capacity:
+            # Wake already queued callers too. The ungranted tickets have
+            # been removed, so a later recovery cannot accidentally grant one.
+            while ticket := self._next():
+                ticket.ready.set_result(None)
+            return
         while self._active < self.capacity and any(self._queues.values()):
             if self._memory_available is not None and not self._memory_available(
                 self._active

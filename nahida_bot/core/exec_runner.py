@@ -16,6 +16,7 @@ import structlog
 
 from nahida_bot.core.config import ExecutionConfig
 from nahida_bot.core.context import current_session
+from nahida_bot.core.exec_process import cleanup_confirmed
 from nahida_bot.core.task_runtime import (
     AdmissionError,
     ExecutionAdmission,
@@ -48,6 +49,7 @@ class ExecResult:
     started: bool | None = None
     queue_wait_seconds: float = 0.0
     cleanup_succeeded: bool | None = None
+    cleanup_watch: list[tuple[int, float]] | None = None
     execution_timeout_seconds: float | None = None
 
     @property
@@ -90,6 +92,7 @@ class ExecRunner:
             else None,
         )
         self._processes: dict[object, psutil.Process | None] = {}
+        self._cleanup_watches: dict[object, list[tuple[int, float]]] = {}
         self._limits = {
             "memory_bytes": policy.memory_limit_mb * 1024 * 1024,
             "reserve_bytes": policy.min_available_memory_mb * 1024 * 1024,
@@ -121,6 +124,7 @@ class ExecRunner:
                 error="Execution request exceeds the 1 MiB supervisor budget",
             )
         owner, service_class = self._submission_identity(owner, service_class)
+        self._recover_finished_commands()
         queued_at = monotonic()
         remaining = remaining_seconds()
         queue_budget = (
@@ -157,8 +161,21 @@ class ExecRunner:
             started=result.started,
             peak_rss_bytes=result.peak_rss_bytes,
             queue_wait_seconds=round(result.queue_wait_seconds, 3),
+            admission=self.admission.snapshot,
         )
         return result
+
+    def _recover_finished_commands(self) -> None:
+        # The worker supplies a watch only after killing the process group
+        # and reaping its leader. A missing supervisor alone proves nothing.
+        for lease, watch in list(self._cleanup_watches.items()):
+            if cleanup_confirmed(watch):
+                del self._cleanup_watches[lease]
+                self._processes.pop(lease, None)
+                self.admission.release_quarantine(lease)
+                logger.info(
+                    "exec_runner.slot_recovered", admission=self.admission.snapshot
+                )
 
     @staticmethod
     def _submission_identity(
@@ -206,6 +223,14 @@ class ExecRunner:
                 and result.cleanup_succeeded is not True
             ):
                 self.admission.quarantine(lease)
+                if result.cleanup_watch:
+                    self._cleanup_watches[lease] = result.cleanup_watch
+                logger.warning(
+                    "exec_runner.slot_quarantined",
+                    reason=result.termination_reason,
+                    can_recheck=bool(result.cleanup_watch),
+                    admission=self.admission.snapshot,
+                )
             return replace(result, execution_timeout_seconds=timeout)
         except Exception:
             self.admission.quarantine(lease)

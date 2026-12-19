@@ -7,9 +7,42 @@ import importlib
 import signal
 import subprocess
 import sys
+import time
 from typing import Any
 
 import psutil
+
+
+def _live_descendants(processes: list[psutil.Process]) -> list[psutil.Process]:
+    """Check original process identities without waiting on someone else's child."""
+    live = []
+    for process in processes:
+        try:
+            if process.is_running() and process.status() not in {
+                psutil.STATUS_ZOMBIE,
+                psutil.STATUS_DEAD,
+            }:
+                live.append(process)
+        except psutil.NoSuchProcess:
+            pass
+    return live
+
+
+def cleanup_confirmed(identities: list[tuple[int, float]]) -> bool:
+    """Only release a delayed reservation once every recorded identity has gone."""
+    if not identities:
+        return False
+    try:
+        for pid, created in identities:
+            try:
+                process = psutil.Process(pid)
+                if process.create_time() == created and _live_descendants([process]):
+                    return False
+            except psutil.NoSuchProcess:
+                continue
+    except (OSError, psutil.Error):
+        return False
+    return True
 
 
 class WindowsJob:
@@ -66,6 +99,7 @@ def kill_descendants(pid: int) -> None:
 
 class ManagedCommand:
     def __init__(self, command: str, cwd: str | None, env: dict[str, str] | None):
+        self.cleanup_watch: list[tuple[int, float]] = []
         self.job = WindowsJob() if sys.platform == "win32" else None
         self.proc = None
         try:
@@ -137,8 +171,10 @@ class ManagedCommand:
 
     def close(self) -> int:
         assert self.proc is not None
+        sampled = False
         try:
             self.sample()
+            sampled = True
         finally:
             if self.job:
                 self.job.close()
@@ -155,11 +191,16 @@ class ManagedCommand:
                 except psutil.NoSuchProcess:
                     pass
             code = self.proc.wait(timeout=3)
-            _, alive = psutil.wait_procs(
-                [p for p in self.known if p != self.root], timeout=2
-            )
-            if any(
-                p.is_running() and p.status() != psutil.STATUS_ZOMBIE for p in alive
-            ):
-                raise RuntimeError("Command descendants survived cleanup")
+            # The shell is our only waitable child. Its descendants can exit
+            # or be reparented while psutil.wait_procs is opening their pidfds.
+            # The group/job was terminated and the leader reaped above. Only
+            # this final verification stage can supply a recoverable watch.
+            descendants = [p for p in self.known if p != self.root]
+            if sampled:
+                self.cleanup_watch = [(p.pid, p.create_time()) for p in descendants]
+            deadline = time.monotonic() + 2
+            while descendants := _live_descendants(descendants):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Command descendants survived cleanup")
+                time.sleep(0.025)
         return code

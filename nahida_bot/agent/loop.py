@@ -235,6 +235,7 @@ class _LoopRequest:
     # Chat address of the originating conversation ("" when unavailable), used
     # by the authorization gate to resolve chat-domain scoped tools.
     chat_address: str
+    group_reply_first: bool = False
 
 
 @dataclass(slots=True)
@@ -350,6 +351,7 @@ class AgentLoop:
         origin: str = "",
         sender_account_key: str = "",
         chat_address: str = "",
+        group_reply_first: bool = False,
     ) -> AsyncIterator[LoopEvent]:
         """Run the agent loop, yielding :class:`LoopEvent` as progress happens.
 
@@ -375,6 +377,7 @@ class AgentLoop:
             origin=origin,
             sender_account_key=sender_account_key,
             chat_address=chat_address,
+            group_reply_first=group_reply_first,
         )
         runtime = await self._start_loop_runtime(request)
         try:
@@ -481,6 +484,16 @@ class AgentLoop:
     async def _call_loop_step(self, runtime: _LoopRuntime) -> _StepResponse:
         """Build one prompt, call the provider, and update in-memory state."""
         request = runtime.request
+        if (
+            runtime.step == 1
+            and request.group_reply_first
+            and self.config.group_reply_timeout_seconds
+        ):
+            response = await self._group_reply(runtime)
+            if response is not None:
+                return self._consume_response(runtime, response)
+            if request.stop_event is not None and request.stop_event.is_set():
+                raise _StopRequested
         await self._compact_loop_context(runtime)
         prompt_messages = runtime.context_builder.build_context(
             system_prompt=runtime.effective_system_prompt,
@@ -512,6 +525,66 @@ class AgentLoop:
             ),
             estimated_tool_tokens=runtime.context_builder.budget.tool_tokens,
         )
+        return self._consume_response(runtime, response)
+
+    async def _group_reply(self, runtime: _LoopRuntime) -> ProviderResponse | None:
+        """Answer conversational turns directly, or request the normal task loop.
+
+        The routing function has no handler. Its only effect is to discard this
+        draft and start a fresh task prompt with the original tool restrictions.
+        No routing text, call IDs or synthetic results enter the transcript.
+        """
+        from nahida_bot.agent.group_reply import (
+            GROUP_REPLY_INSTRUCTION,
+            TASK_REQUEST,
+            conversation_history,
+            task_selector,
+        )
+
+        request = runtime.request
+        tools = task_selector(request.tools)
+        builder = runtime.context_builder.for_run(runtime.provider, tools)
+        messages = builder.build_context(
+            system_prompt=runtime.effective_system_prompt
+            + "\n\n"
+            + GROUP_REPLY_INSTRUCTION,
+            workspace_root=request.workspace_root,
+            history_messages=conversation_history(runtime.history),
+            protected_messages=runtime.active_prompt_messages,
+        )
+        try:
+            async with asyncio.timeout(self.config.group_reply_timeout_seconds):
+                response = await self._call_provider_with_retry(
+                    messages=messages,
+                    tools=tools,
+                    step=0,
+                    trace=runtime.trace,
+                    provider=runtime.provider,
+                    model=request.model,
+                    stop_event=request.stop_event,
+                    session_id=request.session_id,
+                    estimated_message_tokens=builder._estimate_tokens(messages),
+                    estimated_tool_tokens=builder.budget.tool_tokens,
+                )
+        except TimeoutError as exc:
+            raise ProviderError("group_reply_timeout", "Group reply timed out") from exc
+        task = bool(response.tool_calls)
+        logger.info(
+            "agent_loop.group_reply",
+            trace_id=runtime.trace.trace_id if runtime.trace else "",
+            route="task" if task else "direct",
+        )
+        if not task:
+            return response
+        if not tools or any(c.name != TASK_REQUEST for c in response.tool_calls):
+            raise ProviderError("unexpected_group_tool", "Invalid group reply tool")
+        if response.usage is not None:
+            runtime.total_usage = self._merge_usage(runtime.total_usage, response.usage)
+        return None
+
+    def _consume_response(
+        self, runtime: _LoopRuntime, response: ProviderResponse
+    ) -> _StepResponse:
         if response.usage is not None:
             runtime.total_usage = self._merge_usage(
                 runtime.total_usage,

@@ -516,6 +516,7 @@ telegram:
 #
 # agent:
 #   max_steps: 8                        # 最大工具调用迭代轮数
+#   group_reply_timeout_seconds: 30     # 群聊直接回复阶段的总时限，0 关闭此阶段
 #   provider_timeout_seconds: 120.0     # 单次 LLM 调用超时（秒）
 #   retry_attempts: 2                   # LLM 调用重试次数
 #   retry_backoff_seconds: 0.2          # 重试退避间隔（秒）
