@@ -13,11 +13,13 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 import structlog
+
+from nahida_bot.core.task_runtime.attention import GroupAttention
 
 logger = structlog.get_logger(__name__)
 
@@ -94,7 +96,24 @@ class WorkItem:
     refresh: Callable[[], Awaitable[str]] | None = None
     refresh_version: int = 0
     background: str = ""
+    scope: tuple[str | None, ...] = ()
+    changed_at: float = field(default_factory=perf_counter)
+    initial_ids: frozenset[str] = frozenset()
+    update_ids: frozenset[str] = frozenset()
+    focus_ids: frozenset[str] = frozenset()
+    attention_ttl: float = 900
+    attention_only: bool = False
+    held: bool = False
+    silent_stop: bool = False
     _lease: AsyncExitStack = field(default_factory=AsyncExitStack)
+
+    @property
+    def can_change(self) -> bool:
+        return (
+            not self.invalidated
+            and not self.stop.is_set()
+            and self.phase not in (Phase.DELIVERING, Phase.FINISHED)
+        )
 
     async def acquire(self) -> bool:
         return await self._lease.enter_async_context(self.lane.decision(self))
@@ -102,12 +121,13 @@ class WorkItem:
     async def release(self) -> None:
         await self._lease.aclose()
 
-    def amend(self, text: str) -> bool:
-        if self.stop.is_set() or self.phase in (Phase.DELIVERING, Phase.FINISHED):
+    def amend(self, text: str, *, received: float | None = None) -> bool:
+        if not self.can_change:
             return False
         if len(self.changes) >= 8 or len(text) > 2000:
             return False
         self.changes.append(text)
+        self.changed_at = received if received is not None else perf_counter()
         self.revision += 1
         return True
 
@@ -136,6 +156,7 @@ class SessionLane:
         self._last_owner: str | None = None
         self._burst = 0
         self.version = 0
+        self.attention = GroupAttention()
         self.side_effects = asyncio.Lock()
 
     @property

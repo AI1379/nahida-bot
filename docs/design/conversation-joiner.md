@@ -12,6 +12,7 @@
 > - [跨会话消息](cross-session-messaging.md)
 > - [配置参考](../guide/configuration.md)
 > - [情绪连续性与 Inner Thoughts](../guide/social-continuity.md)（可选状态层；参与状态机仍为内存态）
+> - [群聊注意力与机会式处理](./group-attention.md)（时间片、等待工具和批次如何配合）
 
 ## 1. 背景
 
@@ -424,7 +425,7 @@ time decay:   score = floor + (score - floor) * 0.5 ** (elapsed / half_life)
 | 消息密度 | `activity_window_seconds` 内消息数低于阈值时退出 |
 | 连续无动作 | `continue_gate=false` / `no_reply` 累积 strike，达到阈值后像人一样退出话题 |
 | 价值下降 | score 已衰减到阈值以下且出现过无动作信号时退出 |
-| active run | 主 Agent 已在跑时不新增主动请求，只继续缓冲或丢弃过期 batch |
+| active run | 主 Agent 正在决策、投递或已有主动请求时，继续缓冲或丢弃过期 batch。群聊时间片下，所有工作都在等工具且容量允许时可以继续判断 |
 
 当前实现已覆盖固定 TTL、空闲超时、绝对上限、消息密度、low-value strikes 和 engagement score 阈值。`exit_gate.enabled=false` 只关闭低活跃度和低价值退出；TTL、idle 和绝对上限仍然作为安全边界保留。
 

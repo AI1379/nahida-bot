@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -18,6 +18,7 @@ from nahida_bot.core.chat_address import ChatAddress, SessionKey, classify_sessi
 from nahida_bot.core.chat_address import address_from_inbound as _address_from_inbound
 from nahida_bot.core.chat_mute import ChatMuteService
 from nahida_bot.core.config import PendingMessagesConfig
+from nahida_bot.core.task_runtime.attention import HandledMessages
 from nahida_bot.core.task_runtime.slices import Phase, WorkItem
 from nahida_bot.core.system_text import format_system_text
 from nahida_bot.core.context import SessionContext, current_session
@@ -191,6 +192,7 @@ class MessageRouter:
         self._active_sessions: dict[str, str] = {}
         # Per-session queues for messages arriving while agent is busy
         self._pending: dict[str, deque[PendingMessage]] = {}
+        self._handled: OrderedDict[str, HandledMessages] = OrderedDict()
         self._stopping = False
 
     async def _build_session_context(
@@ -505,6 +507,29 @@ class MessageRouter:
 
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    def _handled_messages(self, session_id: str) -> HandledMessages:
+        recent = self._handled.setdefault(session_id, HandledMessages())
+        self._handled.move_to_end(session_id)
+        if len(self._handled) > 128:
+            self._handled.popitem(last=False)
+        return recent
+
+    def _can_join(self, session_id: str) -> bool:
+        if self._stopping or self._pending.get(session_id) or not self._runner:
+            return False
+        runs = self._runner.run_tracker.runs_for(session_id)
+        return not runs or (
+            self._config.group_time_slicing
+            and len(runs) < self._config.group_max_active_runs
+            and all(
+                run.work is not None
+                and not run.work.proactive
+                and run.work.can_change
+                and run.work.phase == Phase.WAITING_TOOLS
+                for run in runs
+            )
+        )
+
     def get_session_run_status(self, session_id: str) -> dict[str, Any]:
         """Return the current agent run status for a session.
 
@@ -524,6 +549,12 @@ class MessageRouter:
         pending = self._pending.get(session_id)
         if pending:
             result["pending_messages"] = len(pending)
+        result["can_join"] = self._can_join(session_id)
+        result["proactive_active"] = False
+        if session_id in self._handled:
+            recent = self._handled[session_id]
+            result["handled_message_ids"] = sorted(recent.ids())
+            result["updated_message_ids"] = sorted(recent.ids(applied_only=True))
 
         if self._runner is None:
             return result
@@ -534,9 +565,18 @@ class MessageRouter:
 
         result["active"] = True
         if run.work:
-            result["active_work_count"] = len(
-                self._runner.run_tracker.runs_for(session_id)
-            )
+            works = [
+                r.work for r in self._runner.run_tracker.runs_for(session_id) if r.work
+            ]
+            result["active_work_count"] = len(works)
+            result["proactive_active"] = any(w.proactive for w in works)
+            result["group_work"] = [
+                {"message_id": mid, "phase": w.phase.value}
+                for w in works
+                if not w.proactive and w.can_change
+                for mid in w.message_ids
+                if mid
+            ]
             result["ready_decisions"] = run.work.lane.queued
         result["elapsed_seconds"] = round(time.monotonic() - run.started_at, 1)
 
@@ -731,6 +771,7 @@ class MessageRouter:
         self, event: MessageObserved, ctx: EventContext
     ) -> None:
         """Persist an observed-only inbound message without running the agent."""
+        received = time.perf_counter()
         runner = self._runner
         inbound = _with_received_at(
             event.payload.message, event.occurred_at.timestamp()
@@ -767,7 +808,15 @@ class MessageRouter:
             **_inbound_log_fields(inbound),
         )
         session_ctx = await self._build_session_context(
-            inbound, address, session_id, workspace_id
+            inbound,
+            address,
+            session_id,
+            workspace_id,
+            actor_account_key=event.payload.actor_account_key,
+            transport_address=event.payload.transport_address,
+            conversation_id=event.payload.conversation_id,
+            reply_route=event.payload.reply_route,
+            credential_id=event.payload.credential_id,
         )
         token = current_session.set(session_ctx)
         try:
@@ -776,6 +825,9 @@ class MessageRouter:
                 session_id=session_id,
                 workspace_id=workspace_id,
             )
+            run = runner.run_tracker.get(session_id)
+            if run and run.work and not muted and self.memory is not None:
+                run.work.lane.attention.observe(inbound, session_ctx, received)
             logger.debug(
                 "router.observed_persisted",
                 session_id=session_id,
@@ -801,6 +853,8 @@ class MessageRouter:
         ):
             return
         session_id = self.get_active_session_id(address)
+        if payload.delivery_kind == "reply" and session_id == payload.session_id:
+            self._handled_messages(session_id).mark(payload.message.message_id)
         await memory.ensure_session(
             session_id, workspace_id=self._resolve_workspace_id()
         )
@@ -836,7 +890,7 @@ class MessageRouter:
             # The channel has already persisted the observed anchor message.
             # Report rejection so the joiner does not count this as a reply.
             raise RuntimeError(f"muted:{session_id}")
-        if runner is not None and runner.run_tracker.is_active(session_id):
+        if runner is not None and not self._can_join(session_id):
             logger.debug(
                 "router.agent_response_request_skipped",
                 reason="active_run",
@@ -1194,6 +1248,20 @@ class MessageRouter:
                 != session_id
             ):
                 return
+        if source_tag == "proactive_join":
+            # The gate may have waited for a model, identity or mute lookup.
+            # Never turn a stale opportunity into a queued user request.
+            if (
+                not self._can_join(session_id)
+                or self.get_active_session_id(_address_from_inbound(inbound))
+                != session_id
+                or (
+                    tracker.is_active(session_id)
+                    and (not sliced or not self._can_admit_group(session_id, owner))
+                )
+                or inbound.message_id in self._handled_messages(session_id).ids()
+            ):
+                raise RuntimeError(f"stale_join:{session_id}")
         if tracker.is_active(session_id) and (
             not sliced or not self._can_admit_group(session_id, owner)
         ):
@@ -1250,6 +1318,25 @@ class MessageRouter:
                 or (inbound.message_id,),
                 proactive=source_tag == "proactive_join",
             )
+            # Freeze this at admission: the original tool can finish during
+            # prompt preparation. Its follow-up must never launch a second job.
+            work.attention_only = work.proactive and tracker.is_active(session_id)
+            if ctx and owner and source_tag in {"user_input", "proactive_join"}:
+                attention = work.lane.attention
+                attention.handled = self._handled_messages(session_id)
+                attention.start(work, ctx)
+                if group_attention:
+                    work.focus_ids = frozenset(
+                        [
+                            inbound.message_id,
+                            *(m.message_id for m in group_attention.messages),
+                        ]
+                    )
+                elif source_tag == "user_input" and not match.matched:
+                    for message in tuple(p.inbound for p in pending_batch) or (
+                        inbound,
+                    ):
+                        attention.observe(message, ctx, work.changed_at, direct=True)
         task = asyncio.create_task(
             self._run_agent_in_background(
                 _AgentDispatchRequest(
@@ -1358,6 +1445,8 @@ class MessageRouter:
                 session_id=request.session_id,
             )
             try:
+                if request.work and (request.work.held or request.work.silent_stop):
+                    return
                 if not await self._should_notify_error(request):
                     return
                 await self._send_response(
@@ -1425,8 +1514,13 @@ class MessageRouter:
         state: _AgentDeliveryState,
     ) -> None:
         """Route one loop event to its delivery behavior."""
-        if request.work and request.work.invalidated:
+        if request.work and (request.work.invalidated or request.work.silent_stop):
             state.cancelled = True
+            return
+        if request.work and request.work.held:
+            if event.type == "done":
+                state.done_error = event.error or ""
+                state.terminal_state = event.terminal_state or ""
             return
         if request.work and request.stop_event.is_set() and event.type != "done":
             return

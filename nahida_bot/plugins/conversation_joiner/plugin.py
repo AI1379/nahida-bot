@@ -71,6 +71,10 @@ class _PersonaContextCache:
 class _PendingRequest:
     requested_at: float
     session_id: str
+    anchor_id: str
+    batch: tuple[InboundMessage, ...] = ()
+    batch_started: float = 0
+    episode_id: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -239,6 +243,18 @@ class ConversationJoinerPlugin(Plugin):
     async def _gate_chat(
         self, system: str, prompt: str, turn: SocialTurn, *, model: str, max_tokens: int
     ) -> str:
+        work = self._run_status(turn.session_id).get("group_work", [])
+        visible = {m.message_id for m in turn.messages}
+        work = [w for w in work if w["message_id"] in visible]
+        if work:
+            prompt += (
+                "\nPublic requests in progress (IDs and phases only): "
+                + json.dumps(work, ensure_ascii=False)
+                + "\nWhile waiting for tools, consider if a clear follow-up or an "
+                "answer to your question needs attention now. You may request a "
+                "decision without requiring a spoken reply. Check addressees and "
+                "intervening topics. Silence leaves the conversation available later."
+            )
         if self._social is not None:
             return await self._social.chat(
                 turn, system=system, prompt=prompt, model=model
@@ -419,7 +435,7 @@ class ConversationJoinerPlugin(Plugin):
                 return
 
             # --- Original single-trigger path (engagement disabled) ---
-            if self._is_active_run(session_id):
+            if self._join_blocked(session_id):
                 self.api.logger.debug(
                     "conversation_joiner.prefilter_skipped",
                     reason="active_run",
@@ -475,7 +491,7 @@ class ConversationJoinerPlugin(Plugin):
                     threshold=cfg.threshold,
                 )
                 return
-            if self._is_active_run(session_id):
+            if self._join_blocked(session_id):
                 return
             if self._is_in_cooldown(chat_key, cfg, time.monotonic()):
                 return
@@ -577,8 +593,8 @@ class ConversationJoinerPlugin(Plugin):
             )
 
         elif current_state == "joining":
-            # Stale joining — if no active run, reset to observing.
-            if not self._is_active_run(session_id):
+            # An unrelated long-running tool does not keep a silent join alive.
+            if not self._proactive_active(session_id):
                 sm.transition_to_observing(
                     chat_key,
                     now,
@@ -717,6 +733,9 @@ class ConversationJoinerPlugin(Plugin):
         if batch is None or not batch.messages:
             sm.clear_batch(chat_key)
             return
+        if self._remove_handled(batch, session_id) and not batch.messages:
+            sm.clear_batch(chat_key)
+            return
         context = _BatchFlushContext(
             chat_key=chat_key,
             address=address,
@@ -732,7 +751,26 @@ class ConversationJoinerPlugin(Plugin):
         dispatch = await self._evaluate_batch_continue_gate(context)
         if dispatch is None:
             return
+        # The original work may have resumed during the gate call. Keep the
+        # other speakers' messages for a fresh decision if the batch changed.
+        if self._remove_handled(batch, session_id) or self._join_blocked(session_id):
+            if batch.messages:
+                self._reschedule_batch_context(
+                    context, cfg.decision_timeout_seconds, reason="context_changed"
+                )
+            else:
+                sm.clear_batch(chat_key)
+            return
         await self._request_batch_agent(context, dispatch)
+
+    def _remove_handled(self, batch: Any, session_id: str) -> bool:
+        handled = self._run_status(session_id).get("handled_message_ids", ())
+        keep = [m for m in batch.messages if m.message_id not in handled]
+        if len(keep) == len(batch.messages):
+            return False
+        batch.messages[:] = keep
+        batch.total_chars = sum(len(m.text) for m in keep)
+        return True
 
     def _guard_batch_flush(self, context: _BatchFlushContext) -> bool:
         """Defer or discard a batch that is not currently eligible to flush."""
@@ -760,7 +798,7 @@ class ConversationJoinerPlugin(Plugin):
             )
             return True
 
-        if context.chat_key in self._pending_requests or self._is_active_run(
+        if context.chat_key in self._pending_requests or self._join_blocked(
             context.session_id
         ):
             self._reschedule_batch_context(
@@ -931,6 +969,10 @@ class ConversationJoinerPlugin(Plugin):
         self._pending_requests[context.chat_key] = _PendingRequest(
             requested_at=triggered_at,
             session_id=context.session_id,
+            anchor_id=dispatch.anchor.message_id,
+            batch=tuple(context.batch.messages),
+            batch_started=context.batch.started_at,
+            episode_id=state.episode_id,
         )
         monitor_interval = context.config.decision_timeout_seconds * 3
         self._start_monitor(
@@ -1274,7 +1316,7 @@ class ConversationJoinerPlugin(Plugin):
         poke_hit: bool,
     ) -> None:
         """Run the join gate pipeline when in the observing state."""
-        if self._is_active_run(session_id):
+        if self._join_blocked(session_id):
             return
         if self._is_debounced(chat_key, cfg, now):
             return
@@ -1327,7 +1369,7 @@ class ConversationJoinerPlugin(Plugin):
 
         # Double-check guards after the async secretary call.
         now = time.monotonic()
-        if self._is_active_run(session_id):
+        if self._join_blocked(session_id):
             return
         if self._is_in_cooldown(chat_key, cfg, now):
             return
@@ -1346,6 +1388,7 @@ class ConversationJoinerPlugin(Plugin):
         self._pending_requests[chat_key] = _PendingRequest(
             requested_at=triggered_now,
             session_id=session_id,
+            anchor_id=message.message_id,
         )
         self._start_monitor(
             chat_key,
@@ -1451,6 +1494,8 @@ class ConversationJoinerPlugin(Plugin):
                 payload.session_id,
             )
             if pending_chat_key is None:
+                if chat_key in self._pending_requests:
+                    return
                 self._engage_after_direct_response(payload.message)
                 return
             if pending_chat_key != chat_key:
@@ -1624,6 +1669,13 @@ class ConversationJoinerPlugin(Plugin):
         if address is not None:
             chat_key = address.chat_key
             pending = self._pending_requests.get(chat_key)
+            # New hosts retain the originating inbound. Legacy self-echo
+            # events carried only the bot message and the session instead.
+            if pending and not (
+                message.sender_context and message.sender_context.is_self
+            ):
+                if message.message_id != pending.anchor_id:
+                    return None
             if pending is not None and (
                 not session_id or pending.session_id == session_id
             ):
@@ -1636,9 +1688,12 @@ class ConversationJoinerPlugin(Plugin):
                 if active_session_id == session_id:
                     return chat_key
 
-        if session_id:
+        if address is None and session_id:
             for chat_key, pending in self._pending_requests.items():
-                if pending.session_id == session_id:
+                if (
+                    pending.session_id == session_id
+                    and message.message_id == pending.anchor_id
+                ):
                     return chat_key
 
         return None
@@ -1660,15 +1715,51 @@ class ConversationJoinerPlugin(Plugin):
         if sm is None:
             return
 
-        while chat_key in self._pending_requests and self._is_active_run(session_id):
+        while chat_key in self._pending_requests and self._proactive_active(session_id):
             await asyncio.sleep(interval)
 
-        # Run finished without MessageSent → treat as NO_REPLY.
-        if chat_key not in self._pending_requests:
+        pending = self._pending_requests.get(chat_key)
+        if pending is None:
             return
 
         now = time.monotonic()
         state = sm.get_state(chat_key)
+        updated = self._run_status(session_id).get("updated_message_ids", ())
+        if any(m.message_id in updated for m in pending.batch):
+            # A successful silent correction is not a low-value reply. The
+            # remainder still has its original expiry and participation budget.
+            self._clear_pending_request(chat_key, cancel_monitor=False)
+            cfg = effective_group_config(self._config, chat_key)
+            address = ChatAddress.parse(chat_key)
+            if (
+                state.episode_id != pending.episode_id
+                or state.state not in ("engaged", "cooling")
+                or now - pending.batch_started
+                >= cfg.engagement.batching.max_batch_age_seconds
+                or self._resolve_active_session_id(address, fallback=session_id)
+                != session_id
+            ):
+                return
+            remaining = [m for m in pending.batch if m.message_id not in updated]
+            if remaining:
+                batch = sm.get_batch(chat_key)
+                later = list(batch.messages) if batch else []
+                sm.clear_batch(chat_key)
+                for message in [*remaining, *later]:
+                    sm.append_to_batch(chat_key, message, cfg.engagement, now)
+                batch = sm.get_batch(chat_key)
+                if batch:
+                    batch.started_at = pending.batch_started
+                self._reschedule_flush(
+                    chat_key,
+                    address,
+                    cfg,
+                    cfg.engagement,
+                    session_id,
+                    cfg.engagement.batching.window_seconds,
+                    reason="remaining_messages",
+                )
+            return
 
         if state.state == "joining":
             engagement_cfg = effective_group_config(self._config, chat_key).engagement
@@ -1971,12 +2062,20 @@ class ConversationJoinerPlugin(Plugin):
             return fallback
         return str(resolved or fallback)
 
-    def _is_active_run(self, session_id: str) -> bool:
+    def _run_status(self, session_id: str) -> dict[str, Any]:
         try:
-            status = self.api.get_session_run_status(session_id)
+            return self.api.get_session_run_status(session_id)
         except Exception:  # noqa: BLE001
-            return False
-        return bool(status.get("active"))
+            return {}
+
+    def _join_blocked(self, session_id: str) -> bool:
+        """Whether the host would block a new proactive decision."""
+        status = self._run_status(session_id)
+        return not status.get("can_join", not status.get("active"))
+
+    def _proactive_active(self, session_id: str) -> bool:
+        status = self._run_status(session_id)
+        return bool(status.get("proactive_active", status.get("active")))
 
     async def _status_provider(self, *, session_id: str, chat_key: str) -> str | None:
         """Return engagement state info for /status."""

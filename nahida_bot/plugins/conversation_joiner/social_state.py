@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -26,6 +27,29 @@ class Note(BaseModel):
     subject_id: str = Field(default="", max_length=128)
     evidence_ids: list[str] = Field(min_length=1, max_length=4)
     memory_ids: list[str] = Field(default_factory=list, max_length=6)
+
+
+class AttentionNote(Note):
+    work_message_id: str = Field(default="", max_length=160)
+
+
+class Attention(BaseModel):
+    """A small complete snapshot. An empty object clears old expectations."""
+
+    focus: AttentionNote | None = None
+    expectation: AttentionNote | None = None
+    awareness: AttentionNote | None = None
+
+    def notes(self) -> list[AttentionNote]:
+        return [n for n in (self.focus, self.expectation, self.awareness) if n]
+
+    def retain(self, keep: Callable[[AttentionNote], bool]) -> None:
+        if self.focus and not keep(self.focus):
+            self.focus = None
+        if self.expectation and not keep(self.expectation):
+            self.expectation = None
+        if self.awareness and not keep(self.awareness):
+            self.awareness = None
 
 
 class Feeling(Note):
@@ -51,6 +75,7 @@ class SocialUpdate(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     scene: Note | None = None
+    attention: Attention | None = None
     clear_scene: bool = False
     feeling: Feeling | None = None
     clear_feeling: bool = False
@@ -66,6 +91,7 @@ class SocialState(BaseModel):
     session_id: str
     chat_key: str
     persona_hash: str
+    attention: Attention = Field(default_factory=Attention)
     scene: Note | None = None
     feeling: Feeling | None = None
     thoughts: list[Thought] = Field(default_factory=list, max_length=3)
@@ -86,6 +112,12 @@ class SocialState(BaseModel):
 
     def grounded(self, note: Note) -> bool:
         by_id = {item.message_id: item for item in self.evidence}
+        if (
+            isinstance(note, AttentionNote)
+            and note.work_message_id
+            and note.work_message_id not in note.evidence_ids
+        ):
+            return False
         if not all(i in by_id for i in note.evidence_ids):
             return False
         if not set(note.memory_ids).issubset({m.memory_id for m in self.memory_basis}):
@@ -105,6 +137,7 @@ class SocialState(BaseModel):
                 and now - self.evidence_time(note) < ttl
             )
 
+        self.attention.retain(lambda n: alive(n, cfg.thought_ttl_seconds))
         if not alive(self.scene, cfg.state_ttl_seconds):
             self.scene = None
         if not alive(self.feeling, cfg.state_ttl_seconds):
@@ -133,7 +166,12 @@ class SocialState(BaseModel):
             )
         needed = {
             i
-            for note in [self.scene, self.feeling, *self.thoughts]
+            for note in [
+                self.scene,
+                self.feeling,
+                *self.thoughts,
+                *self.attention.notes(),
+            ]
             if note
             for i in note.evidence_ids
         }
@@ -151,17 +189,22 @@ class SocialState(BaseModel):
         if view.feeling is not None and not view.grounded(view.feeling):
             view.feeling = None
         view.thoughts = [t for t in view.thoughts if view.grounded(t)]
+        view.attention.retain(view.grounded)
         # Own replies already appear in the host's history. This free text has
         # no evidence membership with which to project it safely.
         view.last_reply = ""
-        if not any((view.scene, view.feeling, view.thoughts)):
+        if not any((view.scene, view.feeling, view.thoughts, view.attention.notes())):
             view.task_focused = False
         return view
 
     def apply(self, update: SocialUpdate, now: float, cfg: InnerThoughtsConfig) -> str:
         notes = [update.scene, update.feeling, *update.thoughts]
+        if update.attention is not None:
+            notes.extend(update.attention.notes())
         if any(not self.grounded(note) for note in notes if note is not None):
             return ""
+        if update.attention is not None:
+            self.attention = update.attention.model_copy(deep=True)
         if update.clear_scene:
             self.scene = None
         elif update.scene is not None and self.grounded(update.scene):
@@ -193,6 +236,7 @@ class SocialState(BaseModel):
                 feeling = None
         return {
             "scene": self.scene.model_dump() if self.scene else None,
+            "attention": self.attention.model_dump(exclude_none=True),
             "feeling": feeling,
             "thoughts": [{"id": t.id, **t.model_dump()} for t in self.thoughts],
             "task_focused": self.task_focused,

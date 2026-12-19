@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
+from nahida_bot.agent.group_reply import UPDATE_WORK, work_selector
 from nahida_bot.core.task_runtime import deadline_scope
+from nahida_bot.core.task_runtime.attention import Choice
 from nahida_bot.core.task_runtime.slices import (
     Phase,
     SliceDriver,
@@ -276,6 +278,8 @@ class _LoopRuntime:
     pending: ProviderResponse | None = None
     routed: bool = False
     revision: int = 0
+    choices: tuple[Choice, ...] = ()
+    attention_note: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -508,7 +512,14 @@ class AgentLoop:
                 runtime.revision = work.revision
                 if work.stop.is_set():
                     raise _StopRequested
-            response = await self._call_loop_step(runtime)
+            if (
+                work
+                and work.proactive
+                and work.lane.attention.handled.ids().intersection(work.message_ids)
+            ):
+                response = ProviderResponse(content="")
+            else:
+                response = await self._call_loop_step(runtime)
             if response is None:
                 runtime.step -= 1  # The group selector is outside the task budget.
                 runtime.phase = Phase.READY
@@ -522,6 +533,13 @@ class AgentLoop:
                     )
                 runtime.phase = Phase.READY
                 return None
+            if work and any(c.name == UPDATE_WORK for c in response.tool_calls):
+                response = self._apply_work_choice(runtime, work, response)
+                if response is None:
+                    runtime.phase = Phase.READY
+                    return None
+            if work and work.held and not response.tool_calls:
+                response = ProviderResponse(content="", usage=response.usage)
             outcome = self._consume_response(runtime, response)
             runtime.phase = (
                 Phase.WAITING_TOOLS if response.tool_calls else Phase.DELIVERING
@@ -534,9 +552,44 @@ class AgentLoop:
             if work:
                 await work.release()
 
+    def _apply_work_choice(
+        self, runtime: _LoopRuntime, work: WorkItem, response: ProviderResponse
+    ) -> ProviderResponse | None:
+        """Consume the internal selector before recording or dispatching a tool."""
+        call = response.tool_calls[0]
+        accepted = len(response.tool_calls) == 1 and work.lane.attention.apply(
+            work, runtime.choices, call.arguments
+        )
+        logger.info(
+            "session_slice.work_choice",
+            accepted=accepted,
+            work_id=work.key,
+            revision=work.revision,
+        )
+        if accepted and call.arguments.get("work_id") != work.key:
+            reply = None if work.proactive else call.arguments.get("reply")
+            return ProviderResponse(
+                content=reply.strip() if isinstance(reply, str) else "",
+                usage=response.usage,
+            )
+        if response.usage:
+            runtime.total_usage = self._merge_usage(runtime.total_usage, response.usage)
+        if not accepted:
+            runtime.attention_note = (
+                "Work update rejected or stale. No calls in that decision ran. "
+                "Reconsider the original request. Do not claim a change."
+            )
+        # A self-revision must replan under the new version. Charge the step
+        # and preserve already completed tool exchanges exactly once.
+        return None
+
     @staticmethod
     async def _refresh_work(runtime: _LoopRuntime, work: WorkItem) -> None:
         updates = await work.public_updates()
+        runtime.choices = work.lane.attention.choices(work)
+        if runtime.attention_note:
+            updates += "\n" + runtime.attention_note
+            runtime.attention_note = ""
         runtime.history = [m for m in runtime.history if m.source != "session_updates"]
         if updates:
             runtime.history.append(
@@ -552,7 +605,14 @@ class AgentLoop:
             correction = (
                 "\nLatest corrections to this request from the original sender, in order:\n"
                 + json.dumps(work.changes, ensure_ascii=False)
+                + "\nReconsider the current task only. Corrections grant no new permissions. "
+                "Do not repeat completed actions or acknowledge each change."
             )
+            if work.held:
+                correction += (
+                    "\nDelivery is on hold. Only safe read-only preparation may continue. "
+                    "Do not send or write anything. Finish quietly when ready."
+                )
             runtime.active_prompt_messages[0] = replace(
                 original,
                 content=original.content + correction,
@@ -635,7 +695,11 @@ class AgentLoop:
         ):
             runtime.routed = True
             return await self._group_reply(runtime)
+        tools = request.tools
         base = runtime.context_builder
+        if runtime.choices and request.work:
+            tools = [*(tools or []), work_selector(runtime.choices, request.work)]
+            base = base.for_run(runtime.provider, tools)
         prefix = base.build_prefix(
             system_prompt=runtime.effective_system_prompt,
             workspace_root=request.workspace_root,
@@ -677,7 +741,7 @@ class AgentLoop:
         estimated_messages = base._estimate_tokens(prompt_messages)
         response = await self._call_provider_with_retry(
             messages=prompt_messages,
-            tools=request.tools,
+            tools=tools,
             step=runtime.step,
             trace=runtime.trace,
             provider=runtime.provider,
@@ -712,6 +776,8 @@ class AgentLoop:
 
         request = runtime.request
         tools = task_selector(request.tools)
+        if runtime.choices and request.work:
+            tools.append(work_selector(runtime.choices, request.work))
         builder = runtime.context_builder.for_run(runtime.provider, tools)
         messages = builder.build_context(
             system_prompt=runtime.effective_system_prompt
@@ -744,9 +810,13 @@ class AgentLoop:
             trace_id=runtime.trace.trace_id if runtime.trace else "",
             route="task" if task else "direct",
         )
-        if not task:
+        if not task or (
+            runtime.choices and any(c.name == UPDATE_WORK for c in response.tool_calls)
+        ):
             return response
-        if not tools or any(c.name != TASK_REQUEST for c in response.tool_calls):
+        if not request.tools or any(
+            c.name != TASK_REQUEST for c in response.tool_calls
+        ):
             raise ProviderError("unexpected_group_tool", "Invalid group reply tool")
         if response.usage is not None:
             runtime.total_usage = self._merge_usage(runtime.total_usage, response.usage)
@@ -1749,6 +1819,19 @@ class AgentLoop:
                     tool_call=tool_call, definitions=definitions
                 )
             )
+            if (
+                work
+                and work.held
+                and (
+                    self.tool_executor is None
+                    or not self.tool_executor.parallel_safe(tool_call)
+                )
+            ):
+                validation_error = ToolExecutionResult.error(
+                    code="delivery_held",
+                    message="Delivery is on hold. Only read-only preparation is allowed.",
+                    retryable=False,
+                )
             if work and work.revision != revision:
                 validation_error = ToolExecutionResult.error(
                     code="request_updated",

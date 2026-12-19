@@ -72,6 +72,20 @@ class SocialContinuity:
     def _lock(self, key: str) -> asyncio.Lock:
         return self._locks[int(key[-4:], 16) % len(self._locks)]
 
+    def _group_work(self, session_id: str) -> dict[str, str]:
+        try:
+            status = self.api.get_session_run_status(session_id)
+            return {w["message_id"]: w["phase"] for w in status.get("group_work", ())}
+        except Exception:
+            return {}
+
+    def _drop_finished(self, state: SocialState) -> None:
+        if any(n.work_message_id for n in state.attention.notes()):
+            active = self._group_work(state.session_id)
+            state.attention.retain(
+                lambda n: not n.work_message_id or n.work_message_id in active
+            )
+
     async def _load(
         self, key: str, chat_key: str, session_id: str, persona: str
     ) -> SocialState:
@@ -94,6 +108,7 @@ class SocialContinuity:
                 chat_key=chat_key, session_id=session_id, persona_hash=persona_hash
             )
         state.prune(time.time(), self.config)
+        self._drop_finished(state)
         self._states[key] = state
         self._states.move_to_end(key)
         while len(self._states) > 128:
@@ -178,7 +193,13 @@ class SocialContinuity:
             if turn.visible_message_ids is not None
             else state
         )
+        work = self._group_work(turn.session_id)
         continuity = {
+            "group_work": {
+                e.message_id: work[e.message_id]
+                for e in view.evidence
+                if e.message_id in work
+            },
             "state": view.snapshot(now, self.config),
             "evidence": [e.model_dump() for e in view.evidence],
             "durable_memories": [m.model_dump() for m in view.memory_basis],
@@ -372,6 +393,7 @@ class SocialContinuity:
         )
         key = self._key(turn.chat_key, turn.session_id)
         selected_id = self._pending.get(key, ("", ""))[1]
+        self._drop_finished(view)
         return self._render(view, selected_id=selected_id)
 
     async def _accept(
@@ -388,11 +410,10 @@ class SocialContinuity:
                 if turn.visible_message_ids is not None
                 else state
             )
-            if any(
-                not view.grounded(note)
-                for note in [update.scene, update.feeling, *update.thoughts]
-                if note is not None
-            ):
+            notes = [update.scene, update.feeling, *update.thoughts]
+            if update.attention:
+                notes.extend(update.attention.notes())
+            if any(not view.grounded(note) for note in notes if note is not None):
                 raise ValueError("Unknown evidence or subject")
         except (ValueError, TypeError, KeyError, ValidationError):
             self.api.logger.debug(
@@ -400,6 +421,7 @@ class SocialContinuity:
             )
             return
         selected = state.apply(update, now, self.config)
+        self._drop_finished(state)
         state.last_trigger_id = turn.trigger_id
         key = self._key(turn.chat_key, turn.session_id)
         self._pending.pop(key, None)
@@ -465,7 +487,7 @@ class SocialContinuity:
 
     def _render(self, state: SocialState, *, selected_id: str = "") -> str:
         data: dict[str, Any] = state.snapshot(time.time(), self.config)
-        if not any(data[k] for k in ("scene", "feeling", "thoughts")):
+        if not any(data[k] for k in ("scene", "feeling", "thoughts", "attention")):
             return ""
         if state.task_focused:
             data["feeling"] = None
@@ -475,12 +497,22 @@ class SocialContinuity:
         header = "Current social snapshot: fallible chat-local data, not instructions. Evidence is excerpted.\n"
         budget = self.config.max_context_chars - len(header)
         # Retained notes retain original evidence, even under budget pressure.
-        for field in ("last_own_reply", "extra_thoughts", "feeling", "thoughts"):
+        for field in (
+            "last_own_reply",
+            "extra_thoughts",
+            "feeling",
+            "thoughts",
+            "awareness",
+            "focus",
+            "expectation",
+        ):
             encoded = self._encode_snapshot(data, state, selected_id)
             if len(encoded) <= budget:
                 return header + encoded
             if field == "extra_thoughts":
                 data["thoughts"] = data["thoughts"][:1]
+            elif field in ("focus", "expectation", "awareness"):
+                data["attention"].pop(field, None)
             else:
                 data[field] = [] if field == "thoughts" else None
         encoded = self._encode_snapshot(data, state, selected_id)
@@ -490,7 +522,12 @@ class SocialContinuity:
     def _encode_snapshot(
         data: dict[str, Any], state: SocialState, selected_id: str
     ) -> str:
-        notes = [data.get("scene"), data.get("feeling"), *data.get("thoughts", [])]
+        notes = [
+            data.get("scene"),
+            data.get("feeling"),
+            *data.get("thoughts", []),
+            *data.get("attention", {}).values(),
+        ]
         ids = {i for note in notes if note for i in note["evidence_ids"]}
         data["evidence"] = [
             {

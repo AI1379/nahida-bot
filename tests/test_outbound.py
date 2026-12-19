@@ -15,7 +15,10 @@ from nahida_bot.core.outbound import (
     send_channel_message,
 )
 from nahida_bot.plugins.base import InboundMessage, OutboundMessage
-from nahida_bot.plugins.conversation_joiner.plugin import ConversationJoinerPlugin
+from nahida_bot.plugins.conversation_joiner.plugin import (
+    ConversationJoinerPlugin,
+    _PendingRequest,
+)
 from nahida_bot.plugins.conversation_joiner.state import EngagementStateMachine
 
 
@@ -58,8 +61,10 @@ async def test_tool_reply_confirms_joiner_only_in_its_originating_chat(
     )
     joiner._sm = EngagementStateMachine(Mock())
     joiner._sm.transition_to_joining("test:group:g", 1.0)
-    joiner._pending_requests["test:group:g"] = SimpleNamespace(
-        session_id=context.session_id
+    joiner._pending_requests["test:group:g"] = _PendingRequest(
+        requested_at=1.0,
+        session_id=context.session_id,
+        anchor_id=context.inbound_message.message_id,
     )
     bus = EventBus(EventContext(app=None, settings=None, logger=Mock()))
     sent = []

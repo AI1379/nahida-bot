@@ -100,6 +100,7 @@ export const sidebar: DefaultTheme.Sidebar = {
         { text: "Agent Core", link: "/design/agent-core" },
         { text: "事件记忆与持续委托", link: "/design/agent-continuity" },
         { text: "Agent 时间片与群聊调度", link: "/design/agent-time-slices" },
+        { text: "群聊注意力与机会式处理", link: "/design/group-attention" },
         { text: "AgentLoop 改造计划", link: "/design/agent-loop-repair-plan" },
         { text: "记忆系统", link: "/design/memory-system" },
         { text: "记忆作用域", link: "/design/memory-scoping" },
