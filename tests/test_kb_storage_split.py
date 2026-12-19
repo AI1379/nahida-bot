@@ -27,8 +27,8 @@ async def _table_names(engine: DatabaseEngine) -> set[str]:
 async def test_split_layout_creates_per_collection_file(tmp_path: Path) -> None:
     main_engine = DatabaseEngine(tmp_path / "main.db")
     await main_engine.initialize()
+    manager = DocumentStoreManager(main_engine, storage_dir=tmp_path / "kb")
     try:
-        manager = DocumentStoreManager(main_engine, storage_dir=tmp_path / "kb")
         store = await manager.create("articles")
         await store.put("doc-1", "world tree and pure palace", title="Lore")
 
@@ -52,7 +52,6 @@ async def test_split_layout_creates_per_collection_file(tmp_path: Path) -> None:
         hits = await store.search("world tree", limit=3)
         assert hits and hits[0].doc_id == "doc-1"
     finally:
-        manager = DocumentStoreManager(main_engine)
         await manager.shutdown()
         await main_engine.close()
 
