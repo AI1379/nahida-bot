@@ -90,6 +90,10 @@ class AgentConfig(BaseModel):
     tool_retry_attempts: int = Field(default=1, ge=0)
     tool_retry_backoff_seconds: float = Field(default=0.1, ge=0)
     max_tool_log_chars: int = Field(default=400, ge=0)
+    tool_output_token_limit: int = Field(default=6000, ge=256)
+    tool_output_token_overrides: dict[str, Annotated[int, Field(ge=256)]] = Field(
+        default_factory=dict
+    )
     subagent_notifications_enabled: bool = Field(
         default=False,
         description="Send subagent completion notifications to the originating chat.",
@@ -143,6 +147,9 @@ class ContextConfig(BaseModel):
     compaction_history_tokens: int = Field(default=60000, ge=1)
     compaction_keep_recent_turns: int = Field(default=4, ge=1)
     compaction_max_input_chars: int = Field(default=180000, ge=1024)
+    compaction_max_per_run: int = Field(default=3, ge=1)
+    compaction_cooldown_steps: int = Field(default=2, ge=0)
+    compaction_min_savings: float = Field(default=0.1, ge=0, lt=1)
     reasoning_policy: ReasoningPolicyValue = "budget"
     max_reasoning_tokens: int = Field(default=2000, ge=0)
 

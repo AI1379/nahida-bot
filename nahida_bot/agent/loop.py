@@ -16,6 +16,12 @@ from uuid import uuid4
 from nahida_bot.core.task_runtime import deadline_scope
 from nahida_bot.core.tool_scope import restrict_delegation
 from nahida_bot.agent.tool_batch import execute_tool_batch
+from nahida_bot.agent.tool_output import (
+    READ_OUTPUT,
+    ToolOutputWindow,
+    current_output_window,
+)
+from nahida_bot.agent.turn_budget import CompactionGuard, InputMeasurement
 
 import structlog
 
@@ -251,7 +257,10 @@ class _LoopRuntime:
     history: list[ContextMessage]
     active_turn_messages: list[ContextMessage]
     active_prompt_messages: list[ContextMessage]
-    compaction_failed: bool = False
+    outputs: ToolOutputWindow
+    prefix_tokens: int = 0
+    measurement: InputMeasurement | None = None
+    compaction: CompactionGuard = field(default_factory=CompactionGuard)
     tool_messages: list[ContextMessage] = field(default_factory=list)
     assistant_messages: list[ContextMessage] = field(default_factory=list)
     total_usage: TokenUsage = field(default_factory=TokenUsage)
@@ -437,6 +446,7 @@ class AgentLoop:
                 executed_messages = await self._execute_tools(
                     response=response,
                     tools=request.tools,
+                    outputs=runtime.outputs,
                     step=step,
                     trace=runtime.trace,
                     recorder=runtime.recorder,
@@ -447,7 +457,7 @@ class AgentLoop:
                 )
                 runtime.tool_messages.extend(executed_messages)
                 runtime.active_turn_messages.extend(executed_messages)
-                runtime.active_prompt_messages.extend(executed_messages)
+                self._append_tool_previews(runtime, executed_messages)
                 logger.debug(
                     "agent_loop.tools_executed",
                     trace_id=runtime.trace.trace_id if runtime.trace else "",
@@ -479,7 +489,24 @@ class AgentLoop:
             # Guarantee the ledger run is finalized even if an unexpected
             # exception escapes the known exit paths. A no-op when an exit
             # path already recorded a terminal event.
+            runtime.outputs.clear()
             await runtime.recorder.ensure_finalized()
+
+    @staticmethod
+    def _append_tool_previews(
+        runtime: _LoopRuntime, messages: list[ContextMessage]
+    ) -> None:
+        """Reserve the live request and a complete call/result batch before clipping."""
+        if not messages:
+            return
+        builder = runtime.context_builder
+        active = runtime.active_prompt_messages
+        framing = builder._estimate_tokens(
+            [active[0], active[-1], *(replace(m, content="") for m in messages)]
+        )
+        available = builder.budget.usable_tokens - runtime.prefix_tokens - framing
+        share = available // len(messages)
+        active.extend(runtime.outputs.project(m, share=share) for m in messages)
 
     async def _call_loop_step(self, runtime: _LoopRuntime) -> _StepResponse:
         """Build one prompt, call the provider, and update in-memory state."""
@@ -494,10 +521,30 @@ class AgentLoop:
                 return self._consume_response(runtime, response)
             if request.stop_event is not None and request.stop_event.is_set():
                 raise _StopRequested
-        await self._compact_loop_context(runtime)
-        prompt_messages = runtime.context_builder.build_context(
+        base = runtime.context_builder
+        prefix = base.build_prefix(
             system_prompt=runtime.effective_system_prompt,
             workspace_root=request.workspace_root,
+        )
+        runtime.prefix_tokens = base._estimate_tokens(prefix)
+        candidate = [*prefix, *runtime.history, *runtime.active_prompt_messages]
+        estimate = base._estimate_tokens(candidate)
+        delta = (
+            runtime.measurement.correction(candidate)
+            if runtime.measurement and base.budget.max_chars is None
+            else 0
+        )
+        builder = base.calibrated(delta)
+        if (
+            estimate > builder.budget.soft_token_limit
+            and await self._compact_loop_context(runtime, prefix, estimate)
+        ):
+            # A replacement is a new input, never stretch it with stale usage.
+            builder = base
+        prompt_messages = builder.build_context(
+            system_prompt=runtime.effective_system_prompt,
+            workspace_root=request.workspace_root,
+            prefix_messages=prefix,
             history_messages=runtime.history,
             protected_messages=runtime.active_prompt_messages,
         )
@@ -509,8 +556,11 @@ class AgentLoop:
             roles=[message.role for message in prompt_messages],
             sources=[message.source for message in prompt_messages],
             context_summary=self._message_summary(prompt_messages),
+            usage_delta=delta,
+            candidate_input_tokens=estimate + base.budget.tool_tokens + delta,
             model_override=request.model or "",
         )
+        estimated_messages = base._estimate_tokens(prompt_messages)
         response = await self._call_provider_with_retry(
             messages=prompt_messages,
             tools=request.tools,
@@ -520,10 +570,14 @@ class AgentLoop:
             model=request.model,
             stop_event=request.stop_event,
             session_id=request.session_id,
-            estimated_message_tokens=runtime.context_builder._estimate_tokens(
-                prompt_messages
-            ),
-            estimated_tool_tokens=runtime.context_builder.budget.tool_tokens,
+            estimated_message_tokens=estimated_messages,
+            estimated_tool_tokens=base.budget.tool_tokens,
+        )
+        runtime.measurement = InputMeasurement.capture(
+            prompt_messages,
+            estimated_messages + base.budget.tool_tokens,
+            response.usage,
+            getattr(runtime.provider, "api_family", ""),
         )
         return self._consume_response(runtime, response)
 
@@ -612,30 +666,42 @@ class AgentLoop:
             reasoning=response.reasoning_content or None,
         )
 
-    async def _compact_loop_context(self, runtime: _LoopRuntime) -> None:
+    async def _compact_loop_context(
+        self, runtime: _LoopRuntime, prefix: list[ContextMessage], estimate: int
+    ) -> bool:
         """Compact the prompt projection without modifying the execution transcript."""
         from nahida_bot.agent.compaction import ModelCompactor, summary_message
 
         builder = runtime.context_builder
-        if not builder.budget.model_compaction_enabled or runtime.compaction_failed:
-            return
-        prefix = builder.build_prefix(
-            system_prompt=runtime.effective_system_prompt,
-            workspace_root=runtime.request.workspace_root,
-        )
-
-        if (
-            builder._estimate_tokens(
-                [*prefix, *runtime.history, *runtime.active_prompt_messages]
-            )
-            <= builder.budget.soft_token_limit
-        ):
-            return
+        budget = builder.budget
+        guard = runtime.compaction
+        if not budget.model_compaction_enabled or guard.stopped:
+            return False
         groups = tool_transcript_groups(runtime.active_prompt_messages[1:])
         # Preserve the live user request and newest complete call/result group.
         older = [message for group in groups[:-1] for message in group]
         if not runtime.history and not older:
-            return
+            return False
+        live = [runtime.active_prompt_messages[0], *(groups[-1] if groups else [])]
+        trace_id = runtime.trace.trace_id if runtime.trace else ""
+        # A summary cannot make the current request or newest result smaller.
+        if builder._estimate_tokens([*prefix, *live]) > budget.soft_token_limit:
+            logger.debug(
+                "context.compaction_skipped",
+                trace_id=trace_id,
+                step=runtime.step,
+                reason="protected_input",
+            )
+            return False
+        if not guard.begin(runtime.step, budget):
+            logger.warning(
+                "context.compaction_stopped",
+                trace_id=trace_id,
+                step=runtime.step,
+                reason=guard.stopped,
+                attempts=guard.attempts,
+            )
+            return False
         summary = await ModelCompactor(builder).summarize(
             [*runtime.history, *older],
             provider=runtime.provider,
@@ -643,14 +709,31 @@ class AgentLoop:
             stop_event=runtime.request.stop_event,
         )
         if summary is None:
-            runtime.compaction_failed = True
-            return
-        runtime.history = [summary_message(summary)]
-        if older:
-            runtime.active_prompt_messages = [
-                runtime.active_prompt_messages[0],
-                *groups[-1],
-            ]
+            guard.stopped = "summary_failed"
+            return False
+        replacement = summary_message(summary)
+        before = estimate + budget.tool_tokens
+        after = (
+            builder._estimate_tokens([*prefix, replacement, *live]) + budget.tool_tokens
+        )
+        accepted = guard.evaluate(before, after, budget)
+        logger.info(
+            "context.compaction_evaluated",
+            trace_id=trace_id,
+            step=runtime.step,
+            attempts=guard.attempts,
+            before_tokens=before,
+            after_tokens=after,
+            saved_tokens=before - after,
+            accepted=accepted,
+            stop_reason=guard.stopped,
+        )
+        if not accepted:
+            return False
+        runtime.history = [replacement]
+        runtime.active_prompt_messages = live
+        runtime.measurement = None
+        return True
 
     @staticmethod
     async def _record_step_response(
@@ -742,6 +825,11 @@ class AgentLoop:
             history=history,
             active_turn_messages=active_turn_messages,
             active_prompt_messages=list(active_turn_messages),
+            outputs=ToolOutputWindow(
+                active_builder.tokenizer,
+                self.config,
+                pageable=any(t.name == READ_OUTPUT for t in request.tools or ()),
+            ),
         )
 
     def _log_loop_start(
@@ -1482,6 +1570,7 @@ class AgentLoop:
         *,
         response: ProviderResponse,
         tools: list[ToolDefinition] | None,
+        outputs: ToolOutputWindow | None = None,
         step: int = 0,
         trace: Trace | None = None,
         recorder: RunRecorder | None = None,
@@ -1509,6 +1598,15 @@ class AgentLoop:
         )
 
         async def execute_one(tool_call: ToolCall) -> ContextMessage:
+            token = current_output_window.set(
+                outputs if tool_call.name == READ_OUTPUT else None
+            )
+            try:
+                return await dispatch(tool_call)
+            finally:
+                current_output_window.reset(token)
+
+        async def dispatch(tool_call: ToolCall) -> ContextMessage:
             validation_error = (
                 self._cancelled_tool_result()
                 if stop_event is not None and stop_event.is_set()

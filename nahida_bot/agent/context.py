@@ -260,11 +260,15 @@ class ContextBudget:
     compaction_history_tokens: int = 60000
     compaction_keep_recent_turns: int = 4
     compaction_max_input_chars: int = 180000
+    compaction_max_per_run: int = 3
+    compaction_cooldown_steps: int = 2
+    compaction_min_savings: float = 0.1
 
     # Reasoning chain budgeting (Phase 2.8)
     reasoning_policy: ReasoningPolicy = ReasoningPolicy.BUDGET
     max_reasoning_tokens: int = 2000
     tool_tokens: int = 0
+    usage_delta: int = 0
 
     @property
     def usable_tokens(self) -> int:
@@ -278,7 +282,7 @@ class ContextBudget:
             if self.max_chars is not None
             else self.max_tokens - self.reserved_tokens
         )
-        return max(0, usable - self.tool_tokens)
+        return max(0, usable - self.tool_tokens - self.usage_delta)
 
     @property
     def soft_token_limit(self) -> int:
@@ -290,7 +294,8 @@ class ContextBudget:
         if self.auto_compact_token_limit is None:
             return self.usable_tokens
         return min(
-            max(0, self.auto_compact_token_limit - self.tool_tokens), self.usable_tokens
+            max(0, self.auto_compact_token_limit - self.tool_tokens - self.usage_delta),
+            self.usable_tokens,
         )
 
 
@@ -335,6 +340,9 @@ def build_context_budget(
         compaction_history_tokens=cfg.compaction_history_tokens,
         compaction_keep_recent_turns=cfg.compaction_keep_recent_turns,
         compaction_max_input_chars=cfg.compaction_max_input_chars,
+        compaction_max_per_run=cfg.compaction_max_per_run,
+        compaction_cooldown_steps=cfg.compaction_cooldown_steps,
+        compaction_min_savings=cfg.compaction_min_savings,
         reasoning_policy=policy,
         max_reasoning_tokens=cfg.max_reasoning_tokens,
     )
@@ -399,6 +407,14 @@ class ContextBuilder:
             )
         return messages
 
+    def calibrated(self, delta: int) -> ContextBuilder:
+        """Apply a measured input correction only to the next matching prompt."""
+        if not delta:
+            return self
+        builder = copy(self)
+        builder.budget = replace(self.budget, usage_delta=delta)
+        return builder
+
     def build_prefix(
         self, *, system_prompt: str, workspace_root: Path | None = None
     ) -> list[ContextMessage]:
@@ -427,6 +443,7 @@ class ContextBuilder:
         history_messages: list[ContextMessage] | None = None,
         tool_messages: list[ContextMessage] | None = None,
         protected_messages: list[ContextMessage] | None = None,
+        prefix_messages: list[ContextMessage] | None = None,
     ) -> list[ContextMessage]:
         """Build ordered context and apply budget policy.
 
@@ -437,9 +454,10 @@ class ContextBuilder:
         4. Tool messages
         5. Protected messages, usually the active user turn and live tool transcript
         """
-        prefix_messages = self.build_prefix(
-            system_prompt=system_prompt, workspace_root=workspace_root
-        )
+        if prefix_messages is None:
+            prefix_messages = self.build_prefix(
+                system_prompt=system_prompt, workspace_root=workspace_root
+            )
 
         optional_messages = [*(history_messages or []), *(tool_messages or [])]
         protected = list(protected_messages or [])
@@ -683,6 +701,29 @@ class ContextBuilder:
 
         compacted = list(protected_messages)
         truncated: list[dict[str, object]] = []
+
+        # Once model compaction is suspended, discard stale complete exchanges
+        # before shrinking the current request or losing the newest tool batch.
+        if compacted and compacted[0].role == "user":
+            groups = tool_transcript_groups(compacted[1:])
+            if len(groups) > 1:
+                available = self.budget.usable_tokens - self._estimate_tokens(
+                    [*prefix_messages, compacted[0], *groups[-1]]
+                )
+                keep_from = len(groups) - 1
+                for group in reversed(groups[:-1]):
+                    available -= self._estimate_tokens(group)
+                    if available < 0:
+                        break
+                    keep_from -= 1
+                if keep_from:
+                    logger.debug(
+                        "context_builder.old_exchanges_dropped", count=keep_from
+                    )
+                    compacted = [
+                        compacted[0],
+                        *(m for group in groups[keep_from:] for m in group),
+                    ]
 
         while (
             self._estimate_tokens([*prefix_messages, *compacted])

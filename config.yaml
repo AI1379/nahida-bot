@@ -526,6 +526,8 @@ telegram:
 #   tool_retry_attempts: 1              # 工具执行重试次数
 #   tool_retry_backoff_seconds: 0.1     # 工具重试退避间隔（秒）
 #   max_tool_log_chars: 400             # 工具日志截断长度
+#   tool_output_token_limit: 6000      # 普通工具单次返回给模型的内容预算，最小 256
+#   tool_output_token_overrides: {}    # 按名称覆盖，如 {workspace_read: 8000, exec: 6000}
 #   subagent_notifications_enabled: false  # 默认仅回传主任务；true 才向来源聊天推送通知
 #   # tool_use_system_prompt: "..."     # 注入的工具使用提示
 #   # provider_error_template: "..."    # Provider 错误消息模板
@@ -552,6 +554,9 @@ agent_runtime:
 #   # max_chars: null                   # 字符数上限（兼容旧逻辑，优先使用 max_tokens）
 #   # reserved_chars: 0                 # 字符保留数
 #   summary_max_chars: 2000             # 历史摘要最大字符数
+#   compaction_max_per_run: 3          # 一次 Agent 执行内最多尝试的模型压缩次数
+#   compaction_cooldown_steps: 2       # 这些步骤内再次超限时停止本轮模型压缩
+#   compaction_min_savings: 0.1        # 按完整输入计算的最小节省比例
 #   reasoning_policy: "budget"          # strip / append / budget
 #   max_reasoning_tokens: 2000          # reasoning chain token 预算
 

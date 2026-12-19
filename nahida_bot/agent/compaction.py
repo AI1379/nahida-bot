@@ -12,6 +12,7 @@ import structlog
 
 from nahida_bot.agent.context import ContextBuilder, ContextMessage
 from nahida_bot.agent.providers.base import current_provider_request_context
+from nahida_bot.agent.tool_output import READ_OUTPUT
 from nahida_bot.core.task_runtime.deadlines import remaining_seconds
 
 if TYPE_CHECKING:
@@ -50,6 +51,14 @@ def memory_safe_history(messages: list[ContextMessage]) -> list[ContextMessage]:
         if message.source == "long_term_memory":
             continue
         tool = str((message.metadata or {}).get("tool_name", ""))
+        if message.role == "tool" and tool == READ_OUTPUT:
+            # A page can carry a memory lookup or other sensitive result.
+            # Its handle is meaningful only in the original live tool loop.
+            message = replace(
+                message,
+                content='{"status":"omitted","output":"Run-local tool page omitted."}',
+                parts=[],
+            )
         if message.role == "tool" and (
             tool in _MEMORY_READ_TOOLS
             or message.source in {f"tool_result:{name}" for name in _MEMORY_READ_TOOLS}

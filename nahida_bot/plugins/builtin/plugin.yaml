@@ -30,6 +30,8 @@ capabilities:
   tools:
     - name: workspace_read
       description: Read a text file from the active workspace
+    - name: read_tool_output
+      description: Read a page of an oversized tool result from this run
     - name: workspace_write
       description: Write a text file to the active workspace
     - name: send_local_attachment

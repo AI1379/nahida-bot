@@ -331,6 +331,8 @@ multimodal:
 | `tool_retry_attempts` | `int` | `1` | 工具执行失败重试次数 |
 | `tool_retry_backoff_seconds` | `float` | `0.1` | 工具重试退避间隔（秒） |
 | `max_tool_log_chars` | `int` | `400` | 工具结果日志截断长度 |
+| `tool_output_token_limit` | `int` | `6000` | 普通工具单次返回给模型的内容预算，最小 256 tokens |
+| `tool_output_token_overrides` | `object` | `{}` | 按工具名覆盖预算，优先于内置值，每项最小 256 tokens |
 | `subagent_notifications_enabled` | `bool` | `true` | 子 Agent 结束后向来源聊天发送通知的全局开关；关闭时任务的 `notify="done_only"` 也不会发通知 |
 | `tool_use_system_prompt` | `str` | （内置） | 注入的工具使用行为引导提示 |
 | `provider_error_template` | `str` | （内置） | Provider 错误时的用户提示模板（支持 `{code}` 占位符） |
@@ -347,6 +349,34 @@ agent:
 执行、保存结果，`agent_wait` / `agent_list` 仍可查询；默认的完成事件仍写入父会话，供主
 Agent 后续读取。任务显式指定 `notify="silent"` 时，聊天通知和父会话完成事件都不产生。
 插件 API 的 `run_subagent()` 固定使用 `silent`，行为不受此开关影响。
+
+### 工具结果和上下文压缩
+
+`workspace_read` 默认允许 8,000 tokens，`read_chat_history` 为 4,000，
+`search_chat_history`、`memory_read`、`memory_get`、`recall_cross_chat` 和
+`read_tool_output` 为 3,000。其余工具（包括 `exec` 和普通 MCP 工具）使用
+`tool_output_token_limit`。预算计算包含序列化后的状态和错误信息。批量返回时还要为当前请求和调用记录留空间。
+
+大结果在下一次模型调用前只展示首尾片段。工具可用时，模型可凭 `preview.ref` 和从零开始的字符
+`offset` 调用 `read_tool_output`，再沿 `next_offset` 继续读取。引用只能在同一次 Agent
+执行内使用，不会重新运行原命令。重复的大结果复用引用，工具本身仍按正常授权流程执行。
+文件也可以通过 `workspace_read` 的 `start_line`（从 1 开始）和 `line_count` 按行读取。
+原始结果仍受各工具自身的采集上限约束，历史回放继续使用原有的持久化长度限制。
+
+同一任务的下一次请求如果只追加了内容，就用上次模型上报的输入量加新增内容的估算量判断是否超限。
+已包含在输入中的缓存命中不会重复计数。缺少有效用量、前文被替换或使用旧版字符窗口时，采用本地估算。
+
+下列 `context` 参数只控制单次任务执行中的模型压缩，不影响会话历史检查点。
+
+| 键 | 默认值 | 作用 |
+|----|------|------|
+| `compaction_max_per_run` | `3` | 本轮最多尝试的模型压缩次数 |
+| `compaction_cooldown_steps` | `2` | 压缩后在指定步数内又需压缩时，停止本轮后续模型压缩。设为 0 关闭此项 |
+| `compaction_min_savings` | `0.1` | 按相同计数方式比较压缩前后的完整输入，节省比例低于此值就停止后续模型压缩 |
+
+摘要没有减少 token 时丢弃该摘要。如果摘要缩短了输入但收益低或仍超过软阈值，保留缩短后的版本。
+触发保护后改用本地裁剪，工具任务仍可继续执行。可查 `context.compaction_evaluated` 的
+`before_tokens`、`after_tokens` 和 `stop_reason`，以及 `context.compaction_stopped` 的 `reason`。
 
 ---
 
