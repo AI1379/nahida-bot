@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "request": {
+    "command": "echo synthetic",
+    "timeout": 12.5,
+    "cwd": "工作 目录",
+    "env": {"DEMO": "a\nb"},
+    "limits": {
+      "memory_bytes": 536870912,
+      "reserve_bytes": 268435456,
+      "interval": 0.1,
+      "output_bytes": 50000,
+      "max_processes": 64
+    }
+  },
+  "polls": [
+    {"disconnected": true,  "rss": 536870913, "count": 65, "available": 0,         "now": 10, "finished": true,  "reason": "parent_disconnected"},
+    {"disconnected": false, "rss": 536870913, "count": 65, "available": 0,         "now": 10, "finished": true,  "reason": "memory_limit_exceeded"},
+    {"disconnected": false, "rss": 536870912, "count": 65, "available": 0,         "now": 10, "finished": true,  "reason": "process_limit_exceeded"},
+    {"disconnected": false, "rss": 536870912, "count": 64, "available": 268435455, "now": 10, "finished": true,  "reason": "host_memory_pressure"},
+    {"disconnected": false, "rss": 536870912, "count": 64, "available": 268435456, "now": 10, "finished": true,  "reason": "timeout"},
+    {"disconnected": false, "rss": 536870912, "count": 64, "available": 268435456, "now": 9,  "finished": true,  "reason": "completed"},
+    {"disconnected": false, "rss": 536870912, "count": 64, "available": 268435456, "now": 9,  "finished": false, "reason": null}
+  ],
+  "deadline": 10,
+  "responses": [
+    {
+      "outcome": "succeeded",
+      "reply": {"returncode":0,"stdout":"第一行\n{\"returncode\":8}\n","stderr":"","termination_reason":"completed","truncated":false,"peak_rss_bytes":1048576,"error":"","started":true,"cleanup_succeeded":true}
+    },
+    {
+      "outcome": "failed",
+      "reply": {"returncode":7,"stdout":"","stderr":"synthetic error\n","termination_reason":"exit_error","truncated":true,"peak_rss_bytes":1048576,"error":"","started":true,"cleanup_succeeded":true}
+    },
+    {
+      "outcome": "deferred",
+      "reply": {"returncode":null,"stdout":"","stderr":"","termination_reason":"host_memory_pressure","truncated":false,"peak_rss_bytes":0,"error":"","started":false,"cleanup_succeeded":true}
+    },
+    {
+      "outcome": "rejected",
+      "reply": {"returncode":null,"stdout":"","stderr":"","termination_reason":"spawn_error","truncated":false,"peak_rss_bytes":0,"error":"missing cwd","started":false,"cleanup_succeeded":true}
+    },
+    {
+      "outcome": "indeterminate",
+      "reply": {"returncode":null,"stdout":"","stderr":"","termination_reason":"cleanup_failed","truncated":false,"peak_rss_bytes":1048576,"error":"cleanup pending","started":true,"cleanup_succeeded":false,"cleanup_watch":[[1042,1700000001.123456],[1043,1700000002.25]]}
+    },
+    {
+      "outcome": "indeterminate",
+      "reply": {"returncode":1,"stdout":"","stderr":"","termination_reason":"supervisor_error","truncated":false,"peak_rss_bytes":1048576,"error":"","started":true,"cleanup_succeeded":true}
+    },
+    {
+      "outcome": "indeterminate",
+      "reply": {"returncode":-9,"stdout":"","stderr":"","termination_reason":"parent_disconnected","truncated":false,"peak_rss_bytes":1048576,"error":"","started":true,"cleanup_succeeded":true}
+    },
+    {
+      "outcome": "failed",
+      "reply": {"returncode":1,"stdout":"","stderr":"","termination_reason":"timeout","truncated":false,"peak_rss_bytes":1048576,"error":"","started":true,"cleanup_succeeded":true}
+    },
+    {
+      "outcome": "failed",
+      "reply": {"returncode":1,"stdout":"","stderr":"","termination_reason":"memory_limit_exceeded","truncated":false,"peak_rss_bytes":1048576,"error":"","started":true,"cleanup_succeeded":true}
+    },
+    {
+      "outcome": "failed",
+      "reply": {"returncode":1,"stdout":"","stderr":"","termination_reason":"process_limit_exceeded","truncated":false,"peak_rss_bytes":1048576,"error":"","started":true,"cleanup_succeeded":true}
+    },
+    {
+      "outcome": "failed",
+      "reply": {"returncode":1,"stdout":"","stderr":"","termination_reason":"host_memory_pressure","truncated":false,"peak_rss_bytes":1048576,"error":"","started":true,"cleanup_succeeded":true}
+    }
+  ]
+}

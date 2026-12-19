@@ -14,6 +14,7 @@ from typing import Any
 
 import psutil
 import structlog
+from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveFloat, PositiveInt
 
 from nahida_bot.core.config import ExecutionConfig
 from nahida_bot.core.context import current_session
@@ -116,6 +117,24 @@ class ExecResult:
     @property
     def memory_limited(self) -> bool:
         return self.termination_reason == "memory_limit_exceeded"
+
+
+class _SupervisorReply(BaseModel):
+    """Only the worker's fields are allowed on the pipe, including on failure."""
+
+    model_config = ConfigDict(
+        strict=True, extra="forbid", allow_inf_nan=False, hide_input_in_errors=True
+    )
+    returncode: int | None
+    stdout: str
+    stderr: str
+    termination_reason: str
+    truncated: bool
+    peak_rss_bytes: NonNegativeInt
+    error: str
+    started: bool
+    cleanup_succeeded: bool
+    cleanup_watch: list[tuple[PositiveInt, PositiveFloat]] | None = None
 
 
 class ExecRunner:
@@ -434,18 +453,8 @@ class ExecRunner:
 
     @staticmethod
     def _decode_response(raw: str) -> ExecResult:
-        payload = json.loads(raw)
-        if not isinstance(payload, dict) or "termination_reason" not in payload:
-            raise ValueError("Missing supervisor termination reason")
-        result = ExecResult(**payload)
-        if (
-            type(result.started) is not bool
-            or type(result.cleanup_succeeded) is not bool
-            or not isinstance(result.termination_reason, str)
-            or (result.returncode is not None and type(result.returncode) is not int)
-        ):
-            raise ValueError("Missing or invalid supervisor evidence")
-        return result
+        reply = _SupervisorReply.model_validate_json(raw)
+        return ExecResult(**reply.model_dump())
 
     @staticmethod
     async def _wait_retained(task: asyncio.Task[Any]) -> bool:

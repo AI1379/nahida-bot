@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [v2, develop]
+    branches: [v2, v3, develop]
   pull_request:
-    branches: [v2, develop]
+    branches: [v2, v3, develop]
 
 jobs:
   lint:

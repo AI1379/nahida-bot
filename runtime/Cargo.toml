@@ -1,0 +1,8 @@
+[workspace]
+members = ["exec-supervisor"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
