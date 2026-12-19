@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from itertools import combinations, product
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -21,6 +22,7 @@ from nahida_bot.agent.providers import ChatProvider, ProviderResponse, ToolCall
 from nahida_bot.core.chat_address import ChatAddress
 from nahida_bot.core.context import SessionContext, current_agent_run, current_session
 from nahida_bot.core.session_runner import SessionRunner
+from nahida_bot.core.tool_scope import ToolScope
 from nahida_bot.db.engine import DatabaseEngine
 from nahida_bot.plugins.builtin.tools.agent import AgentTools
 from nahida_bot.plugins.registry import ToolEntry, ToolRegistry
@@ -29,6 +31,32 @@ from nahida_bot.scheduler.repository import CronRepository
 from nahida_bot.scheduler.service import SchedulerService
 
 CRON_TOOLS = {"cron_create", "cron_update", "cron_list", "cron_cancel", "cron_delete"}
+
+
+def test_a1_delegation_intersects_all_three_tool_policies():
+    """Compare all 5,184 pairs to independent per-tool membership checks."""
+    tools = ("read", "send", "exec")
+    subsets = [
+        frozenset(selection)
+        for size in range(len(tools) + 1)
+        for selection in combinations(tools, size)
+    ]
+    scopes = [
+        ToolScope(allow, deny) for allow, deny in product([None, *subsets], subsets)
+    ]
+
+    def visible(scope):
+        return {
+            tool
+            for tool in tools
+            if (scope.allowlist is None or tool in scope.allowlist)
+            and tool not in scope.denylist
+        }
+
+    assert len(scopes) == 72
+    for parent, child in product(scopes, repeat=2):
+        actual = parent.narrow(allowlist=child.allowlist, denylist=child.denylist)
+        assert visible(actual) == visible(parent) & visible(child), (parent, child)
 
 
 class _Provider(ChatProvider):
