@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import structlog
@@ -16,6 +17,7 @@ from nahida_bot.plugins.mcp.config import (
 )
 from nahida_bot.plugins.mcp.connection import MCPServerConnection
 from nahida_bot.plugins.mcp.tool_adapter import mcp_tool_to_entry
+from nahida_bot.plugins.tooling import ToolFailure
 
 logger = structlog.get_logger(__name__)
 
@@ -520,27 +522,30 @@ class MCPPlugin(Plugin):
             namespace=kwargs.get("namespace", ""),
             enabled=kwargs.get("enabled", True),
         )
-        result = await self.add_server(server_key, config)
-        import json
-
-        return json.dumps(result, ensure_ascii=False)
+        return self._management_result(await self.add_server(server_key, config))
 
     async def _tool_remove_server(self, **kwargs: Any) -> str:
-        server_key = kwargs["server_key"]
-        result = await self.remove_server(server_key)
-        import json
-
-        return json.dumps(result, ensure_ascii=False)
+        return self._management_result(await self.remove_server(kwargs["server_key"]))
 
     async def _tool_list_servers(self, **kwargs: Any) -> str:
         servers = await self.list_servers()
-        import json
-
         return json.dumps({"servers": servers}, ensure_ascii=False)
 
     async def _tool_reload_server(self, **kwargs: Any) -> str:
-        server_key = kwargs["server_key"]
-        result = await self.reload_server(server_key)
-        import json
+        return self._management_result(await self.reload_server(kwargs["server_key"]))
 
+    @staticmethod
+    def _management_result(result: dict[str, Any]) -> str:
+        # Keep policy details (which may contain URLs or commands) out of receipts.
+        status = result["status"]
+        failures = {
+            "policy_denied": "The dynamic MCP server is not allowed by policy.",
+            "connect_failed": "Configuration saved, but the MCP connection failed.",
+            "reconnect_failed": "The MCP server could not reconnect.",
+            "not_found": "The MCP server was not found.",
+            "config_not_found": "The MCP configuration was not found.",
+            "error": "Static servers cannot be removed using this tool.",
+        }
+        if status in failures:
+            return ToolFailure(f"mcp_{status}", failures[status])
         return json.dumps(result, ensure_ascii=False)

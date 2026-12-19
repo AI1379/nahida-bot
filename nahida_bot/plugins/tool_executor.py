@@ -9,6 +9,7 @@ from typing import Iterator
 from nahida_bot.agent.loop import ToolExecutionResult, ToolExecutor
 from nahida_bot.agent.providers import ToolCall, ToolDefinition
 from nahida_bot.plugins.registry import ToolEntry, ToolRegistry
+from nahida_bot.plugins.tooling import ToolFailure
 from nahida_bot.core.exec_runner import ExecCommandError, ExecRunner
 
 
@@ -88,6 +89,13 @@ class RegistryToolExecutor(ToolExecutor):
             return ToolExecutionResult.error(
                 code=exc.code,
                 message=str(exc),
+                retryable=False,
+                logs=[f"plugin={entry.plugin_id}"],
+            )
+        if isinstance(result, ToolFailure):
+            return ToolExecutionResult.error(
+                code=result.code,
+                message=str(result),
                 retryable=False,
                 logs=[f"plugin={entry.plugin_id}"],
             )

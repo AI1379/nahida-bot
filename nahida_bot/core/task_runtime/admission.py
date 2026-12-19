@@ -6,7 +6,7 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import AsyncIterator, Literal
+from typing import AsyncIterator, Callable, Literal
 
 ServiceClass = Literal["interactive", "background", "maintenance"]
 _CLASSES: tuple[ServiceClass, ...] = (
@@ -37,12 +37,21 @@ class _Ticket:
 class ExecutionAdmission:
     """Allocate slots synchronously; hold each lease through executor cleanup."""
 
-    def __init__(self, capacity: int, max_queued: int, max_queued_per_owner: int):
+    def __init__(
+        self,
+        capacity: int,
+        max_queued: int,
+        max_queued_per_owner: int,
+        *,
+        memory_available: Callable[[int], bool] | None = None,
+    ):
         if min(capacity, max_queued, max_queued_per_owner) < 1:
             raise ValueError("Admission limits must be positive")
         self.capacity = capacity
         self.max_queued = max_queued
         self.max_queued_per_owner = max_queued_per_owner
+        self._memory_available = memory_available
+        self._memory_poll: asyncio.TimerHandle | None = None
         self._active = 0
         self._quarantined: set[object] = set()
         self._queues: dict[ServiceClass, dict[str, deque[_Ticket]]] = {
@@ -82,12 +91,19 @@ class ExecutionAdmission:
             owner, service_class, asyncio.get_running_loop().create_future()
         )
         self._queues[service_class].setdefault(owner, deque()).append(ticket)
-        self._dispatch()
         try:
+            self._dispatch()
             if not ticket.granted:
                 try:
                     await asyncio.wait_for(asyncio.shield(ticket.ready), timeout)
                 except TimeoutError:
+                    if self._memory_poll is not None:
+                        raise AdmissionError(
+                            "host_memory_pressure",
+                            "Insufficient host memory within the queue budget. "
+                            "Local agents share this host. Use another available "
+                            "tool or wait for memory to recover before retrying.",
+                        ) from None
                     raise AdmissionError(
                         "queue_timeout",
                         "Execution did not start within its queue budget",
@@ -117,7 +133,19 @@ class ExecutionAdmission:
                 del owners[ticket.owner]
 
     def _dispatch(self) -> None:
-        while self._active < self.capacity:
+        # Keep memory waiters in the same fair queue. A single timer covers
+        # recovery caused by other processes, even with no local slot releases.
+        if self._memory_poll is not None:
+            self._memory_poll.cancel()
+            self._memory_poll = None
+        while self._active < self.capacity and any(self._queues.values()):
+            if self._memory_available is not None and not self._memory_available(
+                self._active
+            ):
+                self._memory_poll = asyncio.get_running_loop().call_later(
+                    0.25, self._dispatch
+                )
+                return
             ticket = self._next()
             if ticket is None:
                 return

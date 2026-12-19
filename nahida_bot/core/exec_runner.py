@@ -12,6 +12,7 @@ from time import monotonic
 from typing import Any
 
 import psutil
+import structlog
 
 from nahida_bot.core.config import ExecutionConfig
 from nahida_bot.core.context import current_session
@@ -24,6 +25,7 @@ from nahida_bot.core.task_runtime.admission import ServiceClass
 
 EXEC_CLEANUP_BUDGET_SECONDS = 30.0
 _MAX_REQUEST_BYTES = 1_048_576
+logger = structlog.get_logger(__name__)
 
 
 class ExecCommandError(RuntimeError):
@@ -74,12 +76,18 @@ class ExecRunner:
         values = config.model_dump() if config is not None else {}
         policy = ExecutionConfig(**(values | overrides))
         self.memory_limit_mb = policy.memory_limit_mb
+        self.startup_memory_mb = min(policy.startup_memory_mb, policy.memory_limit_mb)
         self.min_available_memory_mb = policy.min_available_memory_mb
         self.queue_timeout_seconds = policy.queue_timeout_seconds
         self.default_timeout_seconds = policy.default_timeout_seconds
         self.max_timeout_seconds = policy.max_timeout_seconds
         self.admission = ExecutionAdmission(
-            policy.max_concurrency, policy.max_queued, policy.max_queued_per_owner
+            policy.max_concurrency,
+            policy.max_queued,
+            policy.max_queued_per_owner,
+            memory_available=self._memory_available
+            if self.min_available_memory_mb
+            else None,
         )
         self._processes: dict[object, psutil.Process | None] = {}
         self._limits = {
@@ -123,6 +131,10 @@ class ExecRunner:
         try:
             async with self.admission.slot(owner, service_class, queue_budget) as lease:
                 waited = monotonic() - queued_at
+                if waited >= queue_budget:
+                    raise AdmissionError(
+                        "queue_timeout", "Execution queue budget expired"
+                    )
                 result = await self._run_reserved(
                     command,
                     timeout=timeout,
@@ -130,14 +142,23 @@ class ExecRunner:
                     env=env,
                     lease=lease,
                 )
-                return replace(result, queue_wait_seconds=waited)
+                result = replace(result, queue_wait_seconds=waited)
         except AdmissionError as exc:
-            return ExecResult(
+            result = ExecResult(
                 termination_reason=exc.code,
                 error=str(exc),
                 started=False,
                 queue_wait_seconds=monotonic() - queued_at,
             )
+        logger.debug(
+            "exec_runner.finished",
+            service_class=service_class,
+            reason=result.termination_reason,
+            started=result.started,
+            peak_rss_bytes=result.peak_rss_bytes,
+            queue_wait_seconds=round(result.queue_wait_seconds, 3),
+        )
+        return result
 
     @staticmethod
     def _submission_identity(
@@ -175,12 +196,6 @@ class ExecRunner:
                 started=False,
                 error="Parent deadline expired before execution",
             )
-        if not self._memory_available():
-            return ExecResult(
-                termination_reason="host_memory_pressure",
-                started=False,
-                error="Insufficient host memory for another execution reservation",
-            )
         self._processes[lease] = None
         try:
             result = await self._run(
@@ -212,26 +227,33 @@ class ExecRunner:
             + EXEC_CLEANUP_BUDGET_SECONDS
         )
 
-    def _memory_available(self) -> bool:
-        """Account for reservations not yet reflected in the host's available RSS."""
-        if not self.min_available_memory_mb:
+    def _memory_available(self, active: int) -> bool:
+        """Charge startup headroom for each grant, including not-yet-resumed ones."""
+        startup = self.startup_memory_mb * 1024 * 1024
+        try:
+            available = psutil.virtual_memory().available
+        except (OSError, psutil.Error):
+            return False
+        headroom = available - self._limits["reserve_bytes"] - startup
+        if headroom < 0:
+            return False
+        # Avoid walking process trees unless RSS credit could change the verdict.
+        outstanding = active * startup
+        if headroom >= outstanding:
             return True
-        uncommitted = self._limits["memory_bytes"]
         for process in self._processes.values():
-            rss = 0
             if process is not None:
                 try:
-                    rss = sum(
+                    rss = process.memory_info().rss + sum(
                         child.memory_info().rss
                         for child in process.children(recursive=True)
                     )
-                except psutil.Error:
-                    pass  # Missing observations keep the full reservation.
-            uncommitted += max(0, self._limits["memory_bytes"] - rss)
-        return (
-            psutil.virtual_memory().available
-            >= self._limits["reserve_bytes"] + uncommitted
-        )
+                except (OSError, psutil.Error):
+                    continue
+                outstanding -= min(startup, rss)
+                if headroom >= outstanding:
+                    return True
+        return False
 
     def _request(
         self,

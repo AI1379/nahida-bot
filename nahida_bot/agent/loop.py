@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from nahida_bot.core.task_runtime import deadline_scope
+from nahida_bot.core.tool_scope import restrict_delegation
 from nahida_bot.agent.tool_batch import execute_tool_batch
 
 import structlog
@@ -1489,7 +1490,12 @@ class AgentLoop:
                 )
             return message
 
-        with self.tool_executor.batch_scope() if self.tool_executor else nullcontext():
+        # A tool may delegate via agent_spawn or the plugin API. Bind the
+        # actual run's tool names only while dispatching, never across yields.
+        with (
+            restrict_delegation(allowlist=frozenset(definitions)),
+            self.tool_executor.batch_scope() if self.tool_executor else nullcontext(),
+        ):
             return await execute_tool_batch(
                 response.tool_calls,
                 execute=execute_one,

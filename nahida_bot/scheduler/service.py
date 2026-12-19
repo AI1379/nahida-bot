@@ -18,6 +18,7 @@ from nahida_bot.core.system_text import format_system_text
 from nahida_bot.core.context import SessionContext, current_session
 from nahida_bot.core.exec_runner import ExecRunner
 from nahida_bot.core.task_runtime import deadline_scope
+from nahida_bot.core.tool_scope import restrict_delegation
 from nahida_bot.core.outbound import (
     ChannelAccessDenied,
     check_channel_access,
@@ -1107,20 +1108,22 @@ class SchedulerService:
     ) -> None:
         """The actual agent execution + response delivery."""
         assert self._runner is not None  # guarded by _execute_fire
-        result = await self._runner.run(
-            user_message=job.prompt,
-            session_id=session_id,
-            system_prompt=self._system_prompt,
-            workspace_id=job.workspace_id,
-            message_context=message_context,
-            tool_filter=_CRON_TOOL_NAMES,
-            source_tag="cron_trigger",
-            ephemeral_context=(
-                render_fallback_context(job, script_result)
-                if script_result is not None
-                else ""
-            ),
-        )
+        # Cover plugin delegations outside a model tool batch as well.
+        with restrict_delegation(denylist=_CRON_TOOL_NAMES) as scope:
+            result = await self._runner.run(
+                user_message=job.prompt,
+                session_id=session_id,
+                system_prompt=self._system_prompt,
+                workspace_id=job.workspace_id,
+                message_context=message_context,
+                tool_filter=scope.denylist,
+                source_tag="cron_trigger",
+                ephemeral_context=(
+                    render_fallback_context(job, script_result)
+                    if script_result is not None
+                    else ""
+                ),
+            )
 
         # Send response via channel
         if is_failed_response(result.terminal_state, result.error):

@@ -125,10 +125,8 @@ class AgentRunPayload:
     provider_id: str | None = None
     model: str | None = None
     reasoning_effort: str | None = None
-    # ``None`` means the parent did not request an allowlist restriction.
-    # An explicit empty set means the parent requested a restrictive
-    # allowlist but every requested tool was denied by policy, so the child
-    # must receive no tools rather than falling back to an unrestricted set.
+    # The payload carries the resolved parent/child intersection. None means
+    # no allowlist restriction. An explicit empty set grants no registered tools.
     tool_allowlist: frozenset[str] | None = None
     tool_filter: frozenset[str] = frozenset()
     timeout_seconds: int | None = None

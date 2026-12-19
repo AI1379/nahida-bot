@@ -10,9 +10,10 @@
 
 ```yaml
 execution:
+  startup_memory_mb: 128
   memory_limit_mb: 512
-  max_concurrency: 2
-  min_available_memory_mb: 512
+  max_concurrency: 4
+  min_available_memory_mb: 256
   check_interval_seconds: 0.1
   max_output_bytes: 50000
   max_processes: 64
@@ -25,9 +26,10 @@ execution:
 
 | 配置 | 含义 |
 |---|---|
-| `memory_limit_mb` | 已追踪的任务进程及后代的 RSS 合计阈值，MiB，正整数 |
-| `max_concurrency` | exec 和 cron 共享的并发数，正整数；额度不足进入有界公平队列 |
-| `min_available_memory_mb` | 宿主机可用内存预留线，MiB；准入还会计入新任务及已有任务尚未使用的内存预留；运行期间不足则停止任务；0 关闭宿主内存准入与预留检查 |
+| `startup_memory_mb` | 每项启动时估算的内存需求，MiB，正整数。生效值取它与 `memory_limit_mb` 中较小的值 |
+| `memory_limit_mb` | 单项运行中命令进程及其后代的 RSS 合计阈值，MiB，正整数 |
+| `max_concurrency` | exec 和 Cron 脚本共享的并发上限，正整数。内存不足时实际并发会更低 |
+| `min_available_memory_mb` | 整台宿主机共享的可用内存底线，MiB。运行中跌破底线时监督进程停止命令。0 关闭宿主内存准入与底线检查，单项 RSS 阈值仍然有效 |
 | `check_interval_seconds` | 监督进程目标采样间隔，0.01–1 秒 |
 | `max_output_bytes` | stdout 和 stderr 各自最多缓存的字节数，超出部分排空并丢弃 |
 | `max_processes` | 已追踪的活跃任务进程数阈值，包含外层 shell；通过采样检查 |
@@ -59,6 +61,29 @@ Agent 仍通过正常的 cancelled done 路径保存部分轮次，未启动的�
 无法确认 supervisor/进程清理的槽位会标记为 quarantined，不继续用于新执行；
 确认宿主进程状态并重启服务后重新建立预算。运行快照提供 running、queued、quarantined 数量。
 
+## 小任务如何获得执行名额
+
+启动前做一次预算估算，不实际分配或锁住这部分内存。系统可用内存由
+`psutil.virtual_memory().available` 取得。设每次启动估算为 S，放行条件为
+
+```text
+有空闲名额，且
+系统可用内存 ≥ 宿主余量 + S + 各已获准任务的 max(S − 已观测 RSS, 0) 之和
+```
+
+默认配置下，第一项需要 384 MiB 可用内存。若同一时刻派发四项、所有进程都还没有可用的 RSS 读数，
+需要 768 MiB。已启动的监督进程及其子进程占用已经反映在系统可用内存里，
+每项只补足尚未用掉的启动估算。缺少读数时按完整启动估算记账。
+单项命令可以继续增长到 512 MiB 的采样阈值。四项同时增长时仍可能触发宿主保护。
+
+有空位但内存暂时不足时，请求留在原来的公平队列里，不占用运行名额。队列共用一个约 250 毫秒的检查定时器，
+任务释放时也会重新检查。等待内存和等待并发共用 `queue_timeout_seconds` 及更早的父期限。
+到期仍因内存不足受阻时返回 `host_memory_pressure` 和 `started=false`。
+
+运行大型图片处理或数值计算较多时，可以提高 `startup_memory_mb` 或降低 `max_concurrency`。
+若希望按每个任务的最大值保守估算，将 `startup_memory_mb` 设为与 `memory_limit_mb` 相同。
+升级前默认的两个并发、512 MiB 宿主余量也可分别显式设置。新增字段在旧版本不被接受，回退旧版本时应移除。
+
 ## 进程生命周期
 
 监督进程使用 Bot 的 Python 解释器，避免执行 venv 中缺少 psutil 导致监测失效。
@@ -76,9 +101,8 @@ stdout/stderr 分别捕获，不能伪造执行结果。
   然后重新抛出 `CancelledError`。通信过程中还有独立的超时兜底。
 
 监督工作不依赖 Bot 的 asyncio 事件循环及时调度。达到内存或进程阈值、宿主机
-内存不足时直接终止任务。配置多个并发时，宿主机内存不足可能同时停止多个任务；
-默认并发 2；准入使用任务内存上限减去已观察的子进程 RSS 估算尚未使用的预留。
-不能观测时保留完整预留，因此实际并发可能小于配置值。此估算仍是采样式保护。
+内存不足时直接终止任务。配置多个并发时，宿主机内存不足可能同时停止多个任务。
+启动估算只用于派发，监督进程运行时继续检查单项和宿主两条独立的限制。
 
 ## 结果与限制
 
@@ -87,6 +111,8 @@ stdout/stderr 分别捕获，不能伪造执行结果。
 `supervisor_error`、`cleanup_failed`。记录观察到的峰值 RSS；它不是实际瞬时峰值。
 普通非零退出码不会被猜测成 OOM。结果另记录 `started` 和 `queue_wait_seconds`，
 区分命令尚未启动与运行中失败；监督进程结果丢失时启动状态可能为未知。
+调试日志的 `exec_runner.finished` 记录服务类别、终止原因、是否启动、排队秒数和命令进程树的采样峰值字节数，
+可用于分别评估等待和运行开销。该事件不携带命令、参数和输出。
 
 exec 失败通过工具适配器返回结构化错误，标记为不可自动重试；模型可依据错误
 主动缩小图片或拆分任务。Cron 遇到排队满、排队过期或启动前内存不足时，

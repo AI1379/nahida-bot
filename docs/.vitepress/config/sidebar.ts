@@ -98,6 +98,7 @@ export const sidebar: DefaultTheme.Sidebar = {
         { text: "OneBot Channel", link: "/design/onebot-channel" },
         { text: "GitHub Channel", link: "/design/github-channel" },
         { text: "Agent Core", link: "/design/agent-core" },
+        { text: "事件记忆与持续委托", link: "/design/agent-continuity" },
         { text: "AgentLoop 改造计划", link: "/design/agent-loop-repair-plan" },
         { text: "记忆系统", link: "/design/memory-system" },
         { text: "记忆作用域", link: "/design/memory-scoping" },

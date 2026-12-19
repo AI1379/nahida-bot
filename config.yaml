@@ -66,11 +66,12 @@ workspace_base_dir: "./data/workspace"
 exec_venv_path: "./data/exec-venv"
 
 # exec 工具与 Cron 脚本共享的执行预算。以下为默认值；修改后重启。
-# 内存准入会为尚未增长到 RSS 上限的任务预留空间，机器资源不足时不会强行跑满并发。
+# 按启动估算量和宿主余量派发。暂时缺内存时使用原队列等待，运行中另查进程树 RSS。
 # execution:
-#   max_concurrency: 2
-#   memory_limit_mb: 512
-#   min_available_memory_mb: 512
+#   max_concurrency: 4
+#   startup_memory_mb: 128           # 每次启动的准入估算，最高取 memory_limit_mb
+#   memory_limit_mb: 512             # 单条命令运行中的进程树 RSS 阈值
+#   min_available_memory_mb: 256     # 全机共享的可用内存底线，0 关闭宿主检查
 #   queue_timeout_seconds: 30
 #   max_queued: 64
 #   max_queued_per_owner: 8

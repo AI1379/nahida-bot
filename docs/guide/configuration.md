@@ -27,7 +27,7 @@ Nahida Bot 从 YAML 文件、`.env` 文件和环境变量读取配置。值的�
 | `db_path` | `str` | `"./data/nahida.db"` | SQLite 数据库文件路径 |
 | `workspace_base_dir` | `str` | `"./data/workspace"` | 工作区存储目录 |
 | `exec_venv_path` | `str` | `"./data/exec-venv"` | exec 工具与 cron 外部命令的专用 Python 虚拟环境。模型脚本中的 `python`/`pip` 解析到这里，`pip install` 只影响该环境、不碰 bot 自身依赖；启动时自动创建，留空则禁用并回退为继承 bot 环境 |
-| `execution` | `object` | 默认 RSS 阈值 512 MiB、并发 1 | exec 与 cron 共用的跨平台本地监督执行器；配置及能力边界见[本地命令执行与资源保护](exec-resource-limits.md) |
+| `execution` | `object` | 默认启动估算 128 MiB、宿主余量 256 MiB、单项 RSS 阈值 512 MiB、并发上限 4 | exec 与 Cron 脚本共用[本地命令执行与资源保护](exec-resource-limits.md) |
 | `plugin_paths` | `list[str]` | `["./plugins"]` | 额外的插件扫描目录 |
 | `discover_builtin_channels` | `bool` | `true` | 自动发现内置频道插件 |
 | `system_prompt` | `str` | `"You are a helpful assistant."` | Agent 对话的默认系统提示词 |

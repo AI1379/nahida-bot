@@ -588,8 +588,9 @@ class ExecutionConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     memory_limit_mb: int = Field(default=512, ge=1, strict=True)
-    max_concurrency: int = Field(default=2, ge=1, strict=True)
-    min_available_memory_mb: int = Field(default=512, ge=0, strict=True)
+    startup_memory_mb: int = Field(default=128, ge=1, strict=True)
+    max_concurrency: int = Field(default=4, ge=1, strict=True)
+    min_available_memory_mb: int = Field(default=256, ge=0, strict=True)
     check_interval_seconds: float = Field(default=0.1, ge=0.01, le=1)
     max_output_bytes: int = Field(default=50_000, ge=1, strict=True)
     max_processes: int = Field(default=64, ge=1, strict=True)

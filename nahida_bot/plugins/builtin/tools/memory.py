@@ -12,7 +12,7 @@ from nahida_bot.agent.memory.markdown import (
     MAX_TOOL_READ_CHARS,
     validate_memory_content,
 )
-from nahida_bot.plugins.tooling import PluginToolDefinition
+from nahida_bot.plugins.tooling import PluginToolDefinition, ToolFailure
 from nahida_bot_sdk.api import BotAPI
 
 
@@ -419,13 +419,17 @@ class MemoryTools:
         )
         error = validate_memory_content(content)
         if error is not None:
-            return error
+            return ToolFailure("memory_write_rejected", error)
         if kind not in _VALID_KINDS:
-            return "Error: invalid memory kind."
+            return ToolFailure("memory_write_rejected", "Error: invalid memory kind.")
         if audience not in _VALID_AUDIENCES:
-            return "Error: audience must be current or global."
+            return ToolFailure(
+                "memory_write_rejected", "Error: audience must be current or global."
+            )
         if sensitivity not in _VALID_SENSITIVITIES:
-            return "Error: sensitivity must be one of: public, private, secret_like."
+            return ToolFailure(
+                "memory_write_rejected", "Error: invalid memory sensitivity."
+            )
         if kind == "summary" or sensitivity != "public" or not portable:
             audience = "current"
         try:
@@ -454,17 +458,32 @@ class MemoryTools:
                     ),
                 },
             )
-        except Exception as exc:
+        except ValueError as exc:
             _logger.warning("tool.memory_write_failed", error=str(exc))
-            return "Error: failed to store durable memory."
-        return f"Memory stored: {item_id or '(id unavailable)'}"
+            return ToolFailure(
+                "memory_write_rejected",
+                "Memory validation failed. Check the subject and evidence_turn_ids. "
+                "Use read_chat_history for original user turn IDs in this chat. "
+                "Do not invent evidence or drop required citations.",
+            )
+        except Exception as exc:
+            _logger.warning("tool.memory_write_failed", error_type=type(exc).__name__)
+            return ToolFailure(
+                "memory_write_failed", "Error: failed to store durable memory."
+            )
+        if not item_id:
+            return ToolFailure(
+                "memory_write_unconfirmed",
+                "No memory ID was returned. Check the stored state before trying again.",
+            )
+        return f"Memory stored: {item_id}"
 
     async def update(self, **arguments: Any) -> str:
         """Replace one visible durable-memory item."""
         request = _MemoryUpdateRequest.from_arguments(arguments)
         validation_error = self._validate_update(request)
         if validation_error:
-            return validation_error
+            return ToolFailure("memory_update_rejected", validation_error)
         metadata = self._update_metadata(request)
         try:
             replacement_id = await self._api.memory_update(
@@ -479,10 +498,13 @@ class MemoryTools:
                 item_id=request.item_id,
                 error=str(exc),
             )
-            return "Error: failed to update durable memory."
-        if replacement_id is None:
-            return (
-                "Error: memory item is missing, inaccessible, or could not be updated."
+            return ToolFailure(
+                "memory_update_failed", "Error: failed to update durable memory."
+            )
+        if not replacement_id:
+            return ToolFailure(
+                "memory_update_unconfirmed",
+                "Error: memory item is missing, inaccessible, or could not be updated.",
             )
         return f"Memory amendment stored: {replacement_id}; original {request.item_id} preserved. Use memory_get to inspect update/conflict links."
 

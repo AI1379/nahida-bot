@@ -92,15 +92,11 @@ class OrchestrationPolicy:
     def compute_child_tool_filter(
         self, spec: SubagentSpec
     ) -> tuple[frozenset[str], frozenset[str]]:
-        """Compute the effective ``(allowlist, denylist)`` for a child run.
+        """Compute the child-specific ``(allowlist, denylist)`` for a delegation.
 
-        Single source of truth for child tool filtering (issue #43). The
-        system denylist is always unioned into the per-spec denylist, and any
-        tool that appears in the resulting denylist is stripped from the
-        allowlist — so a parent cannot widen the child's capabilities by
-        listing a denied tool in ``tool_allowlist``. Returns empty sets when
-        the corresponding spec field is empty (an empty allowlist means "no
-        allowlist restriction", handled downstream by the runner).
+        The orchestrator further intersects these names with the trusted
+        caller's scope. Only a missing or empty *request* means no additional
+        restriction. A nonempty request filtered down to zero grants no tools.
         """
         denylist = self._system_tool_denylist | frozenset(spec.tool_denylist)
         requested_allow = frozenset(spec.tool_allowlist)

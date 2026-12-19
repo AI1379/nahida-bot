@@ -28,6 +28,7 @@ from nahida_bot.agent.orchestration.registry import AgentRegistry
 from nahida_bot.agent.orchestration.task_store import BackgroundTaskStore
 from nahida_bot.core.context import SessionContext, current_agent_run, current_session
 from nahida_bot.core.task_runtime import independent_deadline_scope
+from nahida_bot.core.tool_scope import current_tool_scope
 from nahida_bot.core.runtime_settings import (
     RUNTIME_META_KEY,
     merge_runtime_meta,
@@ -148,6 +149,13 @@ class AgentOrchestrator:
             depth=depth,
         )
 
+        # Resolve the delegation before creating a task. A malformed tool list
+        # must not leave a queued row or consume a child slot.
+        allowed, denied = self._policy.compute_child_tool_filter(spec)
+        scope = current_tool_scope.get().narrow(
+            allowlist=allowed if spec.tool_allowlist else None,
+            denylist=denied,
+        )
         task_id = f"task_{uuid4().hex[:12]}"
         run_id = f"run_{uuid4().hex[:12]}"
         child_session_id = f"{requester_session_id}:subagent:{task_id}"
@@ -182,19 +190,13 @@ class AgentOrchestrator:
         )
         self._registry.register(run)
 
-        # Issue #43: the policy is the single source of truth for child tool
-        # filtering. The system denylist always wins; any tool the parent
-        # lists in ``tool_allowlist`` that is also denied is dropped, so the
-        # parent cannot widen the child's capabilities beyond the system
-        # baseline.
-        effective_allowlist, effective_denylist = (
-            self._policy.compute_child_tool_filter(spec)
-        )
         logger.info(
             "subagent.tool_profile",
             task_id=task_id,
             system_denylist_sorted=sorted(self._policy.system_tool_denylist),
-            effective_allowlist_sorted=sorted(effective_allowlist),
+            effective_allowlist_sorted=(
+                sorted(scope.allowlist) if scope.allowlist is not None else None
+            ),
             spec_denylist_sorted=sorted(spec.tool_denylist),
             requested_allowlist_sorted=sorted(spec.tool_allowlist),
         )
@@ -207,8 +209,8 @@ class AgentOrchestrator:
             provider_id=spec.provider_id,
             model=spec.model,
             reasoning_effort=spec.reasoning_effort,
-            tool_allowlist=(effective_allowlist if spec.tool_allowlist else None),
-            tool_filter=effective_denylist,
+            tool_allowlist=scope.allowlist,
+            tool_filter=scope.denylist,
             timeout_seconds=spec.timeout_seconds
             or self._config.subagent_timeout_seconds,
             # Identity delegation (issue #39): inherit the parent sender's

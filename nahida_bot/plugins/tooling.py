@@ -3,10 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Iterable, Protocol
+from typing import Any, Awaitable, Callable, Iterable, Protocol, Self
 
 
 ToolHandler = Callable[..., Awaitable[str]]
+
+
+class ToolFailure(str):
+    """Explicit non-retryable failure, still text for direct SDK callers.
+
+    Only the declaring handler can classify its result. Plain strings, including
+    quoted errors from a document, must pass through unchanged.
+    """
+
+    code: str
+
+    def __new__(cls, code: str, message: str) -> Self:
+        result = super().__new__(cls, message)
+        result.code = code
+        return result
 
 
 class ToolRegistrar(Protocol):

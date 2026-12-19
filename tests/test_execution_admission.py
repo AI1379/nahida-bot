@@ -3,8 +3,9 @@
 import asyncio
 from collections import Counter
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import psutil
 import pytest
 
 from nahida_bot.core.exec_runner import ExecResult, ExecRunner
@@ -155,7 +156,10 @@ async def test_parent_budget_reduces_execution_after_queueing(monkeypatch):
 
 async def test_memory_reservations_prevent_concurrent_over_admission(monkeypatch):
     runner = ExecRunner(
-        max_concurrency=2, memory_limit_mb=100, min_available_memory_mb=50
+        max_concurrency=2,
+        memory_limit_mb=100,
+        min_available_memory_mb=50,
+        queue_timeout_seconds=0.03,
     )
     monkeypatch.setattr(
         "psutil.virtual_memory", lambda: SimpleNamespace(available=200 * 1024**2)
@@ -178,6 +182,152 @@ async def test_memory_reservations_prevent_concurrent_over_admission(monkeypatch
         release.set()
         await first
     assert (await runner.run("after release", timeout=5, cwd=None, env=None)).succeeded
+
+
+async def test_light_command_does_not_reserve_its_rss_ceiling(monkeypatch):
+    host = SimpleNamespace(available=384 * 1024**2)
+    monkeypatch.setattr("psutil.virtual_memory", lambda: host)
+    runner = ExecRunner(queue_timeout_seconds=0.03)
+    execute = AsyncMock(return_value=ExecResult(0))
+    monkeypatch.setattr(runner, "_run", execute)
+    assert (await runner.run("small", timeout=5, cwd=None, env=None)).succeeded
+    assert runner._limits["memory_bytes"] == 512 * 1024**2
+    assert runner._limits["reserve_bytes"] == 256 * 1024**2
+    host.available -= 1
+    refused = await runner.run("small", timeout=5, cwd=None, env=None)
+    assert refused.termination_reason == "host_memory_pressure"
+    assert refused.started is False
+    execute.assert_awaited_once()
+
+
+def test_startup_estimate_and_rss_credit_are_bounded(monkeypatch):
+    host = SimpleNamespace(available=(128 + 64 + 16) * 1024**2)
+    monkeypatch.setattr("psutil.virtual_memory", lambda: host)
+    runner = ExecRunner(
+        startup_memory_mb=64, min_available_memory_mb=128, memory_limit_mb=768
+    )
+    proc = Mock()
+    proc.memory_info.return_value.rss = 12 * 1024**2
+    child = Mock()
+    child.memory_info.return_value.rss = 36 * 1024**2
+    proc.children.return_value = [child]
+    runner._processes[object()] = proc
+    # 128 for the host, 64 to start and only 16 left for the observed command.
+    assert runner._memory_available(1)
+    host.available -= 1
+    assert not runner._memory_available(1)
+    child.memory_info.return_value.rss = 400 * 1024**2
+    assert runner._memory_available(1)
+    # A large RSS must never erase a different lease's reservation.
+    assert not runner._memory_available(2)
+    child.memory_info.side_effect = psutil.NoSuchProcess(123)
+    assert not runner._memory_available(1)
+    assert ExecRunner(memory_limit_mb=32).startup_memory_mb == 32
+
+
+async def test_explicit_limits_and_opt_out_are_respected(monkeypatch):
+    probe = Mock(return_value=SimpleNamespace(available=1023 * 1024**2))
+    monkeypatch.setattr("psutil.virtual_memory", probe)
+    runner = ExecRunner(
+        startup_memory_mb=512,
+        min_available_memory_mb=512,
+        max_concurrency=1,
+        queue_timeout_seconds=0.02,
+    )
+    assert runner.admission.snapshot["capacity"] == 1
+    assert (await runner.run("blocked", timeout=1, cwd=None, env=None)).started is False
+    runner = ExecRunner(min_available_memory_mb=0)
+    probe.reset_mock()
+    monkeypatch.setattr(runner, "_run", AsyncMock(return_value=ExecResult(0)))
+    assert (await runner.run("allowed", timeout=1, cwd=None, env=None)).succeeded
+    probe.assert_not_called()
+
+
+async def test_memory_wait_uses_same_queue_and_wakes_without_a_release(monkeypatch):
+    host = SimpleNamespace(available=0)
+    monkeypatch.setattr("psutil.virtual_memory", lambda: host)
+    runner = ExecRunner(
+        max_concurrency=2, max_queued_per_owner=1, queue_timeout_seconds=2
+    )
+    execute = AsyncMock(return_value=ExecResult(0))
+    monkeypatch.setattr(runner, "_run", execute)
+    task = asyncio.create_task(runner.run("small", timeout=5, cwd=None, env=None))
+    await asyncio.sleep(0)
+    try:
+        assert runner.admission.snapshot["running"] == 0
+        assert runner.admission.snapshot["queued"] == 1
+        blocked = await runner.run("same owner", timeout=5, cwd=None, env=None)
+        assert blocked.termination_reason == "queue_full"
+        execute.assert_not_awaited()
+        host.available = 400 * 1024**2
+        result = await asyncio.wait_for(task, 3)
+        assert result.succeeded and result.queue_wait_seconds > 0
+        execute.assert_awaited_once()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_concurrent_grants_count_unstarted_commands_once(monkeypatch):
+    host = SimpleNamespace(available=0)
+    monkeypatch.setattr("psutil.virtual_memory", lambda: host)
+    runner = ExecRunner(max_concurrency=4, queue_timeout_seconds=3)
+    release = asyncio.Event()
+    started = asyncio.Queue()
+
+    async def execute(command, **kwargs):
+        started.put_nowait(command)
+        await release.wait()
+        return ExecResult(0)
+
+    monkeypatch.setattr(runner, "_run", execute)
+    tasks = [
+        asyncio.create_task(runner.run(str(i), timeout=5, cwd=None, env=None))
+        for i in range(4)
+    ]
+    try:
+        await asyncio.sleep(0)
+        assert runner.admission.snapshot["queued"] == 4
+        # The timer can grant two slots in the same event loop tick, before
+        # either waiter has resumed and registered its supervisor.
+        host.available = (256 + 2 * 128) * 1024**2
+        await asyncio.wait_for(started.get(), 2)
+        await asyncio.wait_for(started.get(), 2)
+        assert runner.admission.snapshot["running"] == 2
+        assert runner.admission.snapshot["queued"] == 2
+        release.set()
+        assert all(r.succeeded for r in await asyncio.gather(*tasks))
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_cancel_memory_wait_and_respect_parent_deadline(monkeypatch):
+    host = SimpleNamespace(available=0)
+    monkeypatch.setattr("psutil.virtual_memory", lambda: host)
+    runner = ExecRunner(queue_timeout_seconds=5)
+    execute = AsyncMock(return_value=ExecResult(0))
+    monkeypatch.setattr(runner, "_run", execute)
+    task = asyncio.create_task(runner.run("cancel", timeout=5, cwd=None, env=None))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with deadline_scope(0.03):
+        result = await asyncio.wait_for(
+            runner.run("expired", timeout=5, cwd=None, env=None), 1
+        )
+    assert result.termination_reason == "host_memory_pressure"
+    assert result.started is False
+    assert (
+        runner.admission.snapshot["running"] == runner.admission.snapshot["queued"] == 0
+    )
+    execute.assert_not_awaited()
+    host.available = 512 * 1024**2
+    assert (await runner.run("next", timeout=5, cwd=None, env=None)).succeeded
+    execute.assert_awaited_once()
 
 
 async def test_uncertain_cleanup_does_not_reuse_execution_slot(monkeypatch):

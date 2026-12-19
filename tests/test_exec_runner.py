@@ -302,11 +302,15 @@ async def test_concurrency_queues_until_cleanup_releases_slot(monkeypatch, runne
 
 async def test_low_host_memory_refuses_to_spawn(monkeypatch):
     monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=0))
-    runner = ExecRunner()
+    runner = ExecRunner(queue_timeout_seconds=0.02)
     spawn = AsyncMock()
     monkeypatch.setattr(runner, "_run", spawn)
     result = await runner.run("never executed", timeout=5, cwd=None, env=None)
     assert result.termination_reason == "host_memory_pressure"
+    assert result.started is False
+    assert (
+        runner.admission.snapshot["running"] == runner.admission.snapshot["queued"] == 0
+    )
     spawn.assert_not_called()
 
 
@@ -314,6 +318,9 @@ async def test_low_host_memory_refuses_to_spawn(monkeypatch):
     "config",
     [
         {"memory_limit_mb": 0},
+        {"startup_memory_mb": 0},
+        {"startup_memory_mb": True},
+        {"startup_memory_mb": 1.5},
         {"max_concurrency": False},
         {"check_interval_seconds": float("nan")},
         {"check_interval_seconds": 0},
