@@ -759,13 +759,16 @@ class SchedulerService:
             if job.timeout_seconds is not None
             else self._config.job_timeout_seconds
         )
+        script_started = False
         try:
             if await self._skip_if_stale(job):
                 return
             with deadline_scope(timeout):
-                await asyncio.wait_for(
-                    self._execute_fire(job),
-                    timeout=timeout,
+                script_started = bool(
+                    await asyncio.wait_for(
+                        self._execute_fire(job),
+                        timeout=timeout,
+                    )
                 )
         except ChannelAccessDenied as exc:
             # Keep the task for review, but do not run, retry, or notify an
@@ -814,13 +817,36 @@ class SchedulerService:
                 await self.on_job_event(
                     "failed", job.job_id, success=False, error="timeout"
                 )
-        except asyncio.CancelledError:
-            logger.info("scheduler.fire_cancelled", job_id=job.job_id)
-            await self._repo.release_claim(job.job_id, scheduled_at=job.next_fire_at)
-            if self.on_job_event is not None:
-                await self.on_job_event(
-                    "interrupted", job.job_id, success=False, error="cancelled"
+        except asyncio.CancelledError as exc:
+            script_started = script_started or bool(
+                getattr(exc, "script_started", False)
+            )
+            if script_started:
+                logger.warning(
+                    "scheduler.fire_interrupted_after_start",
+                    job_id=job.job_id,
+                    reason="script_interrupted",
                 )
+                await self._repo.cancel_job(job.job_id, reason="script_interrupted")
+                if self.on_job_event is not None:
+                    await self.on_job_event(
+                        "interrupted",
+                        job.job_id,
+                        success=False,
+                        error="script_interrupted",
+                    )
+            else:
+                logger.info("scheduler.fire_cancelled", job_id=job.job_id)
+                await self._repo.release_claim(
+                    job.job_id, scheduled_at=job.next_fire_at
+                )
+                if self.on_job_event is not None:
+                    await self.on_job_event(
+                        "interrupted",
+                        job.job_id,
+                        success=False,
+                        error="cancelled",
+                    )
             raise
         except Exception as exc:
             logger.exception("scheduler.fire_error", job_id=job.job_id)
@@ -987,7 +1013,7 @@ class SchedulerService:
         if value is not None and (type(value) is not int or value < 1):
             raise ValueError("timeout_seconds must be a positive integer or null")
 
-    async def _execute_fire(self, job: CronJob) -> None:
+    async def _execute_fire(self, job: CronJob) -> bool:
         """Execute a job through its configured executor."""
         address = ChatAddress.from_inbound(
             job.platform, job.chat_id, chat_type=job.chat_type
@@ -998,6 +1024,7 @@ class SchedulerService:
                 self._channels, ChatAddress.parse(job.created_from_chat_address)
             )
         script_result: ScriptExecutionResult | None = None
+        script_started = False
         if job.executor_type == "script_then_agent":
             if self._authorization is not None:
                 # Re-evaluate current policy on every fire, including revocations.
@@ -1015,6 +1042,7 @@ class SchedulerService:
                     tool_description="Execute this scheduled host shell command.",
                 )
             script_result = await execute_script(job, exec_runner=self._exec_runner)
+            script_started = script_result.started is not False
             if script_result.admission_deferred:
                 raise _ExecutionDeferred(script_result.termination_reason)
             if script_result.succeeded:
@@ -1024,7 +1052,7 @@ class SchedulerService:
                     return_code=script_result.return_code,
                     duration_seconds=round(script_result.duration_seconds, 3),
                 )
-                return
+                return script_started
             if script_result.outcome is not ExecOutcome.FAILED:
                 raise _ExecutionBlocked(
                     f"script_{script_result.outcome.value}: {script_result.termination_reason}"
@@ -1041,7 +1069,13 @@ class SchedulerService:
         elif job.executor_type != "agent":
             raise ValueError(f"Invalid cron executor_type: {job.executor_type}")
 
-        await self._execute_agent_fire(job, script_result=script_result)
+        try:
+            await self._execute_agent_fire(job, script_result=script_result)
+        except asyncio.CancelledError as exc:
+            if script_started:
+                setattr(exc, "script_started", True)
+            raise
+        return script_started
 
     async def _execute_agent_fire(
         self,

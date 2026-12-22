@@ -464,3 +464,29 @@ async def test_cancelled_cleanup_failure_keeps_slot_quarantined(
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("payload", ["", "{", "{}"])
+async def test_invalid_final_reply_keeps_cancellation_and_quarantine(tmp_path, payload):
+    marker = tmp_path / "ready"
+    stub = (
+        "import pathlib,sys\n"
+        "sys.stdin.readline()\n"
+        f"pathlib.Path({str(marker)!r}).write_text('ready')\n"
+        "sys.stdin.read()\n"
+        f"sys.stdout.write({payload!r})\n"
+    )
+    runner = ExecRunner(max_concurrency=1, min_available_memory_mb=0)
+    runner._supervisor_command = lambda: [sys.executable, "-c", stub]
+    task = asyncio.create_task(runner.run("fixture", timeout=10, cwd=None, env=None))
+    try:
+        async with asyncio.timeout(5):
+            while not marker.exists():
+                await asyncio.sleep(0.01)
+        task.cancel()
+        (outcome,) = await asyncio.gather(task, return_exceptions=True)
+        assert runner.admission.snapshot["quarantined"] == 1
+        assert isinstance(outcome, asyncio.CancelledError), type(outcome).__name__
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

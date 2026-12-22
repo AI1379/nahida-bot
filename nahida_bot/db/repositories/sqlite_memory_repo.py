@@ -243,7 +243,7 @@ class SQLiteMemoryRepository:
         now_iso = _utc_now_iso()
         metadata_json = json.dumps(metadata, ensure_ascii=False) if metadata else None
 
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             cursor = await self._engine.execute(
                 "INSERT INTO memory_turns "
                 "(session_id, role, content, source, metadata_json, created_at) "
@@ -254,8 +254,6 @@ class SQLiteMemoryRepository:
 
             if keywords:
                 await self._insert_keywords(turn_id, keywords)
-
-            await self._engine.db.commit()
         return turn_id
 
     async def get_recent_turns(
@@ -502,7 +500,7 @@ class SQLiteMemoryRepository:
     async def delete_turns_before(self, cutoff: datetime) -> int:
         """Delete turns older than cutoff. Returns count of deleted rows."""
         cutoff_iso = cutoff.isoformat()
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             # Delete keywords first (no ON DELETE CASCADE on the FK).
             await self._engine.execute(
                 "DELETE FROM memory_keywords WHERE turn_id IN ("
@@ -514,12 +512,11 @@ class SQLiteMemoryRepository:
                 "DELETE FROM memory_turns WHERE created_at < ?",
                 (cutoff_iso,),
             )
-            await self._engine.db.commit()
         return cursor.rowcount
 
     async def clear_session_turns(self, session_id: str) -> int:
         """Delete all turns and keywords for a session. Returns deleted turn count."""
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             await self._engine.execute(
                 "DELETE FROM memory_keywords WHERE turn_id IN ("
                 "SELECT id FROM memory_turns WHERE session_id = ?"
@@ -537,7 +534,6 @@ class SQLiteMemoryRepository:
                 "UPDATE sessions SET metadata_json = ? WHERE session_id = ?",
                 (json.dumps(metadata, ensure_ascii=False), session_id),
             )
-            await self._engine.db.commit()
         return cursor.rowcount
 
     async def list_sessions(self, *, limit: int = 50) -> list[dict[str, Any]]:

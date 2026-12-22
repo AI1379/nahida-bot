@@ -9,6 +9,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -18,6 +20,8 @@ import pytest
 
 from nahida_bot.core.config import ExecutionConfig
 from nahida_bot.core.exec_runner import ExecRunner
+from nahida_bot.scheduler.service import SchedulerService
+from tests.test_scheduler import _job, _repo
 
 
 def script(tmp_path: Path, source: str) -> str:
@@ -203,12 +207,13 @@ async def test_finished_command_wins_over_poll_deadline(runner_setup, tmp_path):
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux output pipes")
 async def test_open_output_pipe_cannot_confirm_cleanup(runner_setup, tmp_path):
     build, _ = runner_setup
-    runner = build()
+    runner = build(check_interval_seconds=1.0)
     marker = tmp_path / "child.pid"
     command = script(
         tmp_path,
-        "import pathlib,subprocess,sys\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'], "
+        "import pathlib,subprocess,sys,time\n"
+        "time.sleep(0.5)\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], "
         "start_new_session=True)\n"
         f"pathlib.Path({str(marker)!r}).write_text(str(child.pid))\n",
     )
@@ -216,10 +221,63 @@ async def test_open_output_pipe_cannot_confirm_cleanup(runner_setup, tmp_path):
     pid = int(marker.read_text())
     try:
         assert alive(pid)
+        assert result.termination_reason == "cleanup_failed"
         assert not result.cleanup_succeeded
         assert runner.admission.snapshot["quarantined"] == 1
     finally:
+        try:
+            psutil.Process(pid).kill()
+        except psutil.NoSuchProcess:
+            pass
         await dead(pid)
+
+
+async def test_cancel_after_script_start_blocks_same_occurrence(runner_setup, tmp_path):
+    build, _ = runner_setup
+    runner = build(max_concurrency=2)
+    marker = tmp_path / "effect"
+    command = script(
+        tmp_path,
+        "import pathlib,time\n"
+        "with pathlib.Path('effect').open('a') as handle:\n"
+        "    handle.write('X')\n"
+        "time.sleep(5)\n",
+    )
+    engine, repo = await _repo()
+    task = None
+    try:
+        job = replace(
+            _job(),
+            executor_type="script_then_agent",
+            script_command=command,
+            script_working_dir=str(tmp_path),
+            script_timeout_seconds=20,
+        )
+        await repo.insert_job(job)
+        service = SchedulerService(repo, exec_runner=runner)
+        service._execute_agent_fire = AsyncMock()
+        service._send_error = AsyncMock()
+        (claimed,) = await repo.claim_due_jobs(datetime.now(UTC).isoformat(), limit=1)
+        task = asyncio.create_task(service._fire_job(claimed))
+        async with asyncio.timeout(8):
+            while not marker.exists():
+                await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert marker.read_text() == "X"
+        service._execute_agent_fire.assert_not_awaited()
+        service._send_error.assert_not_awaited()
+        saved = await repo.get_job(job.job_id)
+        assert saved.failure_count == 0
+        assert not saved.is_active
+        assert saved.last_error == "script_interrupted"
+        assert not await repo.claim_due_jobs(datetime.now(UTC).isoformat(), limit=1)
+    finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await engine.close()
 
 
 async def test_timeout_cleans_process_tree(runner_setup, tmp_path):

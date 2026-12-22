@@ -182,6 +182,14 @@ class ExecResult:
         return self.termination_reason == "memory_limit_exceeded"
 
 
+class ExecCancelledError(asyncio.CancelledError):
+    """Cancellation that keeps the supervisor's final result when available."""
+
+    def __init__(self, result: ExecResult | None = None) -> None:
+        super().__init__()
+        self.result = result
+
+
 class _SupervisorReply(BaseModel):
     """Only the worker's fields are allowed on the pipe, including on failure."""
 
@@ -579,7 +587,7 @@ class ExecRunner:
             if reservation is not None:
                 self._quarantine_lease(reservation, "cleanup_failed")
             if cancelled:
-                raise asyncio.CancelledError
+                raise ExecCancelledError(result)
             raise cleanup_error
         if cancelled:
             if reservation is not None:
@@ -587,7 +595,7 @@ class ExecRunner:
                     self._settle_execution(reservation, result)
                 elif request_sent:
                     self._quarantine_lease(reservation, "supervisor_error")
-            raise asyncio.CancelledError
+            raise ExecCancelledError(result)
         if result is None:
             return ExecResult(
                 termination_reason="supervisor_error",
@@ -632,6 +640,10 @@ class ExecRunner:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
                 interrupted = True
+            except Exception:
+                # Let the caller retrieve and classify the finished task's error
+                # instead of replacing the current cancellation with it.
+                pass
         return interrupted
 
     async def _read_response(self, proc: asyncio.subprocess.Process) -> tuple[str, str]:

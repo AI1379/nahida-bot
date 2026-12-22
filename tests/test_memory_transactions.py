@@ -161,3 +161,36 @@ async def test_d1_same_engine_readers_do_not_observe_uncommitted_memory(
         release.set()
         await asyncio.gather(*tasks, return_exceptions=True)
         await engine.close()
+
+
+async def test_d1_failed_turn_keyword_write_rolls_back(tmp_path):
+    path = tmp_path / "turns.db"
+    engine = DatabaseEngine(path)
+    await engine.initialize()
+    repo = SQLiteMemoryRepository(engine)
+
+    def deny_keyword_insert(action, table, *_):
+        if action == sqlite3.SQLITE_INSERT and table == "memory_keywords":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    try:
+        await repo.ensure_session("sample")
+        await engine.db.set_authorizer(deny_keyword_insert)
+        with pytest.raises(sqlite3.DatabaseError):
+            await repo.append_turn(
+                "sample", role="user", content="fixture", keywords=["fixture"]
+            )
+        await engine.db.set_authorizer(None)
+        assert not engine.db.in_transaction
+        assert await repo.get_recent_turns("sample") == []
+        await repo.ensure_session("unrelated")
+        with closing(sqlite3.connect(path)) as outside:
+            assert _counts(outside)[:1] == (0,)
+            row = outside.execute(
+                "SELECT (SELECT COUNT(*) FROM memory_turns), "
+                "(SELECT COUNT(*) FROM memory_keywords)"
+            ).fetchone()
+            assert row == (0, 0)
+    finally:
+        await engine.close()

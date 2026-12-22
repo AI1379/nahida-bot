@@ -74,7 +74,13 @@ async def execute_script(
             owner=job.sender_account_key or job.session_key,
             service_class="background",
         )
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as exc:
+        result = getattr(exc, "result", None)
+        setattr(
+            exc,
+            "script_started",
+            result is not None and result.started is not False,
+        )
         raise
     except Exception as exc:
         return ScriptExecutionResult(
