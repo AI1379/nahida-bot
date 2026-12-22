@@ -22,6 +22,8 @@ execution:
   max_queued_per_owner: 8
   default_timeout_seconds: 120
   max_timeout_seconds: 900
+  supervisor_backend: python
+  supervisor_path: ""
 ```
 
 | 配置 | 含义 |
@@ -36,6 +38,8 @@ execution:
 | `queue_timeout_seconds` | 最长排队时间，受更早的父任务总 deadline 约束 |
 | `max_queued` / `max_queued_per_owner` | 全局和每发起账号的排队数量上限，默认 64 / 8 |
 | `default_timeout_seconds` / `max_timeout_seconds` | exec 工具默认和最大执行时长，默认 120 / 900 秒；Cron 脚本仍使用其作业的 script timeout |
+| `supervisor_backend` | `python`（默认）或 `rust`，选择每次执行启动的监督进程实现 |
+| `supervisor_path` | `rust` 时必填，指向目标平台的 `nahida-exec-supervisor` 可执行文件；启动时运行 `--self-check` |
 
 旧的未发布实现中的 `builtin-commands.exec_isolation`、`exec_memory_limit_mb`、
 `exec_max_concurrency` 已移除；请将配置迁移到顶层 `execution`。没有无限制后端开关。
@@ -88,10 +92,18 @@ Agent 仍通过正常的 cancelled done 路径保存部分轮次，未启动的�
 
 ## 进程生命周期
 
-监督进程使用 Bot 的 Python 解释器，避免执行 venv 中缺少 psutil 导致监测失效。
+默认使用 Bot 的 Python 解释器作为监督进程，避免执行 venv 中缺少 psutil 导致监测失效。
 实际命令继续沿用工作目录、环境变量和 `exec_venv_path` 指定的专用 Python venv。
 监督进程只通过受控 stdin/stdout 与 Bot 通信；命令自己的 stdin 为关闭状态，
 stdout/stderr 分别捕获，不能伪造执行结果。
+
+将 `supervisor_backend` 设为 `rust` 并配置 `supervisor_path` 后，改用独立二进制
+`nahida-exec-supervisor`。它支持 Windows 与 Linux：Windows 使用带
+`KILL_ON_JOB_CLOSE` 的 Job Object，先暂停创建 shell，成功加入 Job 后才恢复；
+Linux 使用独立进程组和 `/proc` 采样。启动时会执行隔离的无副作用自检，文件缺失、
+平台不符或缺少 Job/进程组/采样能力时记录 `exec_runner.supervisor_unavailable`，
+之后请求返回 `execution_unavailable`，不会退回 Python。后端在启动时固定，
+命令交给监督进程后发生启动失败、超时或清理失败也不会切换后端重跑。
 
 - Windows 使用 pywin32 Job Object 管理任务及其后代。先以暂停状态创建 shell，
   成功加入 Job 后恢复；分配失败就终止该进程，禁止无保护继续执行。Job 句柄不
@@ -99,6 +111,8 @@ stdout/stderr 分别捕获，不能伪造执行结果。
 - Linux/macOS 将命令放入独立进程组，监督进程留在组外。持有 shell 的未回收 PID，
   清理完进程组再回收 shell，避免 shell 先退出后丢失进程组。psutil 同时追踪已经
   发现并脱离进程组的后代，以进程创建时间识别 PID 重用。
+- Rust 监督器在 Linux 上同样使用进程组；在 Windows 上用 Job 进程列表采样 RSS 和
+  进程数。非 Linux/Windows 平台不提供 Rust 监督器。
 - Bot 取消任务或崩溃后，控制管道关闭，监督进程执行清理。父协程取消会等待清理，
   然后重新抛出 `CancelledError`。通信过程中还有独立的超时兜底。
 

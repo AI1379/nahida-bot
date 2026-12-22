@@ -609,6 +609,8 @@ class ExecutionConfig(BaseModel):
     max_queued_per_owner: int = Field(default=8, ge=1, strict=True)
     default_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     max_timeout_seconds: float = Field(default=900.0, gt=0, allow_inf_nan=False)
+    supervisor_backend: Literal["python", "rust"] = "python"
+    supervisor_path: str = ""
 
     @model_validator(mode="after")
     def validate_timeout_order(self) -> "ExecutionConfig":

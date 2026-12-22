@@ -2,7 +2,7 @@
 
 本分支从 `v2@f978b4b` 起步。[架构草案](../docs/design/nahida-v3-architecture.md) 的历史基线是 `aae9db4`。两者相差一笔群聊跟进与时间片更新，所以调度测试同时覆盖原生群聊和整轮兼容模式。
 
-**当前可以运行 Python 服务和离线对照测试。** Rust 库只实现单次命令监督协议和停止条件。没有 Rust 命令启动入口，线上后端选择、PyO3、数据库迁移和切流都未启用。Desktop 的 Cargo 工程保持独立。
+**当前可以运行 Python 服务和离线对照测试。** M1 的单次命令监督器已完成：Windows 使用 Job Object，Linux 使用独立进程组；`ExecutionConfig` 可以在 `python`（默认）与 `rust` 之间选择监督进程，启动时会运行 `--self-check`。PyO3、数据库迁移、默认后端切换和切流仍未启用。Desktop 的 Cargo 工程保持独立。
 
 ## 先迁移模块，再交接主进程
 
@@ -10,7 +10,7 @@
 
 | 阶段 | 生效路径 | 验收与回退 |
 | --- | --- | --- |
-| M0–M1 | Python 主程序 → 单行 JSON → 独立监督器 | 先验证 Rust 监督器的进程管理。排空后可切回 Python 监督器 |
+| M0–M1 | Python 主程序 → 单行 JSON → 独立监督器 | Rust 监督器可按配置替换 Python 监督进程。排空后可切回 Python 监督器 |
 | M2a · 扩展 | Python 调用方 → PyO3 扩展（`.pyd` / `.so`）→ Rust 核心 | 每个模块比较 Python 参考实现、Rust 直接调用和已安装的 wheel。可以独立发布，回退时恢复配套的上一版环境 |
 | M2b · 嵌入试验 | 隔离的 Rust 程序 → CPython → 原应用与 SDK | 同一核心、同一输入与 M2a 对比，另测跨线程取消和重启。线上仍由 Python 启动，可以长期停在 M2a |
 | M3 · 入口交接 | Rust 启动应用，内建模块承接原扩展接口 | 只切换启动与关闭方式。排空整个实例后能回到 M2a，避免重复启动渠道或 Cron |
@@ -33,7 +33,7 @@ Windows 上已在独立实验中验证扩展和嵌入两种方式能使用同一
 
 ## 首批对照
 
-以下缺陷先用 `f978b4b` 和临时数据复现。M0 仍需扩大入口与故障覆盖。
+以下缺陷先用 `f978b4b` 和临时数据复现。M0 首批已纳入回归，M1 对照见下节。
 
 | 规则 | 原观察 | 当前断言 |
 | --- | --- | --- |
@@ -43,6 +43,36 @@ Windows 上已在独立实验中验证扩展和嵌入两种方式能使用同一
 | [A1 委托范围](../tests/test_delegated_tools.py) | 草案中的有限枚举之前只做过本地实验 | 对三个工具的 5,184 对策略逐一比较，实际可见集等于父方与申请方的交集 |
 
 **Cron 的行为变化需要在回移前确认。** 确定未启动的资源拒绝沿用退避。已知的运行失败仍遵循 `script_then_agent`。配置拒绝、未知终态、监督器失联或清理未确认会停用该 job，并在 `last_error` 留下原因，供人工核对后再激活。这保留了 v2 的数据结构。跨重启效果对账、所有取消窗口和外部动作去重还需单独实现。
+
+## M1 监督器验证
+
+配置项与协议不变，`execution` 增加两个可选字段：
+
+```yaml
+execution:
+  supervisor_backend: python   # 默认；设为 rust 启用 Rust 监督进程
+  supervisor_path: ""          # rust 时指向目标平台的 nahida-exec-supervisor
+```
+
+- `python` 后端继续启动 `exec_worker.py`；`rust` 后端启动 `nahida-exec-supervisor`。
+- `rust` 在 `ExecRunner` 构造时执行 `binary --self-check`。自检在临时目录真实启动并回收一次无副作用命令；文件缺失、平台不符、Job/进程组或采样能力不足时，记录 `exec_runner.supervisor_unavailable`，后续请求返回 `execution_unavailable`，不会退回 Python。
+- 后端在启动时固定。命令交给监督进程后出现启动失败、超时或清理失败，按 `supervisor_error` / 未知终态处理，禁止换另一个后端重试。
+- Windows：以暂停状态创建 shell，成功加入带 `KILL_ON_JOB_CLOSE` 的 Job 后才恢复；用 Job 进程列表采样进程树 RSS 和进程数，关闭 Job 后核对后代全部退出。
+- Linux：命令放入独立进程组，读取 `/proc` 统计后代 RSS 和数量，以 PID 加启动时间识别 PID 重用；采样发现的后代（包括脱离进程组的后代）会被单独清理。`MemAvailable` 提供宿主内存底线。
+- 两种后端的清理证据都写入原协议：`cleanup_succeeded`、`cleanup_watch`（`(pid, create_time)`）和 `cleanup_failed`。非 Linux/Windows 平台不提供 Rust 监督器，自检直接失败。
+
+2026-12-22 在 Windows NT 10.0.26300（Rust 1.93.1，CPython 3.12.12）与 WSL2 Arch Linux（Rust 1.99.0，CPython 3.12.14）用 release 构建各跑 10 轮合成命令，结果如下。`startup_ms` 从启动监督进程到命令写入标记文件；`call_roundtrip_ms` 是执行 0.3 秒 Python 脚本并返回的整次往返；`cancel_to_reclaim_ms` 是关闭控制管道到监督进程退出且命令进程确认消失；RSS 只统计监督器自身进程（Windows 上包含 venv 启动器与实际解释器，不包含命令）。
+
+| 平台 | 后端 | startup 中位/P95 ms | 0.3s 调用中位/P95 ms | 取消到确认回收中位/P95 ms | 监督器峰值 RSS（MiB） |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Windows | python | 166.8 / 176.0 | 471.5 / 485.3 | 119.6 / 153.7 | 26.0 |
+| Windows | rust | 87.6 / 103.0 | 396.0 / 416.4 | 6.0 / 8.7 | 4.9 |
+| WSL2 Linux | python | 184.8 / 239.0 | 513.1 / 580.8 | 8.1 / 13.4 | 18.2 |
+| WSL2 Linux | rust | 49.7 / 58.3 | 351.3 / 383.3 | 6.8 / 10.4 | 2.9 |
+
+这些是监督器对照，不是 Bot 端到端收益；命令自身的 shell/Python 启动时间计入了前两项。复跑：`uv run --locked python scripts/bench_exec_supervisor.py --iterations 10`。
+
+**部署与回退。** 在目标平台执行 `cargo build --manifest-path runtime/Cargo.toml --workspace --release --locked`，将 `runtime/target/release/nahida-exec-supervisor(.exe)` 放到稳定路径，配置 `execution.supervisor_backend: rust` 与 `execution.supervisor_path`，重启服务并检查 `exec_runner.supervisor_unavailable`。回退时将 `supervisor_backend` 改回 `python`（或移除两个字段）并重启；本阶段不迁移数据库、不改变配置结构。Linux 上监督器被强制 `SIGKILL` 时，独立进程组中的命令可能继续存活，这与 Python 监督器相同；正常取消、控制管道断开和 Windows Job 关闭都会触发回收。清理未确认时沿用隔离名额和 `cleanup_watch` 复查，不要自动改派另一个后端。
 
 ## 离线验证
 
@@ -54,6 +84,7 @@ uv run --locked pytest tests/test_cron_timeout.py tests/test_session_cron_coordi
 cargo fmt --manifest-path runtime/Cargo.toml --all -- --check
 cargo clippy --manifest-path runtime/Cargo.toml --workspace --all-targets --locked -- -D warnings
 cargo test --manifest-path runtime/Cargo.toml --workspace --locked
+uv run --locked pytest tests/test_exec_supervisor_backend.py
 uv run --locked pytest runtime/exec-supervisor/tests/test_interop.py
 ```
 
@@ -61,6 +92,5 @@ uv run --locked pytest runtime/exec-supervisor/tests/test_interop.py
 
 ## 下一步
 
-1. 完成 M1 监督器的进程管理，分开验证 Windows Job 与 Linux 进程组。覆盖启动失败、父端 EOF、超时、输出管道、孤儿进程、PID 复用和延迟回收，比较启动耗时、取消到回收的时间及峰值内存。通过前保留 Python 后端，不能通过超时后改派来兜底。
-2. M2a 可先用 `ToolScope.narrow` 试验纯函数迁移，复用 A1 的 5,184 组策略验证等价性。Python 继续持有授权上下文和派发前复核。完成扩展安装、故障和回退测试后再评估下一模块。
-3. M2b 用同一 Rust 核心验证嵌入式入口，评审兼容性和实际收益后再决定是否进入 M3。
+1. M2a 可先用 `ToolScope.narrow` 试验纯函数迁移，复用 A1 的 5,184 组策略验证等价性。Python 继续持有授权上下文和派发前复核。完成扩展安装、故障和回退测试后再评估下一模块。
+2. M2b 用同一 Rust 核心验证嵌入式入口，评审兼容性和实际收益后再决定是否进入 M3。

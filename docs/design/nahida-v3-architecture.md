@@ -2,7 +2,7 @@
 
 > 设计草案 · 2026-12-20 修订 · 实施分支 `v3` 从 [v2 的 f978b4b](https://github.com/AI1379/nahida-bot/commit/f978b4b5e78dd49fb99ef1f7193dca436d1a1437) 分出，保留原草案基线 `aae9db4` 及历史复现链接。
 >
-> 当前进度为 M0 首批回归和 M1 监督协议对照。Bot 仍由 Python 启动并执行命令。第 4 节记录的 PyO3 实验在隔离工程中完成，服务尚未加载 Rust 扩展。实现进度见 `runtime/README.md`。
+> 当前进度为 M0 首批回归和 M1 监督器。Rust 监督器已覆盖 Windows Job 与 Linux 进程组，并作为可选后端接入配置；默认仍使用 Python 监督进程，Bot 仍由 Python 启动。第 4 节记录的 PyO3 实验在隔离工程中完成，服务尚未加载 Rust 扩展。实现进度与验证数据见 `runtime/README.md`。
 
 ## 1. 决策摘要
 

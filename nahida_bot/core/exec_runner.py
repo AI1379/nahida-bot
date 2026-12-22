@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import subprocess
 import sys
+import threading
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -29,7 +31,66 @@ from nahida_bot.core.task_runtime.slices import group_tool_active
 
 EXEC_CLEANUP_BUDGET_SECONDS = 30.0
 _MAX_REQUEST_BYTES = 1_048_576
+_SELF_CHECK_TIMEOUT_SECONDS = 10.0
+_SELF_CHECKS: dict[tuple[str, int, int], str | None] = {}
+_SELF_CHECK_LOCK = threading.Lock()
 logger = structlog.get_logger(__name__)
+
+
+def _verify_supervisor(path: str) -> str | None:
+    """Run the binary's isolated self-check before accepting traffic."""
+    if not path:
+        return "execution.supervisor_path is required for the rust backend"
+    expected_platform = {"win32": "windows", "linux": "linux"}.get(sys.platform)
+    if expected_platform is None:
+        return f"rust supervisor is not validated on {sys.platform}"
+    binary = Path(path)
+    try:
+        stat = binary.stat()
+    except OSError as exc:
+        return f"rust supervisor is not available: {exc}"
+    if not binary.is_file():
+        return f"rust supervisor is not a file: {binary}"
+    key = (str(binary.resolve()), stat.st_mtime_ns, stat.st_size)
+    with _SELF_CHECK_LOCK:
+        if key in _SELF_CHECKS:
+            return _SELF_CHECKS[key]
+        try:
+            completed = subprocess.run(
+                [str(binary), "--self-check"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_SELF_CHECK_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            result = f"rust supervisor self-check failed: {exc}"
+        else:
+            result = _parse_self_check(completed, expected_platform)
+        _SELF_CHECKS[key] = result
+        return result
+
+
+def _parse_self_check(
+    completed: subprocess.CompletedProcess[str], expected_platform: str
+) -> str | None:
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        return f"rust supervisor self-check exited {completed.returncode}: {detail}"
+    try:
+        report = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        return f"rust supervisor self-check returned invalid JSON: {exc}"
+    if (
+        not isinstance(report, dict)
+        or report.get("schema") != 1
+        or report.get("ok") is not True
+        or report.get("platform") != expected_platform
+    ):
+        return f"rust supervisor self-check returned an invalid report: {report!r}"
+    return None
 
 
 class ExecOutcome(StrEnum):
@@ -159,6 +220,18 @@ class ExecRunner:
         self.queue_timeout_seconds = policy.queue_timeout_seconds
         self.default_timeout_seconds = policy.default_timeout_seconds
         self.max_timeout_seconds = policy.max_timeout_seconds
+        self.supervisor_backend = policy.supervisor_backend
+        self.supervisor_path = policy.supervisor_path
+        self._unavailable_error: str | None = None
+        if self.supervisor_backend == "rust":
+            self._unavailable_error = _verify_supervisor(self.supervisor_path)
+            if self._unavailable_error is not None:
+                logger.warning(
+                    "exec_runner.supervisor_unavailable",
+                    backend=self.supervisor_backend,
+                    path=self.supervisor_path,
+                    error=self._unavailable_error,
+                )
         self.admission = ExecutionAdmission(
             policy.max_concurrency,
             policy.max_queued,
@@ -187,6 +260,12 @@ class ExecRunner:
         owner: str | None = None,
         service_class: ServiceClass | None = None,
     ) -> ExecResult:
+        if self._unavailable_error is not None:
+            return ExecResult(
+                termination_reason="execution_unavailable",
+                error=self._unavailable_error,
+                started=False,
+            )
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be positive and finite")
         if (
@@ -394,10 +473,7 @@ class ExecRunner:
         # Only the command receives build_exec_env() and the workspace cwd.
         creation = asyncio.create_task(
             asyncio.create_subprocess_exec(
-                sys.executable,
-                "-E",
-                "-s",
-                str(Path(__file__).with_name("exec_worker.py")),
+                *self._supervisor_command(),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -450,6 +526,16 @@ class ExecRunner:
                 if response is not None:
                     response.cancel()
                     await asyncio.gather(response, return_exceptions=True)
+
+    def _supervisor_command(self) -> list[str]:
+        if self.supervisor_backend == "rust":
+            return [self.supervisor_path]
+        return [
+            sys.executable,
+            "-E",
+            "-s",
+            str(Path(__file__).with_name("exec_worker.py")),
+        ]
 
     @staticmethod
     def _decode_response(raw: str) -> ExecResult:

@@ -20,8 +20,11 @@ jobs:
           enable-cache: true
       - run: uv python install 3.12
       - run: uv sync --python 3.12 --dev --group telegram
+      - name: Build the Rust supervisor
+        if: runner.os != 'macOS'
+        run: cargo build --manifest-path runtime/Cargo.toml --workspace --locked
       - name: Test resource monitoring and process ownership
-        run: uv run pytest tests/test_exec_runner.py tests/test_exec_integration.py tests/test_exec_stop_notifications.py tests/test_process_tree.py tests/test_scheduler.py tests/test_plugin_tool_executor.py -o addopts= -q --tb=short
+        run: uv run pytest tests/test_exec_runner.py tests/test_exec_integration.py tests/test_exec_stop_notifications.py tests/test_process_tree.py tests/test_scheduler.py tests/test_plugin_tool_executor.py tests/test_exec_supervisor_backend.py -o addopts= -q --tb=short
       - name: Check session, execution and memory invariants
         run: uv run --locked pytest tests/test_session_cron_coordination.py tests/test_cron_timeout.py tests/test_memory_transactions.py tests/test_delegated_tools.py tests/test_exec_protocol.py -o addopts= -q --tb=short
       - name: Check Rust formatting

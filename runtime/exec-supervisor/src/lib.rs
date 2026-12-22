@@ -1,7 +1,9 @@
 //! One-shot command supervision. The caller still owns admission and retries.
-//! This crate currently has no process-launching entry point.
+//! The binary owns exactly one command tree and reports structured evidence.
 
+mod platform;
 pub mod protocol;
+pub mod supervise;
 
 use protocol::{Limits, TerminationReason};
 
