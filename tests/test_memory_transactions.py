@@ -114,3 +114,50 @@ async def test_d1_cancelled_write_releases_clean_connection(
             assert _counts(reader) == (0, 0, 0)
     finally:
         await engine.close()
+
+
+async def test_d1_same_engine_readers_do_not_observe_uncommitted_memory(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "memory.db"
+    engine = DatabaseEngine(path)
+    await engine.initialize()
+    writer = SQLiteMemoryRepository(engine)
+    reader = SQLiteMemoryRepository(engine)
+    before_fts, release = asyncio.Event(), asyncio.Event()
+    execute = engine.execute
+
+    async def fail_fts(sql, *args):
+        if sql.startswith("INSERT INTO memory_item_fts"):
+            before_fts.set()
+            await release.wait()
+            raise sqlite3.OperationalError("injected index failure")
+        return await execute(sql, *args)
+
+    async def counts():
+        scope = dict(scope_type="session", scope_id="demo")
+        return (
+            len(await reader.list_memory_items(**scope)),
+            len(await reader.search_memory_items("fixture", **scope)),
+            await reader.get_memory_revision(),
+        )
+
+    monkeypatch.setattr(engine, "execute", fail_fts)
+    writing = asyncio.create_task(_append(writer, "temporary"))
+    tasks = [writing]
+    try:
+        await asyncio.wait_for(before_fts.wait(), 3)
+        with closing(sqlite3.connect(path)) as external:
+            assert _counts(external) == (0, 0, 0)
+        reading = asyncio.create_task(counts())
+        tasks.append(reading)
+        await asyncio.wait([reading], timeout=0.3)
+        release.set()
+        with pytest.raises(sqlite3.OperationalError, match="injected"):
+            await writing
+        assert await counts() == (0, 0, 0)
+        assert await asyncio.wait_for(reading, 2) == (0, 0, 0)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await engine.close()

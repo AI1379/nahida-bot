@@ -150,6 +150,13 @@ pub fn supervise(request: &Request, cancelled: &AtomicBool) -> Response {
     result.error = outcome.error;
     apply_close(&mut result, command.close());
     finish_captures(&mut result, &captures);
+    if result.termination_reason == TerminationReason::Timeout
+        && result.returncode == Some(0)
+        && result.started
+        && result.cleanup_succeeded
+    {
+        result.termination_reason = TerminationReason::Completed;
+    }
     if result.termination_reason == TerminationReason::Completed
         && matches!(result.returncode, Some(code) if code != 0)
     {
@@ -249,6 +256,7 @@ fn finish_captures(result: &mut Response, captures: &[OutputCapture]) {
         result.truncated |= truncated;
         if !error.is_empty() {
             result.error = error;
+            result.cleanup_succeeded = false;
             if result.termination_reason == TerminationReason::Completed {
                 result.termination_reason = TerminationReason::CleanupFailed;
             }

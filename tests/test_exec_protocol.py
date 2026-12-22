@@ -67,6 +67,18 @@ def test_missing_supervisor_evidence_is_not_success(field):
         ExecRunner._decode_response(json.dumps(reply))
 
 
+def test_zero_exit_at_timeout_is_success_when_cleanup_is_confirmed():
+    reply = CASES["responses"][0]["reply"] | {
+        "termination_reason": "timeout",
+        "returncode": 0,
+        "cleanup_succeeded": True,
+        "started": True,
+    }
+    result = ExecRunner._decode_response(json.dumps(reply))
+    assert result.outcome.value == "succeeded"
+    assert result.succeeded
+
+
 @pytest.mark.parametrize(
     "change",
     [

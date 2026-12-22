@@ -180,6 +180,48 @@ async def test_spawn_failure_is_reported_before_start(runner_setup, tmp_path):
     assert result.error
 
 
+async def test_finished_command_wins_over_poll_deadline(runner_setup, tmp_path):
+    build, _ = runner_setup
+    runner = build(check_interval_seconds=1.0)
+    marker = tmp_path / "effect"
+    result = await runner.run(
+        script(
+            tmp_path,
+            "import pathlib,time\n"
+            "time.sleep(0.05)\n"
+            f"pathlib.Path({str(marker)!r}).write_text('done')\n",
+        ),
+        timeout=1,
+        cwd=str(tmp_path),
+        env=None,
+    )
+    assert marker.read_text() == "done"
+    assert result.succeeded and result.returncode == 0
+    assert result.termination_reason == "completed"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux output pipes")
+async def test_open_output_pipe_cannot_confirm_cleanup(runner_setup, tmp_path):
+    build, _ = runner_setup
+    runner = build()
+    marker = tmp_path / "child.pid"
+    command = script(
+        tmp_path,
+        "import pathlib,subprocess,sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'], "
+        "start_new_session=True)\n"
+        f"pathlib.Path({str(marker)!r}).write_text(str(child.pid))\n",
+    )
+    result = await runner.run(command, timeout=8, cwd=str(tmp_path), env=None)
+    pid = int(marker.read_text())
+    try:
+        assert alive(pid)
+        assert not result.cleanup_succeeded
+        assert runner.admission.snapshot["quarantined"] == 1
+    finally:
+        await dead(pid)
+
+
 async def test_timeout_cleans_process_tree(runner_setup, tmp_path):
     build, _ = runner_setup
     runner = build()

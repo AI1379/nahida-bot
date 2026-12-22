@@ -44,6 +44,8 @@ Windows 上已在独立实验中验证扩展和嵌入两种方式能使用同一
 
 **Cron 的行为变化需要在回移前确认。** 确定未启动的资源拒绝沿用退避。已知的运行失败仍遵循 `script_then_agent`。配置拒绝、未知终态、监督器失联或清理未确认会停用该 job，并在 `last_error` 留下原因，供人工核对后再激活。这保留了 v2 的数据结构。跨重启效果对账、所有取消窗口和外部动作去重还需单独实现。
 
+**D1 应用内读隔离已补齐（2026-12-22）。** `DatabaseEngine` 的写锁记录持有任务；写事务期间其他任务的读取等待提交或回滚，持有写锁的任务仍能读到自己尚未提交的修改。
+
 ## M1 监督器验证
 
 配置项与协议不变，`execution` 增加两个可选字段：
@@ -60,6 +62,8 @@ execution:
 - Windows：以暂停状态创建 shell，成功加入带 `KILL_ON_JOB_CLOSE` 的 Job 后才恢复；用 Job 进程列表采样进程树 RSS 和进程数，关闭 Job 后核对后代全部退出。
 - Linux：命令放入独立进程组，读取 `/proc` 统计后代 RSS 和数量，以 PID 加启动时间识别 PID 重用；采样发现的后代（包括脱离进程组的后代）会被单独清理。`MemAvailable` 提供宿主内存底线。
 - 两种后端的清理证据都写入原协议：`cleanup_succeeded`、`cleanup_watch`（`(pid, create_time)`）和 `cleanup_failed`。非 Linux/Windows 平台不提供 Rust 监督器，自检直接失败。
+- 同一采样轮次中命令已经退出时按完成处理，即使恰好到达 deadline。若仍收到 `timeout` 且退出码为 0、已启动且清理确认，则归一化为 `completed` 并按成功分类，避免 Cron 误回退 Agent。
+- 输出管道在清理后仍未关闭视为清理未确认：`cleanup_succeeded=false`，执行名额进入隔离。主进程等待超时或观察失败时，`cleanup_watch` 包含主进程与已知后代的 `(pid, create_time)` 身份。取消路径会先收集最终回执并隔离未确认名额，再传播 `CancelledError`。
 
 2026-12-22 在 Windows NT 10.0.26300（Rust 1.93.1，CPython 3.12.12）与 WSL2 Arch Linux（Rust 1.99.0，CPython 3.12.14）用 release 构建各跑 10 轮合成命令，结果如下。`startup_ms` 从启动监督进程到命令写入标记文件；`call_roundtrip_ms` 是执行 0.3 秒 Python 脚本并返回的整次往返；`cancel_to_reclaim_ms` 是关闭控制管道到监督进程退出且命令进程确认消失；RSS 只统计监督器自身进程（Windows 上包含 venv 启动器与实际解释器，不包含命令）。
 

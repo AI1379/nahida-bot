@@ -11,6 +11,64 @@ from typing import Any
 import aiosqlite
 
 
+class DatabaseWriteLock:
+    """Share reads, serialize writes, and remember the write owner."""
+
+    def __init__(self) -> None:
+        self._condition = asyncio.Condition()
+        self._writer: asyncio.Task[Any] | None = None
+        self._readers = 0
+        self._waiting_writers = 0
+
+    async def acquire(self) -> bool:
+        task = asyncio.current_task()
+        async with self._condition:
+            self._waiting_writers += 1
+            try:
+                await self._condition.wait_for(
+                    lambda: self._writer is None and self._readers == 0
+                )
+            except BaseException:
+                self._waiting_writers -= 1
+                self._condition.notify_all()
+                raise
+            self._waiting_writers -= 1
+            self._writer = task
+        return True
+
+    async def release(self) -> None:
+        async with self._condition:
+            self._writer = None
+            self._condition.notify_all()
+
+    async def __aenter__(self) -> "DatabaseWriteLock":
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.release()
+
+    def locked(self) -> bool:
+        return self._writer is not None
+
+    def owned_by_current_task(self) -> bool:
+        return self._writer is not None and self._writer is asyncio.current_task()
+
+    @asynccontextmanager
+    async def read(self) -> AsyncIterator[None]:
+        async with self._condition:
+            await self._condition.wait_for(
+                lambda: self._writer is None and self._waiting_writers == 0
+            )
+            self._readers += 1
+        try:
+            yield
+        finally:
+            async with self._condition:
+                self._readers -= 1
+                self._condition.notify_all()
+
+
 _SCHEMA_MIGRATIONS = [
     # Migration 001: sessions, memory_turns, memory_keywords
     """
@@ -614,7 +672,7 @@ class DatabaseEngine:
         """
         self._db_path = str(db_path)
         self._db: aiosqlite.Connection | None = None
-        self._write_lock: asyncio.Lock = asyncio.Lock()
+        self._write_lock = DatabaseWriteLock()
 
     @property
     def db(self) -> aiosqlite.Connection:
@@ -628,7 +686,7 @@ class DatabaseEngine:
         return self._db
 
     @property
-    def write_lock(self) -> asyncio.Lock:
+    def write_lock(self) -> DatabaseWriteLock:
         """Lock for serializing write operations."""
         return self._write_lock
 
@@ -669,25 +727,39 @@ class DatabaseEngine:
             await self._db.close()
             self._db = None
 
+    @asynccontextmanager
+    async def _read_guard(self) -> AsyncIterator[None]:
+        # The shared aiosqlite connection exposes an active transaction to
+        # every task using it. Readers therefore wait for the write owner to
+        # commit or roll back; the owner itself keeps read-after-write access.
+        if self._write_lock.owned_by_current_task():
+            yield
+            return
+        async with self._write_lock.read():
+            yield
+
     async def execute(
         self, sql: str, parameters: tuple[Any, ...] | None = None
     ) -> aiosqlite.Cursor:
         """Execute a single SQL statement."""
-        return await self.db.execute(sql, parameters or ())
+        async with self._read_guard():
+            return await self.db.execute(sql, parameters or ())
 
     async def fetch_one(
         self, sql: str, parameters: tuple[Any, ...] | None = None
     ) -> aiosqlite.Row | None:
         """Execute a query and return the first row, or None."""
-        cursor = await self.db.execute(sql, parameters or ())
-        return await cursor.fetchone()
+        async with self._read_guard():
+            cursor = await self.db.execute(sql, parameters or ())
+            return await cursor.fetchone()
 
     async def fetch_all(
         self, sql: str, parameters: tuple[Any, ...] | None = None
     ) -> list[aiosqlite.Row]:
         """Execute a query and return all matching rows."""
-        cursor = await self.db.execute(sql, parameters or ())
-        return list(await cursor.fetchall())
+        async with self._read_guard():
+            cursor = await self.db.execute(sql, parameters or ())
+            return list(await cursor.fetchall())
 
     async def _run_migrations(self) -> None:
         """Apply pending schema migrations with version tracking."""

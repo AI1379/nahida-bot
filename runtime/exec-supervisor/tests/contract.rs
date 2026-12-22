@@ -114,7 +114,7 @@ fn poll_precedence_matches_python_at_boundaries() {
         .unwrap();
     let deadline = cases["deadline"].as_u64().unwrap();
     let polls: Vec<Poll> = serde_json::from_value(cases["polls"].clone()).unwrap();
-    assert_eq!(polls.len(), 7);
+    assert_eq!(polls.len(), 8);
     for poll in polls {
         let sample = Sample {
             parent_disconnected: poll.disconnected,

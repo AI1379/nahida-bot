@@ -92,7 +92,10 @@ async def execute_script(
         stdout=_truncate_output(result.stdout),
         stderr=_truncate_output(result.stderr),
         duration_seconds=monotonic() - started_at,
-        timed_out=result.termination_reason == "timeout",
+        timed_out=(
+            result.termination_reason == "timeout"
+            and result.outcome is not ExecOutcome.SUCCEEDED
+        ),
         spawn_error=result.error if result.termination_reason == "spawn_error" else "",
         termination_reason=result.termination_reason,
         peak_rss_bytes=result.peak_rss_bytes,

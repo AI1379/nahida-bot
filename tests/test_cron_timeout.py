@@ -309,3 +309,40 @@ async def test_existing_jobs_inherit_after_idempotent_migration(tmp_path):
             assert job.timeout_seconds is None
     finally:
         await engine.close()
+
+
+async def test_zero_exit_at_script_deadline_does_not_call_agent():
+    from nahida_bot.core.exec_runner import ExecOutcome, ExecResult, ExecRunner
+    from nahida_bot.scheduler.script_executor import execute_script
+
+    runner = ExecRunner()
+    runner.run = AsyncMock(
+        return_value=ExecResult(
+            0,
+            termination_reason="timeout",
+            started=True,
+            cleanup_succeeded=True,
+        )
+    )
+    job = replace(
+        _job(),
+        executor_type="script_then_agent",
+        script_command="synthetic",
+    )
+    script_result = await execute_script(job, exec_runner=runner)
+    assert script_result.outcome is ExecOutcome.SUCCEEDED
+    assert script_result.succeeded and not script_result.timed_out
+
+    engine, repo = await _repo()
+    try:
+        await repo.insert_job(job)
+        (claimed,) = await repo.claim_due_jobs(datetime.now(UTC).isoformat(), limit=1)
+        service = SchedulerService(repo, exec_runner=runner)
+        service._execute_agent_fire = AsyncMock()
+        await service._fire_job(claimed)
+        service._execute_agent_fire.assert_not_awaited()
+        stored = await repo.get_job(job.job_id)
+        assert stored.run_count == 1
+        assert stored.failure_count == 0
+    finally:
+        await engine.close()

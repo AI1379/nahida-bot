@@ -127,7 +127,9 @@ def classify_execution(
     # requires explicit startup and cleanup evidence from both supervisors.
     if started is False or type(returncode) is not int:
         return ExecOutcome.INDETERMINATE
-    if reason == "completed" and returncode == 0:
+    if (reason == "completed" and returncode == 0) or (
+        reason == "timeout" and returncode == 0 and cleanup_succeeded is True
+    ):
         return ExecOutcome.SUCCEEDED
     if (reason == "exit_error" and returncode != 0) or reason in {
         "timeout",
@@ -332,6 +334,31 @@ class ExecRunner:
                     "exec_runner.slot_recovered", admission=self.admission.snapshot
                 )
 
+    def _quarantine_lease(
+        self,
+        lease: object,
+        reason: str,
+        watch: list[tuple[int, float]] | None = None,
+    ) -> None:
+        self.admission.quarantine(lease)
+        if watch:
+            self._cleanup_watches[lease] = watch
+        logger.warning(
+            "exec_runner.slot_quarantined",
+            reason=reason,
+            can_recheck=bool(watch),
+            admission=self.admission.snapshot,
+        )
+
+    def _settle_execution(self, lease: object, result: ExecResult) -> None:
+        if result.outcome is ExecOutcome.INDETERMINATE and (
+            result.cleanup_succeeded is not True
+            or result.termination_reason == "cleanup_failed"
+        ):
+            self._quarantine_lease(
+                lease, result.termination_reason, result.cleanup_watch
+            )
+
     @staticmethod
     def _submission_identity(
         owner: str | None,
@@ -378,19 +405,7 @@ class ExecRunner:
             result = await self._run(
                 command, timeout=timeout, cwd=cwd, env=env, reservation=lease
             )
-            if (
-                result.outcome is ExecOutcome.INDETERMINATE
-                and result.cleanup_succeeded is not True
-            ):
-                self.admission.quarantine(lease)
-                if result.cleanup_watch:
-                    self._cleanup_watches[lease] = result.cleanup_watch
-                logger.warning(
-                    "exec_runner.slot_quarantined",
-                    reason=result.termination_reason,
-                    can_recheck=bool(result.cleanup_watch),
-                    admission=self.admission.snapshot,
-                )
+            self._settle_execution(lease, result)
             return replace(result, execution_timeout_seconds=timeout)
         except Exception:
             self.admission.quarantine(lease)
@@ -481,11 +496,27 @@ class ExecRunner:
                 start_new_session=sys.platform != "win32",
             )
         )
-        proc = None
-        response = None
+        proc: asyncio.subprocess.Process | None = None
+        response: asyncio.Task[tuple[str, str]] | None = None
+        result: ExecResult | None = None
+        cancelled = False
+        request_sent = False
+        cleanup_error: Exception | None = None
+
+        async def reply_result(wait_seconds: float) -> ExecResult:
+            assert proc is not None and response is not None
+            try:
+                raw, diagnostic = await asyncio.wait_for(
+                    asyncio.shield(response), wait_seconds
+                )
+            except (OSError, ValueError, TypeError, TimeoutError) as exc:
+                return ExecResult(termination_reason="supervisor_error", error=str(exc))
+            return self._result_from_reply(proc, raw, diagnostic)
+
         try:
             # Retain the process even if cancellation arrives during creation.
             proc = await asyncio.shield(creation)
+            assert proc is not None
             if reservation is not None:
                 try:
                     self._processes[reservation] = psutil.Process(proc.pid)
@@ -493,39 +524,89 @@ class ExecRunner:
                     pass  # Keep the full reservation if observation is unavailable.
             assert proc.stdin is not None
             proc.stdin.write(self._request(command, timeout=timeout, cwd=cwd, env=env))
+            request_sent = True
             await proc.stdin.drain()
             response = asyncio.create_task(self._read_response(proc))
-            raw, diagnostic = await asyncio.wait_for(
-                asyncio.shield(response), timeout + 15
-            )
-            if proc.returncode != 0:
-                return ExecResult(
-                    termination_reason="supervisor_error",
-                    error=diagnostic or f"Supervisor exited {proc.returncode}",
+            try:
+                raw, diagnostic = await asyncio.wait_for(
+                    asyncio.shield(response), timeout + 15
                 )
-            return self._decode_response(raw)
+            except asyncio.CancelledError:
+                cancelled = True
+            else:
+                result = self._result_from_reply(proc, raw, diagnostic)
         except asyncio.CancelledError:
+            cancelled = True
             if proc is None:
                 try:
                     await self._wait_retained(creation)
                     proc = creation.result()
                 except OSError:
                     pass
-            raise
         except (OSError, ValueError, TypeError, TimeoutError) as exc:
-            return ExecResult(termination_reason="supervisor_error", error=str(exc))
+            result = ExecResult(termination_reason="supervisor_error", error=str(exc))
         finally:
             try:
                 if proc is not None:
                     cleanup = asyncio.create_task(self._close_supervisor(proc))
                     interrupted = await self._wait_retained(cleanup)
-                    cleanup.result()
-                    if interrupted:
-                        raise asyncio.CancelledError
+                    cancelled = cancelled or interrupted
+                    try:
+                        cleanup.result()
+                    except Exception as exc:
+                        cleanup_error = exc
+                    # Cancellation is not allowed to discard the final evidence
+                    # from a supervisor that may have failed to clean up.
+                    if result is None and response is not None:
+                        collector = asyncio.create_task(reply_result(2.0))
+                        interrupted = await self._wait_retained(collector)
+                        cancelled = cancelled or interrupted
+                        try:
+                            result = collector.result()
+                        except Exception as exc:
+                            cleanup_error = cleanup_error or exc
+                    elif result is None and request_sent:
+                        result = ExecResult(
+                            termination_reason="supervisor_error",
+                            error="Supervisor produced no reply",
+                        )
             finally:
                 if response is not None:
                     response.cancel()
                     await asyncio.gather(response, return_exceptions=True)
+
+        if cleanup_error is not None:
+            if reservation is not None:
+                self._quarantine_lease(reservation, "cleanup_failed")
+            if cancelled:
+                raise asyncio.CancelledError
+            raise cleanup_error
+        if cancelled:
+            if reservation is not None:
+                if result is not None:
+                    self._settle_execution(reservation, result)
+                elif request_sent:
+                    self._quarantine_lease(reservation, "supervisor_error")
+            raise asyncio.CancelledError
+        if result is None:
+            return ExecResult(
+                termination_reason="supervisor_error",
+                error="Supervisor produced no reply",
+            )
+        return result
+
+    def _result_from_reply(
+        self,
+        proc: asyncio.subprocess.Process,
+        raw: str,
+        diagnostic: str,
+    ) -> ExecResult:
+        if proc.returncode != 0:
+            return ExecResult(
+                termination_reason="supervisor_error",
+                error=diagnostic or f"Supervisor exited {proc.returncode}",
+            )
+        return self._decode_response(raw)
 
     def _supervisor_command(self) -> list[str]:
         if self.supervisor_backend == "rust":

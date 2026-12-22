@@ -74,9 +74,9 @@ def stop_reason(
         return "process_limit_exceeded"
     if psutil.virtual_memory().available < limits["reserve_bytes"]:
         return "host_memory_pressure"
-    if time.monotonic() >= deadline:
-        return "timeout"
-    return "completed" if command.finished() else None
+    if command.finished():
+        return "completed"
+    return "timeout" if time.monotonic() >= deadline else None
 
 
 def supervise(request: dict[str, Any], cancelled: threading.Event) -> dict[str, Any]:
@@ -133,8 +133,16 @@ def supervise(request: dict[str, Any], cancelled: threading.Event) -> dict[str, 
             result["truncated"] |= truncated
             if capture.error:
                 result["error"] = capture.error
+                result["cleanup_succeeded"] = False
                 if result["termination_reason"] == "completed":
                     result["termination_reason"] = "cleanup_failed"
+    if (
+        result["termination_reason"] == "timeout"
+        and result["returncode"] == 0
+        and result["started"]
+        and result["cleanup_succeeded"]
+    ):
+        result["termination_reason"] = "completed"
     if result["termination_reason"] == "completed" and result["returncode"]:
         result["termination_reason"] = "exit_error"
     return result

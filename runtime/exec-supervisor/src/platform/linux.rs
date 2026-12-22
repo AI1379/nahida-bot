@@ -253,10 +253,10 @@ impl Managed {
             }
             if let Some(discovered) = children.get(&pid) {
                 for &child in discovered {
-                    if let Some(stat) = processes.get(&child) {
-                        if !visited.contains(&child) {
-                            queue.push((child, stat.start_ticks));
-                        }
+                    if let Some(stat) = processes.get(&child)
+                        && !visited.contains(&child)
+                    {
+                        queue.push((child, stat.start_ticks));
                     }
                 }
             }
@@ -280,6 +280,12 @@ impl Managed {
             .iter()
             .map(|(&pid, &ticks)| (pid, self.boot_time + ticks as f64 / self.hz))
             .collect()
+    }
+
+    fn watch_with_root(&self) -> Vec<(u32, f64)> {
+        let mut watch = vec![(self.pid, self.boot_time + self.root_ticks as f64 / self.hz)];
+        watch.extend(self.watch());
+        watch
     }
 
     fn descendants_live(&self) -> Result<bool, String> {
@@ -318,13 +324,13 @@ impl Managed {
                 Ok(None) => {
                     return Err(CloseFailure {
                         message: "OSError: timed out waiting for command".to_string(),
-                        watch: self.watch(),
+                        watch: self.watch_with_root(),
                     });
                 }
                 Err(error) => {
                     return Err(CloseFailure {
                         message: format!("OSError: {error}"),
-                        watch: self.watch(),
+                        watch: self.watch_with_root(),
                     });
                 }
             }

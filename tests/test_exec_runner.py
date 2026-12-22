@@ -420,3 +420,47 @@ def test_output_capture_errors_are_observable():
     capture = exec_worker.OutputCapture(BrokenPipe(), 100)
     assert capture.finish() == ("", False)
     assert "read failed" in capture.error
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_cancelled_cleanup_failure_keeps_slot_quarantined(
+    tmp_path, runner, cancel
+):
+    marker = tmp_path / "reply-ready"
+    watch = [[os.getpid(), psutil.Process().create_time()]]
+    reply = {
+        "returncode": None,
+        "stdout": "",
+        "stderr": "",
+        "termination_reason": "cleanup_failed",
+        "truncated": False,
+        "peak_rss_bytes": 0,
+        "error": "simulated cleanup failure",
+        "started": True,
+        "cleanup_succeeded": False,
+        "cleanup_watch": watch,
+    }
+    stub = (
+        "import sys,pathlib\n"
+        "sys.stdin.readline()\n"
+        f"pathlib.Path({str(marker)!r}).touch()\n"
+        f"if {cancel}: sys.stdin.read()\n"
+        f"print({json.dumps(reply)!r}, flush=True)\n"
+    )
+    runner._supervisor_command = lambda: [sys.executable, "-c", stub]
+    task = asyncio.create_task(runner.run("fixture", timeout=5, cwd=None, env=None))
+    try:
+        async with asyncio.timeout(5):
+            while not marker.exists():
+                await asyncio.sleep(0.01)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert (await task).termination_reason == "cleanup_failed"
+        runner._recover_finished_commands()
+        assert runner.admission.snapshot["quarantined"] == 1
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

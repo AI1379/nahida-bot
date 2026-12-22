@@ -31,9 +31,11 @@ pub fn stop_reason(limits: &Limits, sample: Sample) -> Option<TerminationReason>
         Some(ProcessLimitExceeded)
     } else if sample.available_bytes < limits.reserve_bytes {
         Some(HostMemoryPressure)
+    } else if sample.finished {
+        Some(Completed)
     } else if sample.deadline_reached {
         Some(Timeout)
     } else {
-        sample.finished.then_some(Completed)
+        None
     }
 }

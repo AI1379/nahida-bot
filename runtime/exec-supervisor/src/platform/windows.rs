@@ -53,6 +53,7 @@ pub(crate) struct Managed {
     job: HANDLE,
     process: HANDLE,
     pid: u32,
+    root_created: Option<f64>,
     known_descendants: BTreeMap<u32, f64>,
     handles_open: bool,
 }
@@ -323,11 +324,13 @@ pub(crate) fn spawn(request: &Request) -> Result<Spawned, String> {
     }
     drop(thread);
     let pid = process_info.dwProcessId;
+    let root_created = process_identity(pid);
     Ok(Spawned {
         command: Managed {
             job: job.into_raw(),
             process: process.into_raw(),
             pid,
+            root_created,
             known_descendants: BTreeMap::new(),
             handles_open: true,
         },
@@ -444,6 +447,31 @@ impl Managed {
         Ok((any, watch))
     }
 
+    fn current_watch(&self) -> Vec<(u32, f64)> {
+        let mut watch = Vec::new();
+        let mut seen = HashSet::new();
+        if let Ok(pids) = self.job_pids() {
+            for pid in pids {
+                if let Some(created) = process_identity(pid)
+                    && seen.insert(pid)
+                {
+                    watch.push((pid, created));
+                }
+            }
+        }
+        for (&pid, &created) in &self.known_descendants {
+            if seen.insert(pid) {
+                watch.push((pid, created));
+            }
+        }
+        if let Some(created) = self.root_created
+            && seen.insert(self.pid)
+        {
+            watch.push((self.pid, created));
+        }
+        watch
+    }
+
     fn close_handles(&mut self) {
         if !self.handles_open {
             return;
@@ -466,11 +494,7 @@ impl Managed {
         if waited == WAIT_TIMEOUT || waited == WAIT_FAILED {
             return Err(CloseFailure {
                 message: "OSError: timed out waiting for command".to_string(),
-                watch: self
-                    .known_descendants
-                    .iter()
-                    .map(|(&pid, &created)| (pid, created))
-                    .collect(),
+                watch: self.current_watch(),
             });
         }
         let cleanup_deadline = Instant::now() + Duration::from_secs(2);
@@ -489,14 +513,11 @@ impl Managed {
                     });
                 }
                 Err(error) => {
+                    let watch = self.current_watch();
                     self.close_handles();
                     return Err(CloseFailure {
                         message: error,
-                        watch: self
-                            .known_descendants
-                            .iter()
-                            .map(|(&pid, &created)| (pid, created))
-                            .collect(),
+                        watch,
                     });
                 }
             }

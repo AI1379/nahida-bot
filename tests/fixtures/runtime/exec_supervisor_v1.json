@@ -18,7 +18,8 @@
     {"disconnected": false, "rss": 536870913, "count": 65, "available": 0,         "now": 10, "finished": true,  "reason": "memory_limit_exceeded"},
     {"disconnected": false, "rss": 536870912, "count": 65, "available": 0,         "now": 10, "finished": true,  "reason": "process_limit_exceeded"},
     {"disconnected": false, "rss": 536870912, "count": 64, "available": 268435455, "now": 10, "finished": true,  "reason": "host_memory_pressure"},
-    {"disconnected": false, "rss": 536870912, "count": 64, "available": 268435456, "now": 10, "finished": true,  "reason": "timeout"},
+    {"disconnected": false, "rss": 536870912, "count": 64, "available": 268435456, "now": 10, "finished": false, "reason": "timeout"},
+    {"disconnected": false, "rss": 536870912, "count": 64, "available": 268435456, "now": 10, "finished": true,  "reason": "completed"},
     {"disconnected": false, "rss": 536870912, "count": 64, "available": 268435456, "now": 9,  "finished": true,  "reason": "completed"},
     {"disconnected": false, "rss": 536870912, "count": 64, "available": 268435456, "now": 9,  "finished": false, "reason": null}
   ],
