@@ -323,7 +323,7 @@ multimodal:
 | 键 | 类型 | 默认值 | 说明 |
 |----|------|--------|------|
 | `max_steps` | `int` | `8` | 每轮对话最大工具调用迭代次数 |
-| `group_reply_timeout_seconds` | `float` | `30` | 群聊直接回复阶段调用模型的总秒数，包含重试等待。设为 0 关闭这一阶段 |
+| `group_reply_enabled` | `bool` | `true` | 群聊先尝试直接回复，沿用普通模型调用的超时和重试设置。关闭后直接进入完整工具流程 |
 | `provider_timeout_seconds` | `float` | `120.0` | 单次 LLM API 调用超时时间（秒） |
 | `retry_attempts` | `int` | `2` | Provider 瞬态错误重试次数 |
 | `retry_backoff_seconds` | `float` | `0.2` | 重试退避间隔（秒） |
@@ -661,6 +661,8 @@ router:
 时间线从同一会话单独选取最近的直接对话，最多 8 条，与旁听消息共享条数和字符预算。当前轮和显式引用仍有优先级，清空历史会同时截断对话和工具记录。
 
 支持工具的模型处理普通群聊文本时，先看群聊时间线、当前检索结果和社交上下文。闲聊和角色扮演可以在这次调用中直接回复，没有历史工具调用，也不能执行命令或写文件。只有当前请求需要执行任务时，模型才通过 `request_task_tools` 切换到完整工具流程。切换本身没有副作用，不占用任务的 `max_steps`，原有权限、工具过滤和执行预算继续生效。附件、显式工具白名单、私聊、定时任务和子任务沿用原流程。
+
+直答与任务阶段共用 `agent.provider_timeout_seconds`、`retry_attempts` 和 `retry_backoff_seconds`。直答阶段没有额外的总时限。旧配置 `agent.group_reply_timeout_seconds` 的正数不再限制时间，原来的 `0` 仍表示关闭直答。显式设置的 `group_reply_enabled` 优先。
 
 开启 `agent_runtime.transcript_replay_enabled` 时，任务阶段可回看最近 4 次群聊执行中的工具记录，最多保留最近 6 组完整调用与结果，合计上限为 16,000 字符。过大的记录会截断历史窗口，原始执行记录不受影响。
 

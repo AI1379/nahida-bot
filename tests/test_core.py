@@ -116,6 +116,47 @@ class TestSettings:
 class TestLogging:
     """Test logging configuration."""
 
+    def test_text_tracebacks_do_not_inspect_frame_locals(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from nahida_bot.core import logging as logging_config
+
+        inspected = []
+
+        class RequestState:
+            def __repr__(self) -> str:
+                inspected.append(True)
+                return "private-request-state"
+
+        def fail(request: RequestState) -> None:
+            raise TimeoutError("group deadline")
+
+        monkeypatch.setattr(logging_config, "_configured", False)
+        log_file = tmp_path / "nahida.log"
+        try:
+            logging_config.configure_logging(
+                debug=True, log_file=str(log_file), log_file_json=False
+            )
+            try:
+                fail(RequestState())
+            except TimeoutError:
+                structlog.get_logger("nahida_bot.tests.logging").warning(
+                    "provider_error_abort", exc_info=True
+                )
+
+            assert not inspected
+            for output in (
+                capsys.readouterr().err,
+                log_file.read_text(encoding="utf-8"),
+            ):
+                assert "TimeoutError" in output and "group deadline" in output
+                assert "private-request-state" not in output
+        finally:
+            logging_config._remove_existing_handlers(logging.getLogger())
+
     def test_file_handler_can_capture_debug_without_console_noise(
         self,
         tmp_path: Path,
@@ -210,6 +251,19 @@ class TestLogging:
 
 class TestApplication:
     """Test Application lifecycle."""
+
+    def test_startup_log_excludes_settings(
+        self, test_settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from nahida_bot.core import app
+
+        log = structlog.testing.CapturingLogger()
+        monkeypatch.setattr(app, "logger", log)
+        monkeypatch.setattr(app, "configure_logging", lambda **kwargs: None)
+        settings = test_settings.model_copy(update={"EXTRA_ENV": "private-env-value"})
+        Application(settings=settings)
+        assert log.calls
+        assert "private-env-value" not in repr(log.calls)
 
     @pytest.mark.asyncio
     async def test_application_initialization(self, app: Application) -> None:

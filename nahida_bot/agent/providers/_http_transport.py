@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Mapping
+import asyncio
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import TypeVar
 
 import httpx
+import structlog
 
+from nahida_bot.agent.providers.base import current_provider_request_context
 from nahida_bot.agent.providers.errors import (
     ProviderAuthError,
     ProviderBadResponseError,
@@ -17,6 +22,18 @@ from nahida_bot.agent.providers.errors import (
 )
 
 _T = TypeVar("_T")
+logger = structlog.get_logger(__name__)
+
+
+@dataclass(slots=True)
+class StreamProgress:
+    """Keep only per-request counters for interrupted streams."""
+
+    last_delta_at: float | None = None
+    reasoning_chars: int = 0
+    content_chars: int = 0
+    saw_tool_call: bool = False
+    saw_finish: bool = False
 
 
 class HttpProviderTransportMixin:
@@ -49,6 +66,48 @@ class HttpProviderTransportMixin:
             raise ProviderTransportError(
                 f"HTTP transport error communicating with {self.name}"
             ) from exc
+
+    async def _post_chat_stream(
+        self,
+        *,
+        endpoint: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        timeout: float,
+        parse: Callable[[httpx.Response, StreamProgress], Awaitable[_T]],
+    ) -> _T:
+        started = time.monotonic()
+        headers_seconds = None
+        progress = StreamProgress()
+        try:
+            async with self._ensure_client().stream(
+                "POST", endpoint, json=payload, headers=headers, timeout=timeout
+            ) as response:
+                headers_seconds = round(time.monotonic() - started, 3)
+                await self._raise_for_stream_status(response)
+                return await parse(response, progress)
+        except (asyncio.CancelledError, httpx.TimeoutException) as exc:
+            now = time.monotonic()
+            logger.info(
+                "provider.stream_cancelled"
+                if isinstance(exc, asyncio.CancelledError)
+                else "provider.stream_timeout",
+                request_id=current_provider_request_context.get().request_id,
+                provider_name=self.name,
+                model=payload["model"],
+                elapsed_seconds=round(now - started, 3),
+                headers_seconds=headers_seconds,
+                last_delta_age_seconds=(
+                    round(now - progress.last_delta_at, 3)
+                    if progress.last_delta_at is not None
+                    else None
+                ),
+                reasoning_chars=progress.reasoning_chars,
+                content_chars=progress.content_chars,
+                saw_tool_call=progress.saw_tool_call,
+                saw_finish=progress.saw_finish,
+            )
+            raise
 
     async def _post_json(
         self,

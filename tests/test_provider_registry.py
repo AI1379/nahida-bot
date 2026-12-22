@@ -19,6 +19,19 @@ from nahida_bot.agent.providers.registry import (
 class TestProviderRegistry:
     """Tests for the @register_provider decorator and lookup functions."""
 
+    @pytest.mark.parametrize(
+        "kind",
+        ["deepseek", "openai-compatible", "openai-responses", "anthropic", "codex"],
+    )
+    def test_provider_repr_omits_api_key(self, kind: str) -> None:
+        provider = create_provider(
+            kind,
+            api_key="private-test-key",
+            base_url="https://example.org",
+            model="test",
+        )
+        assert "private-test-key" not in repr(provider)
+
     def test_builtin_providers_registered(self) -> None:
         """All built-in providers should be auto-registered on import."""
         # Importing the providers package triggers registration

@@ -9,13 +9,17 @@ inherit from ``OpenAICompatibleProvider``.
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 
 import httpx
 import structlog
 
 from nahida_bot.agent.context import ContextMessage, ContextPart
-from nahida_bot.agent.providers._http_transport import HttpProviderTransportMixin
+from nahida_bot.agent.providers._http_transport import (
+    HttpProviderTransportMixin,
+    StreamProgress,
+)
 from nahida_bot.agent.providers._tool_protocol import sanitize_tool_transcript
 from nahida_bot.agent.providers.base import (
     ChatProvider,
@@ -54,7 +58,7 @@ class AnthropicProvider(HttpProviderTransportMixin, ChatProvider):
     """
 
     base_url: str
-    api_key: str
+    api_key: str = field(repr=False)
     model: str
     name: str = "anthropic"
     api_family: str = "anthropic-messages"
@@ -373,8 +377,8 @@ class AnthropicProvider(HttpProviderTransportMixin, ChatProvider):
         )
         if self.stream_responses:
             body = await self._await_transport(
-                self._stream_messages(
-                    client=self._ensure_client(),
+                self._post_chat_stream(
+                    parse=self._parse_stream_response,
                     endpoint=endpoint,
                     payload=payload,
                     headers=headers,
@@ -406,23 +410,8 @@ class AnthropicProvider(HttpProviderTransportMixin, ChatProvider):
             return [item.strip() for item in raw.split(",") if item.strip()]
         return [str(item).strip() for item in raw if str(item).strip()]
 
-    async def _stream_messages(
-        self,
-        *,
-        client: httpx.AsyncClient,
-        endpoint: str,
-        payload: dict[str, object],
-        headers: dict[str, str],
-        timeout: float,
-    ) -> dict[str, object]:
-        async with client.stream(
-            "POST", endpoint, json=payload, headers=headers, timeout=timeout
-        ) as response:
-            await self._raise_for_stream_status(response)
-            return await self._parse_stream_response(response)
-
     async def _parse_stream_response(
-        self, response: httpx.Response
+        self, response: httpx.Response, progress: StreamProgress
     ) -> dict[str, object]:
         message: dict[str, object] = {
             "type": "message",
@@ -439,6 +428,8 @@ class AnthropicProvider(HttpProviderTransportMixin, ChatProvider):
             if not line.startswith("data:"):
                 continue
             data = line.removeprefix("data:").strip()
+            if data == "[DONE]":
+                break
             if not data:
                 continue
             try:
@@ -449,6 +440,8 @@ class AnthropicProvider(HttpProviderTransportMixin, ChatProvider):
                 continue
 
             event_type = event.get("type")
+            if event_type == "message_stop":
+                break
             if event_type == "message_start":
                 raw_message = event.get("message")
                 if isinstance(raw_message, dict):
@@ -467,11 +460,14 @@ class AnthropicProvider(HttpProviderTransportMixin, ChatProvider):
                 block = event.get("content_block")
                 if index is not None and isinstance(block, dict):
                     content_by_index[index] = dict(block)
+                    if block.get("type") == "tool_use":
+                        progress.saw_tool_call = True
             elif event_type == "content_block_delta":
                 index = self._stream_event_index(event)
                 delta = event.get("delta")
                 if index is not None and isinstance(delta, dict):
                     self._apply_content_block_delta(
+                        progress=progress,
                         index=index,
                         block=content_by_index.setdefault(index, {}),
                         delta=delta,
@@ -483,6 +479,7 @@ class AnthropicProvider(HttpProviderTransportMixin, ChatProvider):
                     raw_stop = delta.get("stop_reason")
                     if isinstance(raw_stop, str):
                         stop_reason = raw_stop
+                        progress.saw_finish = True
                 raw_usage = event.get("usage")
                 if isinstance(raw_usage, dict):
                     usage.update(raw_usage)
@@ -517,20 +514,24 @@ class AnthropicProvider(HttpProviderTransportMixin, ChatProvider):
     def _apply_content_block_delta(
         self,
         *,
+        progress: StreamProgress,
         index: int,
         block: dict[str, object],
         delta: dict[str, object],
         tool_input_json: dict[int, str],
     ) -> None:
+        progress.last_delta_at = time.monotonic()
         delta_type = delta.get("type")
         if delta_type == "text_delta":
             text = delta.get("text")
             if isinstance(text, str):
+                progress.content_chars += len(text)
                 block["type"] = block.get("type") or "text"
                 block["text"] = str(block.get("text", "")) + text
         elif delta_type == "thinking_delta":
             thinking = delta.get("thinking")
             if isinstance(thinking, str):
+                progress.reasoning_chars += len(thinking)
                 block["type"] = block.get("type") or "thinking"
                 block["thinking"] = str(block.get("thinking", "")) + thinking
         elif delta_type == "signature_delta":

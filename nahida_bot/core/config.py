@@ -78,7 +78,7 @@ class AgentConfig(BaseModel):
 
     # A small default steps to prevent unexpected long-running loops.
     max_steps: int = Field(default=8, ge=1)
-    group_reply_timeout_seconds: float = Field(default=30.0, ge=0, allow_inf_nan=False)
+    group_reply_enabled: bool = True
     provider_timeout_seconds: float = Field(default=120.0, ge=0)
     retry_attempts: int = Field(default=2, ge=0)
     retry_backoff_seconds: float = Field(default=0.2, ge=0)
@@ -107,6 +107,18 @@ class AgentConfig(BaseModel):
     provider_error_template: str = (
         "Service temporarily unavailable ({code}). Please try again later."
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_group_reply_switch(cls, values: Any) -> Any:
+        """Keep the legacy opt-out without carrying forward a separate deadline."""
+        if not isinstance(values, dict) or "group_reply_timeout_seconds" not in values:
+            return values
+        values = values.copy()
+        old_timeout = values.pop("group_reply_timeout_seconds")
+        if isinstance(old_timeout, (int, float, str)) and float(old_timeout) == 0:
+            values.setdefault("group_reply_enabled", False)
+        return values
 
 
 class AgentRuntimeConfig(BaseModel):

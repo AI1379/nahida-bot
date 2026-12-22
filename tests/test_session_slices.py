@@ -173,7 +173,7 @@ async def scenario(
         context_builder=ContextBuilder(),
         config=AgentLoopConfig(
             retry_backoff_seconds=0.25,
-            group_reply_timeout_seconds=3 if reply_first else 0,
+            group_reply_enabled=reply_first,
         ),
         tool_executor=RegistryToolExecutor(tools),
     )
