@@ -312,7 +312,9 @@ async def test_confidence_below_threshold_does_not_request_agent() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cooldown_blocks_second_trigger() -> None:
+async def test_cooldown_blocks_second_trigger(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Simulate a freshly booted host whose monotonic clock is below cooldown_seconds.
+    monkeypatch.setattr(time, "monotonic", lambda: 10.0)
     api = _JoinerAPI(
         [
             '{"should_join": true, "confidence": 0.9, "reason": "first"}',
@@ -1513,8 +1515,12 @@ async def test_cooling_to_engaged_after_cooldown() -> None:
 
 
 @pytest.mark.asyncio
-async def test_exit_on_idle_timeout_integration() -> None:
+async def test_exit_on_idle_timeout_integration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Idle timeout exits engagement back to observing."""
+    now = 10.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
     api = _JoinerAPI(
         ['{"should_join": true, "confidence": 0.9, "reason": "topic"}'],
     )
@@ -1536,9 +1542,8 @@ async def test_exit_on_idle_timeout_integration() -> None:
     await sent_handler(_sent_event("test:group:g1"))
     assert sm.get_state("test:group:g1").state == "engaged"
 
-    # Manually set last_observed_at far into the past to simulate idle.
-    state = sm.get_state("test:group:g1")
-    state.last_observed_at = time.monotonic() - 200  # idle_exit is 180s
+    # Advance monotonic clock past idle_exit_seconds (180s) even on fresh VMs.
+    now += 200.0
 
     # Send another message — should detect idle and exit to observing.
     await handler(_event_for_group("late message"))

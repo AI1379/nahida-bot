@@ -2023,8 +2023,12 @@ class ConversationJoinerPlugin(Plugin):
         cfg: EffectiveJoinerConfig,
         now: float,
     ) -> bool:
-        last = self._last_decision_at.get(chat_key, 0.0)
-        return cfg.debounce_seconds > 0 and now - last < cfg.debounce_seconds
+        last = self._last_decision_at.get(chat_key)
+        return (
+            last is not None
+            and cfg.debounce_seconds > 0
+            and now - last < cfg.debounce_seconds
+        )
 
     def _is_in_cooldown(
         self,
@@ -2032,8 +2036,12 @@ class ConversationJoinerPlugin(Plugin):
         cfg: EffectiveJoinerConfig,
         now: float,
     ) -> bool:
-        last = self._last_triggered_at.get(chat_key, 0.0)
-        return cfg.cooldown_seconds > 0 and now - last < cfg.cooldown_seconds
+        last = self._last_triggered_at.get(chat_key)
+        return (
+            last is not None
+            and cfg.cooldown_seconds > 0
+            and now - last < cfg.cooldown_seconds
+        )
 
     def _has_hourly_budget(
         self,

@@ -183,6 +183,11 @@ class ManagedCommand:
                     os.killpg(self.proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                except PermissionError:
+                    # On macOS (XNU), killpg(pgid, SIGKILL) raises EPERM when
+                    # the group contains only an unreaped zombie leader.
+                    if sys.platform != "darwin" or not self.finished():
+                        raise
             for process in self.known:
                 if process == self.root:
                     continue

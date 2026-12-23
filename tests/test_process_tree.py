@@ -325,3 +325,38 @@ async def test_execute_script_cancellation_kills_whole_tree(
     assert await _wait_for_pid_death(worker_pid), (
         "worker survived the script cancellation kill"
     )
+
+
+def test_macos_killpg_eperm_only_ignored_for_finished_leader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from nahida_bot.core import exec_process
+
+    def _make_cmd(*, finished: bool) -> exec_process.ManagedCommand:
+        cmd = object.__new__(exec_process.ManagedCommand)
+        cmd.cleanup_watch = []
+        cmd.job = None
+        cmd.proc = SimpleNamespace(pid=12345, returncode=None, wait=lambda timeout: 0)  # type: ignore[assignment]
+        cmd.root = object()  # type: ignore[assignment]
+        cmd.known = {cmd.root}
+        cmd.sample = lambda: (0, 0)  # type: ignore[method-assign]
+        cmd.finished = lambda: finished  # type: ignore[method-assign]
+        return cmd
+
+    def _raise_eperm(_pid: int, _sig: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(exec_process.os, "killpg", _raise_eperm, raising=False)
+    monkeypatch.setattr(exec_process.signal, "SIGKILL", 9, raising=False)
+
+    monkeypatch.setattr(exec_process.sys, "platform", "darwin")
+    assert _make_cmd(finished=True).close() == 0
+
+    with pytest.raises(PermissionError):
+        _make_cmd(finished=False).close()
+
+    monkeypatch.setattr(exec_process.sys, "platform", "linux")
+    with pytest.raises(PermissionError):
+        _make_cmd(finished=True).close()
