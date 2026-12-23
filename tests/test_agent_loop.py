@@ -28,6 +28,7 @@ from nahida_bot.agent.providers import (
     ProviderRateLimitError,
     ProviderRequestContext,
     ProviderResponse,
+    ProviderTimeoutError,
     TokenUsage,
     ToolCall,
     ToolDefinition,
@@ -42,6 +43,7 @@ class _QueuedProvider(ChatProvider):
     failures: list[Exception] = field(default_factory=list)
     observed_messages: list[list[ContextMessage]] = field(default_factory=list)
     observed_tools: list[list[str]] = field(default_factory=list)
+    observed_timeouts: list[float | None] = field(default_factory=list)
     observed_request_contexts: list[ProviderRequestContext] = field(
         default_factory=list
     )
@@ -58,6 +60,7 @@ class _QueuedProvider(ChatProvider):
         self.calls += 1
         self.observed_messages.append(list(messages))
         self.observed_tools.append([tool.name for tool in tools or []])
+        self.observed_timeouts.append(timeout_seconds)
         self.observed_request_contexts.append(current_provider_request_context.get())
         if self.failures:
             failure = self.failures.pop(0)
@@ -1651,24 +1654,129 @@ async def test_group_unadvertised_calls_are_never_executed():
     assert not executor.calls and events[-1].error == "unexpected_group_tool"
 
 
-async def test_group_budget_cancels_provider_and_releases_waiter():
-    provider = _BlockingProvider()
+async def test_group_reply_uses_provider_timeout_and_retries_with_isolated_history():
+    provider = _QueuedProvider(
+        failures=[ProviderTimeoutError()], responses=[ProviderResponse(content="ok")]
+    )
     loop = AgentLoop(
         provider=provider,
         context_builder=ContextBuilder(),
-        config=AgentLoopConfig(group_reply_timeout_seconds=0.1),
+        config=AgentLoopConfig(
+            group_reply_timeout_seconds=0.001,
+            provider_timeout_seconds=45,
+            retry_attempts=1,
+            retry_backoff_seconds=0.02,
+        ),
     )
-    events = await asyncio.wait_for(_run_group(loop, stop_event=asyncio.Event()), 2)
-    assert provider.cancelled and events[-1].error == "group_reply_timeout"
+    events = await _run_group(
+        loop,
+        stop_event=asyncio.Event(),
+        history_messages=[
+            ContextMessage(role="user", source="group_tool_history", content="receipt")
+        ],
+    )
+    assert events[-1].final_response == "ok"
+    assert provider.observed_timeouts == [45, 45]
+    assert provider.observed_tools == [["request_task_tools"]] * 2
+    assert all(
+        m.source != "group_tool_history"
+        for messages in provider.observed_messages
+        for m in messages
+    )
 
 
-async def test_group_reply_can_be_disabled():
+async def test_group_reply_manual_stop_still_cancels_provider():
+    provider = _BlockingProvider()
+    loop = AgentLoop(provider=provider, context_builder=ContextBuilder())
+    stop = asyncio.Event()
+    async with asyncio.timeout(2):
+        task = asyncio.create_task(_run_group(loop, stop_event=stop))
+        await provider.chat_started.wait()
+        stop.set()
+        events = await task
+    assert provider.cancelled and events[-1].error == "cancelled"
+
+
+@pytest.mark.parametrize("received_headers", [False, True])
+@pytest.mark.parametrize("anthropic", [False, True])
+async def test_group_provider_timeout_logs_progress_without_partial_text(
+    monkeypatch, received_headers, anthropic
+):
+    import httpx
+
+    from nahida_bot.agent.providers.anthropic import AnthropicProvider
+    from nahida_bot.agent.providers.deepseek import DeepSeekProvider
+
+    log = Mock()
+    monkeypatch.setattr("nahida_bot.agent.loop.logger", log)
+    monkeypatch.setattr("nahida_bot.agent.providers._http_transport.logger", log)
+
+    class PartialStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if anthropic:
+                yield (
+                    b'data: {"type":"content_block_delta","index":0,'
+                    b'"delta":{"type":"thinking_delta","thinking":"secret-draft"}}\n\n'
+                )
+            else:
+                yield b'data: {"choices":[{"delta":{"reasoning_content":"secret-draft"}}]}\n\n'
+            raise httpx.ReadTimeout("partial stream")
+
+    async def handler(request):
+        assert request.extensions["timeout"]["read"] == 42
+        if not received_headers:
+            raise httpx.ReadTimeout("waiting for headers")
+        return httpx.Response(200, stream=PartialStream())
+
+    provider_cls = AnthropicProvider if anthropic else DeepSeekProvider
+    provider = provider_cls(
+        base_url="https://example.org",
+        api_key="private-key",
+        model="test",
+        stream_responses=True,
+    )
+    loop = AgentLoop(
+        provider=provider,
+        context_builder=ContextBuilder(),
+        config=AgentLoopConfig(provider_timeout_seconds=42, retry_attempts=0),
+        metrics=MetricsCollector(),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider._client = client
+        events = await asyncio.wait_for(_run_group(loop, stop_event=asyncio.Event()), 2)
+
+    assert events[-1].error == "provider_timeout"
+    records = {call.args[0]: call.kwargs for call in log.method_calls}
+    start = records["agent_loop.provider_call_start"]
+    timeout = records["provider.stream_timeout"]
+    abort = records["agent_loop.provider_error_abort"]
+    assert timeout["request_id"] == start["request_id"] != ""
+    assert abort["trace_id"] == start["trace_id"] == events[-1].trace_id
+    assert abort["error_code"] == "provider_timeout"
+    assert (timeout["headers_seconds"] is not None) == received_headers
+    assert (timeout["last_delta_age_seconds"] is not None) == received_headers
+    assert timeout["reasoning_chars"] == (
+        len("secret-draft") if received_headers else 0
+    )
+    assert not timeout["content_chars"] and not timeout["saw_finish"]
+    assert "secret-draft" not in repr(records)
+    assert "private-key" not in repr(records)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        AgentLoopConfig(group_reply_enabled=False),
+        AgentLoopConfig(group_reply_timeout_seconds=0),
+    ],
+)
+async def test_group_reply_can_be_disabled(config):
     provider = _QueuedProvider(responses=[ProviderResponse(content="ok")])
     await _run_group(
         AgentLoop(
             provider=provider,
             context_builder=ContextBuilder(),
-            config=AgentLoopConfig(group_reply_timeout_seconds=0),
+            config=config,
         )
     )
     assert provider.observed_tools == [["lookup"]]

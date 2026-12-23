@@ -270,8 +270,13 @@ async def test_anthropic_streaming_strips_think_tag_split_across_deltas(
         ]
     )
 
+    class DelayedEOF(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield (stream_body + "\n\n").encode()
+            pytest.fail("read past message_stop")
+
     async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, text=stream_body)
+        return httpx.Response(200, stream=DelayedEOF())
 
     provider = _mock_anthropic_provider(monkeypatch, handler)
     provider.stream_responses = True

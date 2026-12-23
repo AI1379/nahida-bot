@@ -254,6 +254,38 @@ async def test_openai_provider_streaming_collects_content_and_tool_calls(
 
 
 @pytest.mark.asyncio
+async def test_stream_done_finishes_without_waiting_for_http_eof() -> None:
+    class DelayedEOF(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+            yield b'data: {"choices":[],"usage":{"prompt_tokens":17,"completion_tokens":1}}\n\n'
+            yield b"data: [DONE]\n\n"
+            pytest.fail("read past the terminal event")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = DelayedEOF()
+    provider = OpenAICompatibleProvider(
+        base_url="https://example.com/v1",
+        api_key="x",
+        model="test",
+        stream_responses=True,
+    )
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider._client = client
+        response = await provider.chat(
+            messages=[ContextMessage(role="user", source="u", content="hi")]
+        )
+        assert stream.closed
+        assert response.content == "ok"
+        assert response.usage and response.usage.input_tokens == 17
+
+
+@pytest.mark.asyncio
 async def test_openai_provider_maps_auth_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Provider should map 401/403 to normalized auth error."""
 

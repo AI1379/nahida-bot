@@ -691,7 +691,7 @@ class AgentLoop:
         if (
             not runtime.routed
             and request.group_reply_first
-            and self.config.group_reply_timeout_seconds
+            and self.config.group_reply_enabled
         ):
             runtime.routed = True
             return await self._group_reply(runtime)
@@ -787,23 +787,19 @@ class AgentLoop:
             history_messages=conversation_history(runtime.history),
             protected_messages=runtime.active_prompt_messages,
         )
-        try:
-            async with asyncio.timeout(self.config.group_reply_timeout_seconds):
-                response = await self._call_provider_with_retry(
-                    messages=messages,
-                    tools=tools,
-                    step=0,
-                    trace=runtime.trace,
-                    provider=runtime.provider,
-                    model=request.model,
-                    stop_event=request.stop_event,
-                    session_id=request.session_id,
-                    estimated_message_tokens=builder._estimate_tokens(messages),
-                    estimated_tool_tokens=builder.budget.tool_tokens,
-                    work=request.work,
-                )
-        except TimeoutError as exc:
-            raise ProviderError("group_reply_timeout", "Group reply timed out") from exc
+        response = await self._call_provider_with_retry(
+            messages=messages,
+            tools=tools,
+            step=0,
+            trace=runtime.trace,
+            provider=runtime.provider,
+            model=request.model,
+            stop_event=request.stop_event,
+            session_id=request.session_id,
+            estimated_message_tokens=builder._estimate_tokens(messages),
+            estimated_tool_tokens=builder.budget.tool_tokens,
+            work=request.work,
+        )
         task = bool(response.tool_calls)
         logger.info(
             "agent_loop.group_reply",
@@ -1237,6 +1233,8 @@ class AgentLoop:
         """Finalize a provider failure with any earlier assistant fallback."""
         logger.warning(
             "agent_loop.provider_error_abort",
+            trace_id=runtime.trace.trace_id if runtime.trace else "",
+            error_code=error.code,
             error=str(error),
             exc_info=True,
         )
@@ -1378,9 +1376,11 @@ class AgentLoop:
             t0 = time.monotonic()
             try:
                 effective_model = model or getattr(active_provider, "model", "")
+                request_id = str(uuid4())
                 logger.debug(
                     "agent_loop.provider_call_start",
                     trace_id=trace.trace_id if trace else "",
+                    request_id=request_id,
                     provider_name=getattr(active_provider, "name", ""),
                     provider_api_family=getattr(active_provider, "api_family", ""),
                     provider_default_model=getattr(active_provider, "model", ""),
@@ -1395,6 +1395,7 @@ class AgentLoop:
                 )
                 response = await self._call_chat_interruptible(
                     active_provider,
+                    request_id=request_id,
                     messages=messages,
                     tools=tools,
                     timeout_seconds=self.config.provider_timeout_seconds,
@@ -1501,6 +1502,7 @@ class AgentLoop:
         self,
         provider: ChatProvider,
         *,
+        request_id: str,
         messages: list[ContextMessage],
         tools: list[ToolDefinition] | None,
         timeout_seconds: float,
@@ -1523,7 +1525,7 @@ class AgentLoop:
         """
         request_context = ProviderRequestContext(
             session_id=session_id or "",
-            request_id=str(uuid4()),
+            request_id=request_id,
         )
         context_token = current_provider_request_context.set(request_context)
         try:

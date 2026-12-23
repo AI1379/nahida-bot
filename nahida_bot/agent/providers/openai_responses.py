@@ -60,7 +60,7 @@ class OpenAIResponsesProvider(HttpProviderTransportMixin, ChatProvider):
     """
 
     base_url: str
-    api_key: str
+    api_key: str = field(repr=False)
     model: str
     name: str = "openai-responses"
     api_family: str = "openai-responses"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 
 import httpx
@@ -10,7 +11,10 @@ import structlog
 
 from nahida_bot.agent.context import ContextMessage
 from nahida_bot.agent.storage.embedding import EmbeddingResult
-from nahida_bot.agent.providers._http_transport import HttpProviderTransportMixin
+from nahida_bot.agent.providers._http_transport import (
+    HttpProviderTransportMixin,
+    StreamProgress,
+)
 from nahida_bot.agent.providers._tool_protocol import sanitize_tool_transcript
 from nahida_bot.agent.providers.base import (
     ChatProvider,
@@ -41,7 +45,7 @@ class OpenAICompatibleProvider(
     """
 
     base_url: str
-    api_key: str
+    api_key: str = field(repr=False)
     model: str
     name: str = "openai-compatible"
     api_family: str = "openai-completions"
@@ -186,8 +190,8 @@ class OpenAICompatibleProvider(
         )
         if self.stream_responses:
             body = await self._await_transport(
-                self._stream_chat_completions(
-                    client=self._ensure_client(),
+                self._post_chat_stream(
+                    parse=self._parse_stream_response,
                     endpoint=endpoint,
                     payload=payload,
                     headers=headers,
@@ -290,23 +294,8 @@ class OpenAICompatibleProvider(
             tool_protocol_anomaly=tool_protocol_anomaly,
         )
 
-    async def _stream_chat_completions(
-        self,
-        *,
-        client: httpx.AsyncClient,
-        endpoint: str,
-        payload: dict[str, object],
-        headers: dict[str, str],
-        timeout: float,
-    ) -> dict[str, object]:
-        async with client.stream(
-            "POST", endpoint, json=payload, headers=headers, timeout=timeout
-        ) as response:
-            await self._raise_for_stream_status(response)
-            return await self._parse_stream_response(response)
-
     async def _parse_stream_response(
-        self, response: httpx.Response
+        self, response: httpx.Response, progress: StreamProgress
     ) -> dict[str, object]:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -320,7 +309,10 @@ class OpenAICompatibleProvider(
             if not line.startswith("data:"):
                 continue
             data = line.removeprefix("data:").strip()
-            if not data or data == "[DONE]":
+            if data == "[DONE]":
+                # The HTTP body can stay open after the last SSE event.
+                break
+            if not data:
                 continue
             try:
                 chunk = json.loads(data)
@@ -343,24 +335,29 @@ class OpenAICompatibleProvider(
             finish_raw = choice.get("finish_reason")
             if isinstance(finish_raw, str):
                 finish_reason = finish_raw
+                progress.saw_finish = True
 
             delta = choice.get("delta")
-            if not isinstance(delta, dict):
+            if not isinstance(delta, dict) or not delta:
                 continue
+            progress.last_delta_at = time.monotonic()
 
             content = delta.get("content")
             if isinstance(content, str):
                 content_parts.append(content)
+                progress.content_chars += len(content)
 
             reasoning = delta.get(self.reasoning_key)
             if isinstance(reasoning, str):
                 reasoning_parts.append(reasoning)
+                progress.reasoning_chars += len(reasoning)
 
             refusal = delta.get("refusal")
             if isinstance(refusal, str):
                 refusal_parts.append(refusal)
 
             self._collect_stream_tool_calls(delta.get("tool_calls"), tool_call_parts)
+            progress.saw_tool_call = bool(tool_call_parts)
 
         message: dict[str, object] = {
             "role": "assistant",

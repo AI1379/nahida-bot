@@ -229,7 +229,11 @@ def configure_logging(
                 renderer,
             ]
         else:
-            renderer = structlog.dev.ConsoleRenderer(colors=colors)
+            # Rich's default traceback walks frame locals synchronously. A live
+            # agent can hold an entire transcript and provider credentials.
+            renderer = structlog.dev.ConsoleRenderer(
+                colors=colors, exception_formatter=structlog.dev.plain_traceback
+            )
             processors = [
                 structlog.stdlib.ProcessorFormatter.remove_processors_meta,
                 renderer,

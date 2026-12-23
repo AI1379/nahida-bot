@@ -188,7 +188,7 @@ class CodexProvider(OpenAIResponsesProvider):
     """
 
     base_url: str = CODEX_API_ENDPOINT
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     model: str = "gpt-5.5"
     name: str = "codex"
     api_family: str = "codex"
