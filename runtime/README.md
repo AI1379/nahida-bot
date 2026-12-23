@@ -109,6 +109,33 @@ uv run --locked pytest runtime/exec-supervisor/tests/test_interop.py
 
 [共享样例](../tests/fixtures/runtime/exec_supervisor_v1.json) 的版本号只属于测试文件。线上请求维持原字段。测试覆盖包含换行的 1 MiB 上限、显式环境继承、输出截断、停止条件优先级和 PID 及创建时间。不要向 `check_exchange` 输入真实环境或聊天数据，它会回显合成请求。
 
+## M2b 嵌入式可行性试验
+
+隔离工程位于 [runtime/embed-probe](embed-probe/Cargo.toml)（独立于主工作区，不改变现有 `uv run nahida-bot start` 启动入口），通过 [run_m2b_embed_probe.py](../scripts/run_m2b_embed_probe.py) 在当前项目虚拟环境下构建并运行：
+
+```sh
+uv run --no-sync python scripts/run_m2b_embed_probe.py --release
+```
+
+已验证的场景（2026-12-23，Windows 11、WSL2 Arch Linux 与生产 Ubuntu 24.04.4 LTS 服务器，均使用 PyO3 0.27.2 release 构建，7/7 全部通过）：
+
+| 平台 | CPython 初始化 | `env_parity + exec` | `echo` 并发 | `todo` 单槽双向 CAS 往返 | 20 轮取消/换代竞态 | `Application` 全生命周期 | 残留句柄/任务 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Windows 11（CPython 3.12.12） | 9.3 ms | 271.9 ms | 6.5 ms | 450–837 µs | 278.2 ms | 1.97 s（17 插件） | 0 / 0 |
+| WSL2 Arch Linux（CPython 3.12.14） | 15.7 ms | 154.6 ms | 5.5 ms | 474–591 µs | 90.2 ms | 6.17 s（17 插件） | 0 / 0 |
+| Ubuntu 24.04.4 LTS 服务器（CPython 3.12.3，WSL 预编译） | 59.0 ms | 511.1 ms | 10.7 ms | 1.23–1.64 ms | 91.7 ms | 4.66 s（17 插件） | 0 / 0 |
+
+- **环境与内建模块一致性**：在 `Python::initialize()` 之前通过 `append_to_inittab!` 注册内建 `_nahida_embed_host` 与 `nahida_exec_native`（双平台均确认无 `__file__`，未加载磁盘 `.pyd`/`.so` 副本）；校验 `sys.executable` 指向 `.venv` Python 并成功派生 Python 子进程、`sqlite_vec v0.1.9` 加载正常，并通过内建 `nahida_exec_native` + M1 Rust 监督器完成真实命令执行。Linux release 二进制体积约 `2.9 MiB`。
+- **原码 Echo 与 Todo 双向异步重入**：主线程运行常驻 `asyncio` 循环，Tokio 工作线程并发驱动未修改的 `EchoPlugin` 与 `TodoPlugin`。在**工具并发上限为 1**的约束下完成 `Tokio → asyncio → TodoPlugin → PyO3 → Tokio 原子 CAS → 唤醒原协程` 闭环，覆盖创建幂等、revision 冲突、账号隔离，双平台无死锁。
+- **并发隔离、取消竞态与重载回收**：多账号并发触发异常、超时取消与泄露句柄写入，20 轮取消/完成/换代竞态与 5 轮插件停用重载后，活跃 Rust 句柄与泄漏 `asyncio` 任务均归零。
+
+- **完整 `Application` 嵌入式生命周期（双平台 7/7 通过）**：在隔离临时 SQLite 库与随机本地端口上通过 Rust 主进程完整跑通 `Application`（加载全部 17 个内置/工作区插件）的三段演练：① 冷启动 → `GET /api/health` 返回 `ok` + 内建 `nahida_exec_native` 真实执行 → 优雅停机；② 同库同端口二次重启并再次通过健康检查；③ 端口占用触发 `StartupError` 的部分启动失败清理，残留 `asyncio` 任务为 `0`。实测同时暴露并修复了三个 M3 阻塞项：`uvicorn` 绑定失败调用 `sys.exit(1)` 砸穿事件循环、新版 `uvicorn` 通过 `capture_signals()` 抢占 `SIGINT`、以及 `Application.stop()` 在 `not was_started` 分支漏停 `webapi`/`scheduler`/`message_router`。
+
+**本次试验暴露出的三个 M3 工程前提**：
+1. **Rust Future Drop 不会自动取消 Python `asyncio.Task`**：直接 drop `pyo3_async_runtimes::into_future_with_locals` 返回的 Future 会让底层 Python 任务继续在事件循环里跑完。M3 的 Rust→Python 桥接必须在句柄表里跟踪 `asyncio.current_task()` 并用 RAII Drop guard 通过 `call_soon_threadsafe(task.cancel)` 显式传递取消。
+2. **Windows MSVC 主线程默认 1 MiB 栈偏小**：Rust 二进制在 MSVC 下默认主线程栈仅 1 MiB（`python.exe` 为 2 MiB，Linux 为 8 MiB），在主线程承载 `asyncio` + Pydantic v2 深调用栈时容易触顶；需在 `build.rs` 显式链接更大的栈（如 `/STACK:8388608`）。
+3. **Linux 动态链接 `libpython3.12.so.1.0`**：配合 `uv` 托管解释器时，二进制默认 `ldd` 找不到非系统路径下的 `libpython3.12.so.1.0`。M3 在 Linux（含 systemd 服务）部署时必须显式提供 `LD_LIBRARY_PATH`（或链接 `RPATH`）与 `PYTHONHOME`，并和 `.venv` 解释器小版本锁定一致。
+
 ## 下一步
 
-结合[命令执行状态与 Cron 恢复](../docs/design/execution-state.md)观察恢复误停和隔离情况。M2b 用同一 Rust 核心验证嵌入式入口，评审兼容性和实际收益后再决定是否进入 M3。
+M2b 的全部 7 组场景（含完整 `Application` 启停、重启、部分失败清理与信号归属）在 Windows 与 WSL2 Arch Linux 均已通过，**满足进入 M3 的前提**。M3 可直接基于本次验证过的 `append_to_inittab!` + 主线程 `asyncio` + Tokio 信号托管架构落地正式 Rust 启动入口 `nahida-runtime`，同时保留原 Python CLI 作为回退路径。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -398,22 +399,43 @@ class WebAPIApp:
             access_log=False,
         )
         server = uvicorn.Server(config)
+        # Keep process signal ownership in Application / the native host
+        # rather than letting uvicorn overwrite SIGINT/SIGTERM handlers.
+        server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
+        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
         self._server = server
 
+        async def _serve() -> None:
+            try:
+                await server.serve()
+            except SystemExit as exc:
+                raise RuntimeError(
+                    f"WebAPI exited during startup on {self._host}:{self._port} "
+                    f"(code={exc.code})"
+                ) from exc
+
         # Fire-and-forget serve; poll server.started to confirm bind.
-        self._serve_task = asyncio.create_task(server.serve())
+        self._serve_task = asyncio.create_task(_serve())
 
         for _ in range(50):  # 5 s total
             if server.started:
                 break
             if self._serve_task.done():
                 exc = self._serve_task.exception()
+                self._serve_task = None
+                self._server = None
                 raise RuntimeError(
                     f"WebAPI failed to start on {self._host}:{self._port}"
                 ) from exc
             await asyncio.sleep(0.1)
         else:
             self._serve_task.cancel()
+            try:
+                await self._serve_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._serve_task = None
+            self._server = None
             raise RuntimeError(
                 f"WebAPI timed out starting on {self._host}:{self._port}"
             )

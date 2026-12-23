@@ -1266,6 +1266,17 @@ class Application:
         try:
             if not was_started:
                 logger.warning("application.stop_without_start")
+                # Subsystems may already have started before a later step in
+                # start() failed; tear them down in reverse startup order.
+                if self.webapi_service is not None:
+                    await self.webapi_service.stop()
+                if self.scheduler_service is not None:
+                    await self.scheduler_service.stop()
+                if self.message_router is not None:
+                    await self.message_router.stop(
+                        mode="abort",
+                        abort_event=abort_event,
+                    )
                 if self.orchestration_service is not None:
                     await self.orchestration_service.shutdown(timeout=0.0)
                 await self.task_manager.shutdown(timeout=10.0)
