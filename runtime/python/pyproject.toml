@@ -1,0 +1,11 @@
+[build-system]
+requires = ["maturin>=1.10,<2"]
+build-backend = "maturin"
+
+[project]
+name = "nahida-exec-native"
+requires-python = ">=3.12"
+dynamic = ["version"]
+
+[tool.maturin]
+bindings = "pyo3"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import aiosqlite
@@ -74,7 +75,7 @@ class CronRepository:
         self._engine = engine
 
     async def insert_job(self, job: CronJob) -> None:
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             await self._engine.execute(
                 """
                 INSERT INTO cron_jobs (
@@ -123,7 +124,6 @@ class CronRepository:
                     job.timeout_seconds,
                 ),
             )
-            await self._engine.db.commit()
 
     async def claim_due_jobs(
         self, now_iso: str, *, limit: int, exclude_job_ids: tuple[str, ...] = ()
@@ -143,7 +143,7 @@ class CronRepository:
             if exclude_job_ids
             else ""
         )
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             rows = await self._engine.fetch_all(
                 f"""
                 SELECT * FROM cron_jobs
@@ -169,19 +169,48 @@ class CronRepository:
                     (now_iso, row["job_id"], row["next_fire_at"]),
                 )
                 if cursor.rowcount > 0:
-                    claimed.append(_row_to_job(row))
-            await self._engine.db.commit()
+                    claimed.append(replace(_row_to_job(row), claimed_at=now_iso))
         return claimed
 
-    async def release_claim(self, job_id: str, *, scheduled_at: str) -> None:
-        """Leave the occurrence and counters intact after admission or shutdown."""
-        async with self._engine.write_lock:
-            await self._engine.execute(
-                "UPDATE cron_jobs SET claimed_at = NULL "
-                "WHERE job_id = ? AND next_fire_at = ?",
-                (job_id, scheduled_at),
+    async def _settle(
+        self, job: CronJob, assignments: str, values: tuple[object, ...]
+    ) -> bool:
+        """Apply one decision only to its original occurrence and owner.
+
+        All assignment clauses are private SQL constants. A concurrent admin
+        stop is sticky, and a stale completion cannot touch a replacement job.
+        """
+        async with self._engine.write_transaction():
+            cursor = await self._engine.execute(
+                f"UPDATE cron_jobs SET claimed_at = NULL, {assignments} "
+                "WHERE job_id = ? AND created_at = ? AND executor_type = ? "
+                "AND next_fire_at = ? AND claimed_at IS ? AND is_active = 1",
+                (
+                    *values,
+                    job.job_id,
+                    job.created_at,
+                    job.executor_type,
+                    job.next_fire_at,
+                    job.claimed_at,
+                ),
             )
-            await self._engine.db.commit()
+            if cursor.rowcount == 1:
+                return True
+            if job.claimed_at is not None:
+                await self._engine.execute(
+                    "UPDATE cron_jobs SET claimed_at = NULL "
+                    "WHERE job_id = ? AND created_at = ? AND next_fire_at = ? "
+                    "AND claimed_at = ? AND is_active = 0",
+                    (job.job_id, job.created_at, job.next_fire_at, job.claimed_at),
+                )
+            return False
+
+    async def release_claim(self, job: CronJob) -> bool:
+        """Keep the due time and counters when dispatch was ruled out."""
+        return await self._settle(job, "next_fire_at = ?", (job.next_fire_at,))
+
+    async def block_fire(self, job: CronJob, reason: str) -> bool:
+        return await self._settle(job, "is_active = 0, last_error = ?", (reason,))
 
     async def get_jobs_by_chat(
         self,
@@ -220,139 +249,63 @@ class CronRepository:
 
     async def complete_fire(
         self,
-        job_id: str,
+        job: CronJob,
         *,
         next_fire_at: str | None,
         fired_at: str,
-    ) -> None:
-        """Mark a claimed job as successfully fired.
-
-        If next_fire_at is None, marks the job as inactive (completed).
-        """
-        async with self._engine.write_lock:
-            if next_fire_at is not None:
-                await self._engine.execute(
-                    """
-                    UPDATE cron_jobs
-                    SET run_count = run_count + 1,
-                        last_fired_at = ?,
-                        next_fire_at = ?,
-                        claimed_at = NULL,
-                        failure_count = 0,
-                        last_error = NULL
-                    WHERE job_id = ?
-                    """,
-                    (fired_at, next_fire_at, job_id),
-                )
-            else:
-                await self._engine.execute(
-                    """
-                    UPDATE cron_jobs
-                    SET run_count = run_count + 1,
-                        last_fired_at = ?,
-                        next_fire_at = ?,
-                        claimed_at = NULL,
-                        failure_count = 0,
-                        last_error = NULL,
-                        is_active = 0
-                    WHERE job_id = ?
-                    """,
-                    (fired_at, fired_at, job_id),
-                )
-            await self._engine.db.commit()
+    ) -> bool:
+        return await self._settle(
+            job,
+            "run_count = run_count + 1, last_fired_at = ?, next_fire_at = ?, "
+            "failure_count = 0, last_error = NULL, is_active = ?",
+            (fired_at, next_fire_at or fired_at, int(next_fire_at is not None)),
+        )
 
     async def skip_stale_fire(
         self,
-        job_id: str,
+        job: CronJob,
         *,
         next_fire_at: str | None,
         skipped_at: str,
-    ) -> None:
-        """Release a claimed job without firing it.
-
-        ``run_count`` and ``last_fired_at`` are left untouched because the
-        occurrence never ran. A ``None`` next_fire_at retires the job (a
-        one-shot past its lateness limit); otherwise the job is re-armed.
-        """
-        async with self._engine.write_lock:
-            if next_fire_at is not None:
-                await self._engine.execute(
-                    """
-                    UPDATE cron_jobs
-                    SET claimed_at = NULL,
-                        next_fire_at = ?
-                    WHERE job_id = ?
-                    """,
-                    (next_fire_at, job_id),
-                )
-            else:
-                await self._engine.execute(
-                    """
-                    UPDATE cron_jobs
-                    SET claimed_at = NULL,
-                        next_fire_at = ?,
-                        is_active = 0,
-                        last_error = 'skipped_stale'
-                    WHERE job_id = ?
-                    """,
-                    (skipped_at, job_id),
-                )
-            await self._engine.db.commit()
+    ) -> bool:
+        if next_fire_at is not None:
+            return await self._settle(job, "next_fire_at = ?", (next_fire_at,))
+        return await self._settle(
+            job,
+            "next_fire_at = ?, is_active = 0, last_error = 'skipped_stale'",
+            (skipped_at,),
+        )
 
     async def mark_failed(
         self,
-        job_id: str,
+        job: CronJob,
         *,
         retry_at: str,
         error: str,
         deactivate: bool,
-    ) -> None:
-        """Release a claimed job after a failed fire attempt."""
-        async with self._engine.write_lock:
-            if deactivate:
-                await self._engine.execute(
-                    """
-                    UPDATE cron_jobs
-                    SET claimed_at = NULL,
-                        failure_count = failure_count + 1,
-                        last_error = ?,
-                        is_active = 0,
-                        next_fire_at = ?
-                    WHERE job_id = ?
-                    """,
-                    (error, retry_at, job_id),
-                )
-            else:
-                await self._engine.execute(
-                    """
-                    UPDATE cron_jobs
-                    SET claimed_at = NULL,
-                        failure_count = failure_count + 1,
-                        last_error = ?,
-                        next_fire_at = ?
-                    WHERE job_id = ?
-                    """,
-                    (error, retry_at, job_id),
-                )
-            await self._engine.db.commit()
+    ) -> bool:
+        return await self._settle(
+            job,
+            "failure_count = failure_count + 1, last_error = ?, is_active = ?, next_fire_at = ?",
+            (error, int(not deactivate), retry_at),
+        )
 
     async def cancel_job(self, job_id: str, *, reason: str | None = None) -> bool:
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             cursor = await self._engine.execute(
                 """
                 UPDATE cron_jobs
-                SET is_active = 0, claimed_at = NULL,
+                SET is_active = 0,
                     last_error = COALESCE(?, last_error)
                 WHERE job_id = ? AND is_active = 1
                 """,
                 (reason, job_id),
             )
-            await self._engine.db.commit()
             return cursor.rowcount > 0
 
     async def activate_job(self, job_id: str, *, next_fire_at: str) -> bool:
         """Reactivate an inactive, unclaimed job with a newly computed fire time."""
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             cursor = await self._engine.execute(
                 """
                 UPDATE cron_jobs
@@ -367,7 +320,6 @@ class CronRepository:
                 """,
                 (next_fire_at, job_id),
             )
-            await self._engine.db.commit()
             return cursor.rowcount > 0
 
     async def update_job(
@@ -390,7 +342,7 @@ class CronRepository:
         timeout_seconds: int | None = None,
     ) -> bool:
         """Update an unclaimed job. Returns False if it cannot update."""
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             cursor = await self._engine.execute(
                 """
                 UPDATE cron_jobs
@@ -431,16 +383,14 @@ class CronRepository:
                     job_id,
                 ),
             )
-            await self._engine.db.commit()
             return cursor.rowcount > 0
 
     async def delete_job(self, job_id: str) -> bool:
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             cursor = await self._engine.execute(
-                "DELETE FROM cron_jobs WHERE job_id = ?",
+                "DELETE FROM cron_jobs WHERE job_id = ? AND claimed_at IS NULL",
                 (job_id,),
             )
-            await self._engine.db.commit()
             return cursor.rowcount > 0
 
     async def count_active_jobs_by_chat(self, session_key: str) -> int:
@@ -455,13 +405,20 @@ class CronRepository:
         return int(row["count"]) if row is not None else 0
 
     async def release_stale_claims(self) -> int:
-        """Reset claimed_at for all jobs (recover from crash)."""
-        async with self._engine.write_lock:
-            cursor = await self._engine.execute(
-                "UPDATE cron_jobs SET claimed_at = NULL WHERE claimed_at IS NOT NULL"
+        """Recover after exclusive startup. An orphan claim is not a non-start."""
+        async with self._engine.write_transaction():
+            held = await self._engine.execute(
+                "UPDATE cron_jobs SET is_active = 0, claimed_at = NULL, "
+                "last_error = 'script_recovery_required' "
+                "WHERE claimed_at IS NOT NULL AND executor_type = 'script_then_agent'"
             )
-            await self._engine.db.commit()
-            return cursor.rowcount
+            released = await self._engine.execute(
+                "UPDATE cron_jobs SET claimed_at = NULL "
+                "WHERE claimed_at IS NOT NULL AND executor_type = 'agent'"
+            )
+        if held.rowcount:
+            _logger.warning("scheduler.script_recovery_required", count=held.rowcount)
+        return released.rowcount
 
     async def insert_job_with_quota(
         self,
@@ -470,7 +427,7 @@ class CronRepository:
         max_per_chat: int,
     ) -> None:
         """Atomic count-check-then-insert. Raises ValueError if quota exceeded."""
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             row = await self._engine.fetch_one(
                 """
                 SELECT COUNT(*) AS count
@@ -533,7 +490,6 @@ class CronRepository:
                     job.timeout_seconds,
                 ),
             )
-            await self._engine.db.commit()
 
     async def get_all_active_jobs(self) -> list[CronJob]:
         rows = await self._engine.fetch_all(

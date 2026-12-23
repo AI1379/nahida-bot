@@ -1350,6 +1350,7 @@ class Application:
                 await self.event_bus.shutdown(timeout=1.0)
 
             # Always clean up resources, even if startup didn't fully complete.
+            await self.exec_runner.close()
             if self.memory_postprocessor is not None:
                 await self.memory_postprocessor.close(timeout=0.0)
             for provider in self._providers_to_close:

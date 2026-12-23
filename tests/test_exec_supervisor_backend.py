@@ -88,14 +88,19 @@ def rust_supervisor() -> str:
     return str(binary)
 
 
-@pytest.fixture(params=["python", "rust"])
+@pytest.fixture(params=["python", "rust", "native-python", "native-rust"])
 def runner_setup(request):
     options: dict[str, object] = {
         "max_concurrency": 1,
         "min_available_memory_mb": 0,
         "check_interval_seconds": 0.02,
     }
-    if request.param == "rust":
+    if request.param.startswith("native-"):
+        if sys.platform not in {"win32", "linux"}:
+            pytest.skip("Native runner supports Windows and Linux")
+        pytest.importorskip("nahida_exec_native")
+        options["runner_backend"] = "rust"
+    if request.param in {"rust", "native-rust"}:
         options |= {
             "supervisor_backend": "rust",
             "supervisor_path": request.getfixturevalue("rust_supervisor"),
@@ -260,7 +265,7 @@ async def test_cancel_after_script_start_blocks_same_occurrence(runner_setup, tm
         (claimed,) = await repo.claim_due_jobs(datetime.now(UTC).isoformat(), limit=1)
         task = asyncio.create_task(service._fire_job(claimed))
         async with asyncio.timeout(8):
-            while not marker.exists():
+            while not marker.exists() or not marker.stat().st_size:
                 await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

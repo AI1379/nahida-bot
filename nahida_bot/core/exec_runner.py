@@ -8,8 +8,7 @@ import math
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass, replace
-from enum import StrEnum
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -21,6 +20,14 @@ from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveFloat, Posit
 from nahida_bot.core.config import ExecutionConfig
 from nahida_bot.core.context import current_session
 from nahida_bot.core.exec_process import cleanup_confirmed
+from nahida_bot.core.exec_native import NativeExecRunner
+from nahida_bot.core.exec_state import (
+    ExecAttempt as ExecAttempt,
+    ExecCommandError as ExecCommandError,
+    ExecOutcome as ExecOutcome,
+    ExecResult as ExecResult,
+    classify_execution as classify_execution,
+)
 from nahida_bot.core.task_runtime import (
     AdmissionError,
     ExecutionAdmission,
@@ -93,103 +100,6 @@ def _parse_self_check(
     return None
 
 
-class ExecOutcome(StrEnum):
-    """Decisions shared by interactive execution and scheduled scripts."""
-
-    DEFERRED = "deferred"
-    REJECTED = "rejected"
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-    INDETERMINATE = "indeterminate"
-
-
-def classify_execution(
-    reason: str,
-    returncode: int | None,
-    started: bool | None,
-    cleanup_succeeded: bool | None,
-) -> ExecOutcome:
-    """Only a known, completed attempt can justify an Agent fallback."""
-    if cleanup_succeeded is False:
-        return ExecOutcome.INDETERMINATE
-    if started is False and returncode is None:
-        if reason in {
-            "busy",
-            "queue_full",
-            "queue_timeout",
-            "execution_unavailable",
-            "host_memory_pressure",
-        }:
-            return ExecOutcome.DEFERRED
-        if reason in {"request_too_large", "spawn_error"}:
-            return ExecOutcome.REJECTED
-    # Older in-process callers only reported the exit code. The wire decoder
-    # requires explicit startup and cleanup evidence from both supervisors.
-    if started is False or type(returncode) is not int:
-        return ExecOutcome.INDETERMINATE
-    if (reason == "completed" and returncode == 0) or (
-        reason == "timeout" and returncode == 0 and cleanup_succeeded is True
-    ):
-        return ExecOutcome.SUCCEEDED
-    if (reason == "exit_error" and returncode != 0) or reason in {
-        "timeout",
-        "memory_limit_exceeded",
-        "process_limit_exceeded",
-        "host_memory_pressure",
-    }:
-        return ExecOutcome.FAILED
-    return ExecOutcome.INDETERMINATE
-
-
-class ExecCommandError(RuntimeError):
-    """A command failure the tool adapter must not classify as success."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-
-
-@dataclass(frozen=True)
-class ExecResult:
-    returncode: int | None = None
-    stdout: str = ""
-    stderr: str = ""
-    termination_reason: str = "completed"
-    truncated: bool = False
-    peak_rss_bytes: int = 0
-    error: str = ""
-    started: bool | None = None
-    queue_wait_seconds: float = 0.0
-    cleanup_succeeded: bool | None = None
-    cleanup_watch: list[tuple[int, float]] | None = None
-    execution_timeout_seconds: float | None = None
-
-    @property
-    def outcome(self) -> ExecOutcome:
-        return classify_execution(
-            self.termination_reason,
-            self.returncode,
-            self.started,
-            self.cleanup_succeeded,
-        )
-
-    @property
-    def succeeded(self) -> bool:
-        return self.outcome is ExecOutcome.SUCCEEDED
-
-    @property
-    def memory_limited(self) -> bool:
-        return self.termination_reason == "memory_limit_exceeded"
-
-
-class ExecCancelledError(asyncio.CancelledError):
-    """Cancellation that keeps the supervisor's final result when available."""
-
-    def __init__(self, result: ExecResult | None = None) -> None:
-        super().__init__()
-        self.result = result
-
-
 class _SupervisorReply(BaseModel):
     """Only the worker's fields are allowed on the pipe, including on failure."""
 
@@ -230,6 +140,7 @@ class ExecRunner:
         self.queue_timeout_seconds = policy.queue_timeout_seconds
         self.default_timeout_seconds = policy.default_timeout_seconds
         self.max_timeout_seconds = policy.max_timeout_seconds
+        self.runner_backend = policy.runner_backend
         self.supervisor_backend = policy.supervisor_backend
         self.supervisor_path = policy.supervisor_path
         self._unavailable_error: str | None = None
@@ -242,14 +153,6 @@ class ExecRunner:
                     path=self.supervisor_path,
                     error=self._unavailable_error,
                 )
-        self.admission = ExecutionAdmission(
-            policy.max_concurrency,
-            policy.max_queued,
-            policy.max_queued_per_owner,
-            memory_available=self._memory_available
-            if self.min_available_memory_mb
-            else None,
-        )
         self._processes: dict[object, psutil.Process | None] = {}
         self._cleanup_watches: dict[object, list[tuple[int, float]]] = {}
         self._limits = {
@@ -260,6 +163,39 @@ class ExecRunner:
             "max_processes": policy.max_processes,
         }
 
+        self._native: NativeExecRunner | None = None
+        if self.runner_backend == "rust" and self._unavailable_error is None:
+            try:
+                self._native = NativeExecRunner(
+                    policy, self._supervisor_command(), self._limits
+                )
+            except (
+                ImportError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                AttributeError,
+            ) as exc:
+                self._unavailable_error = f"Native ExecRunner unavailable: {exc}"
+                logger.warning("exec_runner.native_unavailable", error=str(exc))
+        if self._native is None:
+            self._pool = ExecutionAdmission(
+                policy.max_concurrency,
+                policy.max_queued,
+                policy.max_queued_per_owner,
+                memory_available=self._memory_available
+                if self.min_available_memory_mb
+                else None,
+            )
+
+    @property
+    def admission(self) -> ExecutionAdmission | NativeExecRunner:
+        return self._native if self._native is not None else self._pool
+
+    async def close(self) -> None:
+        if self._native is not None:
+            await self._native.close()
+
     async def run(
         self,
         command: str,
@@ -269,13 +205,49 @@ class ExecRunner:
         env: dict[str, str] | None,
         owner: str | None = None,
         service_class: ServiceClass | None = None,
+        attempt: ExecAttempt | None = None,
     ) -> ExecResult:
+        attempt = attempt or ExecAttempt()
+        attempt.begin()
+        owner, service_class = self._submission_identity(owner, service_class)
         if self._unavailable_error is not None:
-            return ExecResult(
+            result = ExecResult(
                 termination_reason="execution_unavailable",
                 error=self._unavailable_error,
                 started=False,
             )
+        elif self._native is not None:
+            result = await self._native.run(
+                command, timeout, cwd, env, owner, service_class, attempt
+            )
+        else:
+            result = await self._python_run(
+                command, timeout, cwd, env, owner, service_class, attempt
+            )
+        if attempt.snapshot().result is None:
+            attempt.finish(result)
+        logger.debug(
+            "exec_runner.finished",
+            backend=self.runner_backend,
+            service_class=service_class,
+            reason=result.termination_reason,
+            started=result.started,
+            peak_rss_bytes=result.peak_rss_bytes,
+            queue_wait_seconds=round(result.queue_wait_seconds, 3),
+            admission=self.admission.snapshot,
+        )
+        return result
+
+    async def _python_run(
+        self,
+        command: str,
+        timeout: float,
+        cwd: str | None,
+        env: dict[str, str] | None,
+        owner: str,
+        service_class: ServiceClass,
+        attempt: ExecAttempt,
+    ) -> ExecResult:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be positive and finite")
         if (
@@ -288,7 +260,6 @@ class ExecRunner:
                 started=False,
                 error="Execution request exceeds the 1 MiB supervisor budget",
             )
-        owner, service_class = self._submission_identity(owner, service_class)
         self._recover_finished_commands()
         queued_at = monotonic()
         remaining = remaining_seconds()
@@ -298,7 +269,7 @@ class ExecRunner:
             else self.queue_timeout_seconds
         )
         try:
-            async with self.admission.slot(owner, service_class, queue_budget) as lease:
+            async with self._pool.slot(owner, service_class, queue_budget) as lease:
                 waited = monotonic() - queued_at
                 if waited >= queue_budget:
                     raise AdmissionError(
@@ -310,6 +281,7 @@ class ExecRunner:
                     cwd=cwd,
                     env=env,
                     lease=lease,
+                    attempt=attempt,
                 )
                 result = replace(result, queue_wait_seconds=waited)
         except AdmissionError as exc:
@@ -319,15 +291,6 @@ class ExecRunner:
                 started=False,
                 queue_wait_seconds=monotonic() - queued_at,
             )
-        logger.debug(
-            "exec_runner.finished",
-            service_class=service_class,
-            reason=result.termination_reason,
-            started=result.started,
-            peak_rss_bytes=result.peak_rss_bytes,
-            queue_wait_seconds=round(result.queue_wait_seconds, 3),
-            admission=self.admission.snapshot,
-        )
         return result
 
     def _recover_finished_commands(self) -> None:
@@ -337,10 +300,8 @@ class ExecRunner:
             if cleanup_confirmed(watch):
                 del self._cleanup_watches[lease]
                 self._processes.pop(lease, None)
-                self.admission.release_quarantine(lease)
-                logger.info(
-                    "exec_runner.slot_recovered", admission=self.admission.snapshot
-                )
+                self._pool.release_quarantine(lease)
+                logger.info("exec_runner.slot_recovered", admission=self._pool.snapshot)
 
     def _quarantine_lease(
         self,
@@ -348,14 +309,14 @@ class ExecRunner:
         reason: str,
         watch: list[tuple[int, float]] | None = None,
     ) -> None:
-        self.admission.quarantine(lease)
+        self._pool.quarantine(lease)
         if watch:
             self._cleanup_watches[lease] = watch
         logger.warning(
             "exec_runner.slot_quarantined",
             reason=reason,
             can_recheck=bool(watch),
-            admission=self.admission.snapshot,
+            admission=self._pool.snapshot,
         )
 
     def _settle_execution(self, lease: object, result: ExecResult) -> None:
@@ -397,6 +358,7 @@ class ExecRunner:
         cwd: str | None,
         env: dict[str, str] | None,
         lease: object,
+        attempt: ExecAttempt,
     ) -> ExecResult:
         remaining = remaining_seconds()
         if remaining is not None:
@@ -411,24 +373,33 @@ class ExecRunner:
         self._processes[lease] = None
         try:
             result = await self._run(
-                command, timeout=timeout, cwd=cwd, env=env, reservation=lease
+                command,
+                timeout=timeout,
+                cwd=cwd,
+                env=env,
+                reservation=lease,
+                attempt=attempt,
             )
             self._settle_execution(lease, result)
             return replace(result, execution_timeout_seconds=timeout)
         except Exception:
-            self.admission.quarantine(lease)
+            self._pool.quarantine(lease)
             raise
         finally:
-            if not self.admission.is_quarantined(lease):
+            if not self._pool.is_quarantined(lease):
                 self._processes.pop(lease, None)
 
     def resolve_tool_timeout(self, requested: float | None = None) -> float:
+        if self._native is not None:
+            return self._native.tool_timeout(requested)
         value = self.default_timeout_seconds if requested is None else requested
         if not math.isfinite(value):
             raise ValueError("timeout must be finite")
         return min(max(value, 1.0), self.max_timeout_seconds)
 
     def tool_budget_seconds(self, requested: float | None = None) -> float:
+        if self._native is not None:
+            return self._native.tool_budget(requested)
         return (
             self.resolve_tool_timeout(requested)
             + self.queue_timeout_seconds
@@ -492,6 +463,7 @@ class ExecRunner:
         cwd: str | None,
         env: dict[str, str] | None,
         reservation: object | None = None,
+        attempt: ExecAttempt,
     ) -> ExecResult:
         # Only the command receives build_exec_env() and the workspace cwd.
         creation = asyncio.create_task(
@@ -507,101 +479,66 @@ class ExecRunner:
         proc: asyncio.subprocess.Process | None = None
         response: asyncio.Task[tuple[str, str]] | None = None
         result: ExecResult | None = None
-        cancelled = False
-        request_sent = False
-        cleanup_error: Exception | None = None
-
-        async def reply_result(wait_seconds: float) -> ExecResult:
-            assert proc is not None and response is not None
-            try:
-                raw, diagnostic = await asyncio.wait_for(
-                    asyncio.shield(response), wait_seconds
-                )
-            except (OSError, ValueError, TypeError, TimeoutError) as exc:
-                return ExecResult(termination_reason="supervisor_error", error=str(exc))
-            return self._result_from_reply(proc, raw, diagnostic)
-
+        cancellation: asyncio.CancelledError | None = None
         try:
-            # Retain the process even if cancellation arrives during creation.
             proc = await asyncio.shield(creation)
             assert proc is not None
             if reservation is not None:
                 try:
                     self._processes[reservation] = psutil.Process(proc.pid)
                 except psutil.Error:
-                    pass  # Keep the full reservation if observation is unavailable.
-            assert proc.stdin is not None
-            proc.stdin.write(self._request(command, timeout=timeout, cwd=cwd, env=env))
-            request_sent = True
-            await proc.stdin.drain()
-            response = asyncio.create_task(self._read_response(proc))
-            try:
-                raw, diagnostic = await asyncio.wait_for(
-                    asyncio.shield(response), timeout + 15
-                )
-            except asyncio.CancelledError:
-                cancelled = True
-            else:
-                result = self._result_from_reply(proc, raw, diagnostic)
-        except asyncio.CancelledError:
-            cancelled = True
-            if proc is None:
-                try:
-                    await self._wait_retained(creation)
-                    proc = creation.result()
-                except OSError:
                     pass
-        except (OSError, ValueError, TypeError, TimeoutError) as exc:
+            assert proc.stdin is not None
+            request = self._request(command, timeout=timeout, cwd=cwd, env=env)
+            response = asyncio.create_task(self._read_response(proc))
+            attempt.dispatch()
+            proc.stdin.write(request)
+            await proc.stdin.drain()
+            raw, diagnostic = await asyncio.wait_for(
+                asyncio.shield(response), timeout + 15
+            )
+            result = self._result_from_reply(proc, raw, diagnostic)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+        except Exception as exc:
             result = ExecResult(termination_reason="supervisor_error", error=str(exc))
-        finally:
+
+        async def finish() -> ExecResult:
+            # This task owns every remaining await, including an in-flight
+            # spawn. Repeated cancellation cannot interrupt the final read.
             try:
-                if proc is not None:
-                    cleanup = asyncio.create_task(self._close_supervisor(proc))
-                    interrupted = await self._wait_retained(cleanup)
-                    cancelled = cancelled or interrupted
-                    try:
-                        cleanup.result()
-                    except Exception as exc:
-                        cleanup_error = exc
-                    # Cancellation is not allowed to discard the final evidence
-                    # from a supervisor that may have failed to clean up.
-                    if result is None and response is not None:
-                        collector = asyncio.create_task(reply_result(2.0))
-                        interrupted = await self._wait_retained(collector)
-                        cancelled = cancelled or interrupted
-                        try:
-                            result = collector.result()
-                        except Exception as exc:
-                            cleanup_error = cleanup_error or exc
-                    elif result is None and request_sent:
-                        result = ExecResult(
-                            termination_reason="supervisor_error",
-                            error="Supervisor produced no reply",
-                        )
+                supervisor = proc if proc is not None else await creation
+                await self._close_supervisor(supervisor)
+                if result is not None:
+                    return result
+                if response is None:
+                    return ExecResult(
+                        termination_reason="parent_disconnected",
+                        started=False,
+                        cleanup_succeeded=True,
+                    )
+                raw, diagnostic = await asyncio.wait_for(response, 2)
+                return self._result_from_reply(supervisor, raw, diagnostic)
+            except Exception as exc:
+                return ExecResult(termination_reason="supervisor_error", error=str(exc))
             finally:
                 if response is not None:
                     response.cancel()
                     await asyncio.gather(response, return_exceptions=True)
 
-        if cleanup_error is not None:
+        cleanup = asyncio.create_task(finish())
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                cancellation = cancellation or exc
+        final = cleanup.result()
+        if cancellation is not None:
             if reservation is not None:
-                self._quarantine_lease(reservation, "cleanup_failed")
-            if cancelled:
-                raise ExecCancelledError(result)
-            raise cleanup_error
-        if cancelled:
-            if reservation is not None:
-                if result is not None:
-                    self._settle_execution(reservation, result)
-                elif request_sent:
-                    self._quarantine_lease(reservation, "supervisor_error")
-            raise ExecCancelledError(result)
-        if result is None:
-            return ExecResult(
-                termination_reason="supervisor_error",
-                error="Supervisor produced no reply",
-            )
-        return result
+                self._settle_execution(reservation, final)
+            attempt.finish(final)
+            raise cancellation
+        return final
 
     def _result_from_reply(
         self,
@@ -629,22 +566,10 @@ class ExecRunner:
     @staticmethod
     def _decode_response(raw: str) -> ExecResult:
         reply = _SupervisorReply.model_validate_json(raw)
-        return ExecResult(**reply.model_dump())
-
-    @staticmethod
-    async def _wait_retained(task: asyncio.Task[Any]) -> bool:
-        """Repeated cancellation must not abandon spawn or bounded process teardown."""
-        interrupted = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                interrupted = True
-            except Exception:
-                # Let the caller retrieve and classify the finished task's error
-                # instead of replacing the current cancellation with it.
-                pass
-        return interrupted
+        result = ExecResult(**reply.model_dump())
+        if result.succeeded and result.termination_reason == "timeout":
+            return replace(result, termination_reason="completed")
+        return result
 
     async def _read_response(self, proc: asyncio.subprocess.Process) -> tuple[str, str]:
         assert proc.stdout is not None and proc.stderr is not None

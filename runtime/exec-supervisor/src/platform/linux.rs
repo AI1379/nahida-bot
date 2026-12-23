@@ -101,7 +101,7 @@ fn page_size() -> u64 {
     if value > 0 { value as u64 } else { 4096 }
 }
 
-pub(crate) fn host_available_bytes() -> Result<u64, String> {
+pub fn host_available_bytes() -> Result<u64, String> {
     let text = fs::read_to_string("/proc/meminfo")
         .map_err(|error| format!("OSError: reading /proc/meminfo: {error}"))?;
     for line in text.lines() {
@@ -203,6 +203,53 @@ fn snapshot() -> HashMap<u32, ProcStat> {
         }
     }
     processes
+}
+
+pub fn process_gone(pid: u32, created: f64) -> bool {
+    match read_stat(pid) {
+        Ok(None) => true,
+        Ok(Some(stat)) if matches!(stat.state, 'Z' | 'X' | 'x') => true,
+        Ok(Some(stat)) => boot_time().is_ok_and(|boot| {
+            let hz = clock_ticks();
+            (boot + stat.start_ticks as f64 / hz - created).abs() > 0.5 / hz
+        }),
+        Err(_) => false,
+    }
+}
+
+fn visit_tree(root: u32, mut visit: impl FnMut(u32)) {
+    let processes = snapshot();
+    let ids = super::tree(root, processes.iter().map(|(&pid, s)| (pid, s.ppid)));
+    for pid in ids.into_iter().rev() {
+        if let Some(original) = processes.get(&pid)
+            && let Ok(Some(now)) = read_stat(pid)
+            && original.start_ticks == now.start_ticks
+        {
+            visit(pid);
+        }
+    }
+}
+
+pub fn tree_rss(root: u32) -> u64 {
+    let mut total = 0u64;
+    let page = page_size();
+    visit_tree(root, |pid| {
+        if let Ok(Some(rss)) = rss_bytes(pid, page) {
+            total = total.saturating_add(rss);
+        }
+    });
+    total
+}
+
+/// Called only while the client owns the unreaped supervisor process.
+pub fn kill_descendants(root: u32) {
+    visit_tree(root, |pid| {
+        if pid != root && pid > 1 {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGKILL);
+            }
+        }
+    });
 }
 
 impl Managed {

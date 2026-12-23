@@ -5,6 +5,9 @@ mod platform;
 pub mod protocol;
 pub mod supervise;
 
+/// Client-side observations use the very same process identities as the worker.
+pub use platform::{host_available_bytes, kill_descendants, process_gone, tree_rss};
+
 use protocol::{Limits, TerminationReason};
 
 /// Inputs to one poll, supplied by the platform driver. A deadline is monotonic.

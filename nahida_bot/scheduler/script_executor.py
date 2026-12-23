@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from dataclasses import dataclass
 from time import monotonic
 
 from nahida_bot.core.exec_env import build_exec_env
-from nahida_bot.core.exec_runner import ExecOutcome, ExecRunner, classify_execution
+from nahida_bot.core.exec_runner import (
+    ExecAttempt,
+    ExecOutcome,
+    ExecRunner,
+    classify_execution,
+)
 from nahida_bot.scheduler.models import CronJob
 
 _OUTPUT_LIMIT_CHARS = 12000
@@ -34,10 +38,11 @@ class ScriptExecutionResult:
     queue_wait_seconds: float = 0.0
     execution_timeout_seconds: float | None = None
     cleanup_succeeded: bool | None = None
+    classification: ExecOutcome | None = None
 
     @property
     def outcome(self) -> ExecOutcome:
-        return classify_execution(
+        return self.classification or classify_execution(
             self.termination_reason,
             self.return_code,
             self.started,
@@ -61,6 +66,7 @@ async def execute_script(
     job: CronJob,
     *,
     exec_runner: ExecRunner | None = None,
+    attempt: ExecAttempt | None = None,
 ) -> ScriptExecutionResult:
     """Use the same application-owned runner and budget as the exec tool."""
     started_at = monotonic()
@@ -73,15 +79,8 @@ async def execute_script(
             env=build_exec_env(),
             owner=job.sender_account_key or job.session_key,
             service_class="background",
+            attempt=attempt,
         )
-    except asyncio.CancelledError as exc:
-        result = getattr(exc, "result", None)
-        setattr(
-            exc,
-            "script_started",
-            result is not None and result.started is not False,
-        )
-        raise
     except Exception as exc:
         return ScriptExecutionResult(
             command=job.script_command,
@@ -108,6 +107,7 @@ async def execute_script(
         error=result.error,
         started=result.started,
         cleanup_succeeded=result.cleanup_succeeded,
+        classification=result.outcome,
         queue_wait_seconds=result.queue_wait_seconds,
         execution_timeout_seconds=result.execution_timeout_seconds,
         truncated=result.truncated

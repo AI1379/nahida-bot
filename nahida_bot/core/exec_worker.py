@@ -134,6 +134,7 @@ def supervise(request: dict[str, Any], cancelled: threading.Event) -> dict[str, 
             if capture.error:
                 result["error"] = capture.error
                 result["cleanup_succeeded"] = False
+                result.pop("cleanup_watch", None)
                 if result["termination_reason"] == "completed":
                     result["termination_reason"] = "cleanup_failed"
     if (

@@ -22,5 +22,6 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_Console",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
 ] }

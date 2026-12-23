@@ -1,0 +1,19 @@
+[package]
+name = "nahida-exec-native"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "nahida_exec_native"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+nahida-exec-runner = { path = "../exec-runner" }
+pyo3 = { version = "0.27.2", features = ["abi3-py312"] }
+pyo3-async-runtimes = { version = "0.27", features = ["tokio-runtime"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread"] }

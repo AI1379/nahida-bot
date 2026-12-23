@@ -17,7 +17,15 @@ pub(crate) fn spawn(_request: &Request) -> Result<Spawned, String> {
     Err("RuntimeError: the Rust supervisor only supports Linux and Windows".to_string())
 }
 
-pub(crate) fn host_available_bytes() -> Result<u64, String> {
+pub fn process_gone(_: u32, _: f64) -> bool {
+    false
+}
+pub fn tree_rss(_: u32) -> u64 {
+    0
+}
+pub fn kill_descendants(_: u32) {}
+
+pub fn host_available_bytes() -> Result<u64, String> {
     Err("RuntimeError: the Rust supervisor only supports Linux and Windows".to_string())
 }
 

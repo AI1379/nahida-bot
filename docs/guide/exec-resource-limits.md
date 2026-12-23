@@ -1,7 +1,7 @@
 # 本地命令执行与资源保护
 
 `exec` 工具和 cron 外部脚本共用应用级 `ExecRunner`、并发预算和资源配置。
-每次执行启动一个独立 Python 监督进程，由它启动命令、持续排空输出、采样资源，
+每次执行启动一个独立的 Python 或 Rust 监督进程，由它启动命令、持续排空输出、采样资源，
 并在超时、取消、资源超限及正常退出后回收任务。无需 Docker、systemd 或 cgroup。
 
 ## 配置
@@ -22,6 +22,7 @@ execution:
   max_queued_per_owner: 8
   default_timeout_seconds: 120
   max_timeout_seconds: 900
+  runner_backend: python
   supervisor_backend: python
   supervisor_path: ""
 ```
@@ -38,6 +39,7 @@ execution:
 | `queue_timeout_seconds` | 最长排队时间，受更早的父任务总 deadline 约束 |
 | `max_queued` / `max_queued_per_owner` | 全局和每发起账号的排队数量上限，默认 64 / 8 |
 | `default_timeout_seconds` / `max_timeout_seconds` | exec 工具默认和最大执行时长，默认 120 / 900 秒；Cron 脚本仍使用其作业的 script timeout |
+| `runner_backend` | `python`（默认）或 `rust`，选择应用内负责准入、队列、期限、通信与回收的执行器 |
 | `supervisor_backend` | `python`（默认）或 `rust`，选择每次执行启动的监督进程实现 |
 | `supervisor_path` | `rust` 时必填，指向目标平台的 `nahida-exec-supervisor` 可执行文件；启动时运行 `--self-check` |
 
@@ -90,6 +92,28 @@ Agent 仍通过正常的 cancelled done 路径保存部分轮次，未启动的�
 若希望按每个任务的最大值保守估算，将 `startup_memory_mb` 设为与 `memory_limit_mb` 相同。
 升级前默认的两个并发、512 MiB 宿主余量也可分别显式设置。新增字段在旧版本不被接受，回退旧版本时应移除。
 
+## 启用完整 Rust 执行链路
+
+在目标平台的构建环境准备 Rust 和 uv。下面的命令从仓库根目录构建配套的监督器与 PyO3 wheel，安装到当前项目虚拟环境，并验证导入。支持 Windows 和 Linux，基线为 CPython 3.12。
+
+```sh
+uv sync --locked --python 3.12 --dev --group telegram
+uv run --no-sync python scripts/build_exec_runtime.py --install
+```
+
+构建脚本未带 `--install` 时只生成文件。部署时可单独把 `runtime/target/wheels/` 中匹配目标平台的 wheel 安装到 Bot 虚拟环境，把 `runtime/target/release/nahida-exec-supervisor`（Windows 带 `.exe`）放到稳定路径。部署机无需 Rust 工具链。Linux 产物须符合目标机的 glibc 要求。
+
+```yaml
+execution:
+  runner_backend: rust
+  supervisor_backend: rust
+  supervisor_path: /opt/nahida/bin/nahida-exec-supervisor
+```
+
+两个开关互相独立。只改 `supervisor_backend` 会保留原 Python 队列。只改 `runner_backend` 时，Rust 会启动原 Python 监督器。工具与定时脚本共享同一执行池。扩展是可选的独立 wheel，精确同步依赖后应重新确认它已安装。可用 `uv run --no-sync python -I -c "import nahida_exec_native as m; print(m.API_VERSION)"` 检查，当前应输出 `1`。
+
+排空任务后重启应用。扩展缺失或不兼容时记录 `exec_runner.native_unavailable`，监督器自检失败时记录 `exec_runner.supervisor_unavailable`。两种情况都拒绝新命令，禁止自动换后端重跑。回退时先核对隔离名额和遗留脚本认领，将两项设回 `python` 并重启。旧版本不识别新增字段，回退应用版本前移除对应字段。
+
 ## 进程生命周期
 
 默认使用 Bot 的 Python 解释器作为监督进程，避免执行 venv 中缺少 psutil 导致监测失效。
@@ -141,9 +165,7 @@ exec 失败通过工具适配器返回结构化错误，标记为不可自动重
 释放 claim 并退避至多 30 秒后重新认领，保留原到期时间和迟到窗口，
 不增加失败次数、不回退 Agent，也不会让该 job 挡住其他到期任务。
 运行中失败仍按原脚本失败策略传递上下文，提醒不要原样重复超限命令。
-关闭取消不增加 Cron 失败次数。若取消时脚本尚未启动，只释放认领以便稍后重试；
-若脚本已经启动，副作用可能已发生，任务会停用并写入 `script_interrupted`
-等待人工核对，不会自动重新认领同一到期事件。输出字节缓存有上限，展示层继续使用已有字符截断。
+关闭取消不增加 Cron 失败次数。只有确认脚本尚未启动才可退避重领。已确认成功时优先提交成功，派发后取消且无法确认结果时停用任务并写入 `script_interrupted`。回退期间发生异常不会让脚本重新执行。启动时遗留的脚本认领停用并标记 `script_recovery_required`，包括崩溃前可能还在排队的任务。核对原到期事件、外部效果和残留进程后再决定是否恢复。输出字节缓存有上限，展示层继续使用已有字符截断。
 
 所有平台都使用采样式 RSS 保护，Windows Job 在这里用于生命周期管理，没有
 将与 RSS 不同的 committed-memory 配额混为同一个配置。RSS 合计会重复计算

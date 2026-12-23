@@ -126,11 +126,13 @@ fn filetime_to_unix(creation: windows_sys::Win32::Foundation::FILETIME) -> f64 {
 }
 
 fn process_identity(pid: u32) -> Option<f64> {
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle == 0 {
-        return None;
-    }
-    let owned = Owned::new(handle);
+    let owned = Owned::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
+    (owned.get() != 0)
+        .then(|| creation_time(owned.get()))
+        .flatten()
+}
+
+fn creation_time(handle: HANDLE) -> Option<f64> {
     let mut creation = windows_sys::Win32::Foundation::FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
@@ -138,15 +140,7 @@ fn process_identity(pid: u32) -> Option<f64> {
     let mut exit = creation;
     let mut kernel = creation;
     let mut user = creation;
-    let ok = unsafe {
-        GetProcessTimes(
-            owned.get(),
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        )
-    };
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
     if ok == 0 {
         return None;
     }
@@ -160,7 +154,82 @@ fn process_rss(handle: HANDLE) -> Option<u64> {
     (ok != 0).then_some(counters.WorkingSetSize as u64)
 }
 
-pub(crate) fn host_available_bytes() -> Result<u64, String> {
+pub fn process_gone(pid: u32, created: f64) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    let process =
+        Owned::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x00100000, 0, pid) });
+    if process.get() == 0 {
+        return unsafe { GetLastError() == ERROR_INVALID_PARAMETER };
+    }
+    (unsafe { WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0 })
+        || creation_time(process.get()).is_some_and(|t| (t - created).abs() > 0.000001)
+}
+
+fn visit_tree(root: u32, rights: u32, mut visit: impl FnMut(u32, HANDLE)) {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let snapshot = Owned::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
+    if snapshot.get() == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut pairs = Vec::new();
+    let mut ok = unsafe { Process32FirstW(snapshot.get(), &mut entry) };
+    while ok != 0 {
+        pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        ok = unsafe { Process32NextW(snapshot.get(), &mut entry) };
+    }
+    // A child of a previous owner of the PID must never count or be killed.
+    let parents: BTreeMap<_, _> = pairs.iter().copied().collect();
+    let mut live = BTreeMap::new();
+    let mut owned = Vec::new();
+    for pid in super::tree(root, pairs.into_iter()) {
+        let handle =
+            Owned::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | rights, 0, pid) });
+        if handle.get() == 0 {
+            continue;
+        }
+        let Some(created) = creation_time(handle.get()) else {
+            continue;
+        };
+        if pid == root
+            || parents
+                .get(&pid)
+                .and_then(|ppid| live.get(ppid))
+                .is_some_and(|t| *t <= created)
+        {
+            live.insert(pid, created);
+            owned.push((pid, handle));
+        }
+    }
+    for (pid, handle) in owned.iter().rev() {
+        visit(*pid, handle.get());
+    }
+}
+
+pub fn tree_rss(root: u32) -> u64 {
+    let mut total = 0u64;
+    visit_tree(root, 0, |_, handle| {
+        total = total.saturating_add(process_rss(handle).unwrap_or_default());
+    });
+    total
+}
+
+pub fn kill_descendants(root: u32) {
+    use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
+    visit_tree(root, PROCESS_TERMINATE, |pid, handle| {
+        if root != pid {
+            unsafe {
+                TerminateProcess(handle, 1);
+            }
+        }
+    });
+}
+
+pub fn host_available_bytes() -> Result<u64, String> {
     let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     memory.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     let ok = unsafe { GlobalMemoryStatusEx(&mut memory) };
@@ -442,6 +511,9 @@ impl Managed {
             any = true;
             if let Some(created) = process_identity(pid) {
                 watch.push((pid, created));
+            } else {
+                // A partial list cannot prove that the entire tree is gone.
+                return Ok((true, Vec::new()));
             }
         }
         Ok((any, watch))
@@ -450,13 +522,15 @@ impl Managed {
     fn current_watch(&self) -> Vec<(u32, f64)> {
         let mut watch = Vec::new();
         let mut seen = HashSet::new();
-        if let Ok(pids) = self.job_pids() {
-            for pid in pids {
-                if let Some(created) = process_identity(pid)
-                    && seen.insert(pid)
-                {
-                    watch.push((pid, created));
-                }
+        let (Some(root), Ok(pids)) = (self.root_created, self.job_pids()) else {
+            return Vec::new();
+        };
+        for pid in pids {
+            let Some(created) = process_identity(pid) else {
+                return Vec::new();
+            };
+            if seen.insert(pid) {
+                watch.push((pid, created));
             }
         }
         for (&pid, &created) in &self.known_descendants {
@@ -464,10 +538,8 @@ impl Managed {
                 watch.push((pid, created));
             }
         }
-        if let Some(created) = self.root_created
-            && seen.insert(self.pid)
-        {
-            watch.push((self.pid, created));
+        if seen.insert(self.pid) {
+            watch.push((self.pid, root));
         }
         watch
     }
@@ -513,11 +585,10 @@ impl Managed {
                     });
                 }
                 Err(error) => {
-                    let watch = self.current_watch();
                     self.close_handles();
                     return Err(CloseFailure {
                         message: error,
-                        watch,
+                        watch: Vec::new(),
                     });
                 }
             }

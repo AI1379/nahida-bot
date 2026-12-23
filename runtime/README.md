@@ -2,7 +2,7 @@
 
 本分支从 `v2@f978b4b` 起步。[架构草案](../docs/design/nahida-v3-architecture.md) 的历史基线是 `aae9db4`。两者相差一笔群聊跟进与时间片更新，所以调度测试同时覆盖原生群聊和整轮兼容模式。
 
-**当前可以运行 Python 服务和离线对照测试。** M1 的单次命令监督器已完成：Windows 使用 Job Object，Linux 使用独立进程组；`ExecutionConfig` 可以在 `python`（默认）与 `rust` 之间选择监督进程，启动时会运行 `--self-check`。PyO3、数据库迁移、默认后端切换和切流仍未启用。Desktop 的 Cargo 工程保持独立。
+**M2a 的 Rust ExecRunner 已接入可选运行路径。** `execution.runner_backend` 选择应用内执行池，`execution.supervisor_backend` 选择每条命令的监督进程。默认均为 Python。Rust 组合沿用现有 Python 启动入口、插件权限和 SQLite 主库，不新增服务或数据库迁移。Desktop 的 Cargo 工程保持独立。
 
 ## 先迁移模块，再交接主进程
 
@@ -16,7 +16,7 @@
 | M3 · 入口交接 | Rust 启动应用，内建模块承接原扩展接口 | 只切换启动与关闭方式。排空整个实例后能回到 M2a，避免重复启动渠道或 Cron |
 | M4–M7 | Rust 调用方直接调用同一核心 | M4 交接协调与授权，M5 交接插件目录和 SDK，M6 交接 Agent 循环，M7 可选交接主库写入权。每次验证旧持有者已退出 |
 
-Windows 上已在独立实验中验证扩展和嵌入两种方式能使用同一份 CPython 3.12.12 虚拟环境，加载 Echo、初始化内存数据库并启动 Python 子进程。实验范围见[架构草案](../docs/design/nahida-v3-architecture.md)第 4.1 节。正式的 M2a 扩展、Linux 嵌入、Tokio 与 asyncio 跨线程协作、完整启停及回退仍待验证。
+Windows 上已在独立实验中验证扩展和嵌入两种方式能使用同一份 CPython 3.12.12 虚拟环境，加载 Echo、初始化内存数据库并启动 Python 子进程。实验范围见[架构草案](../docs/design/nahida-v3-architecture.md)第 4.1 节。M2a 现通过独立 wheel 把 Tokio 任务接入 asyncio。Linux 嵌入、Rust 主入口的完整启停及回退留到 M2b 评估。
 
 ## 分支和迁移单位
 
@@ -26,7 +26,7 @@ Windows 上已在独立实验中验证扩展和嵌入两种方式能使用同一
 
 | 边界 | 共存期间 | 退出条件 |
 | --- | --- | --- |
-| 单次命令监督 | Python `ExecRunner` 负责队列、准入与隔离。单行 JSON 传递命令和结果，控制管道 EOF 表示父端失联 | 进程树保护长期需要独立进程。将来 Rust 调用方复用同一协议和类型，移除 Python 客户端 |
+| 单次命令监督 | M1 由 Python 负责准入。M2a 可由 Rust 执行器独占队列、准入、监督通信与隔离。控制管道 EOF 表示父端失联 | 进程树保护长期使用独立进程。扩展和将来的 Rust 入口复用同一执行核心 |
 | 应用内部绑定 | M2a 的扩展与 M3 的内建模块复用参数及错误转换。Rust 核心不依赖 PyO3 | 调用方迁入 Rust 后直接调用核心。最后一个 Python 调用方退出、回退包可独立运行且直接调用通过差分测试后，删除对应过渡绑定 |
 | Python SDK | 可信插件继续通过 SDK 调用，隔离宿主按需启用。M2b 以 Echo 和待办 CAS 为试验 | 保留 Python 插件时继续维护 SDK 绑定。无 Python 部署还要替换或停用依赖 Python 的 Provider、渠道、存储及启动工具，并验证整包 |
 | SQLite | Python 保持唯一主库写入者。跨语言调用传完整领域操作，不传裸 SQL 或跨回调事务 | M7 可选。完成数据副本验证、停写和回退演练后，一次交出全部主库写入权 |
@@ -45,6 +45,21 @@ Windows 上已在独立实验中验证扩展和嵌入两种方式能使用同一
 **Cron 的行为变化需要在回移前确认。** 确定未启动的资源拒绝沿用退避。已知的运行失败仍遵循 `script_then_agent`。配置拒绝、未知终态、监督器失联或清理未确认会停用该 job，并在 `last_error` 留下原因，供人工核对后再激活。关闭取消若发生在脚本已启动之后，也不会释放认领重跑，而是停用任务并写入 `script_interrupted`。这保留了 v2 的数据结构。跨重启效果对账、所有取消窗口和外部动作去重还需单独实现。
 
 **D1 应用内读隔离已补齐（2026-12-22）。** `DatabaseEngine` 的写锁记录持有任务；写事务期间其他任务的读取等待提交或回滚，持有写锁的任务仍能读到自己尚未提交的修改。普通对话写入、批量删除和清理路径也使用同一写事务边界，失败时回滚。
+
+## M2a 应用级执行器
+
+- [exec-runner](exec-runner/src/lib.rs) 不依赖 Python。每个应用持有一个池，按账号与服务类别排队，执行前检查主机预算与剩余期限。已派发操作的进程、回执和租约由 Rust 任务持有。
+- [python](python/src/lib.rs) 导出 `nahida_exec_native`。通过 PyO3 和 Tokio 提供可取消的任务句柄与 asyncio Future。适配层保留原生取消，先收回证据再退出等待。监督器失联时不切换后端。
+- [Cron](../nahida_bot/scheduler/fire.py) 使用显式执行快照，不在异常上附加字段。已确认成功的提交在业务超时之外收尾。未知结果与遗留脚本认领先停用核对，原计划和计数保留。包括可能刚刚入队的脚本。未持久化的进程隔离记录仍需在异常重启后核对。
+
+从项目根目录构建，要求 Windows 或 Linux、Rust、uv、CPython 3.12 和已有的项目虚拟环境。
+
+```sh
+uv run --no-sync python scripts/build_exec_runtime.py --install
+uv run --no-sync pytest tests/test_exec_native.py tests/test_exec_handoff.py tests/test_exec_supervisor_backend.py runtime/design/test_execution_state.py
+```
+
+去掉 `--install` 可只生成匹配平台的二进制与 wheel。启用和回退步骤见[执行配置指南](../docs/guide/exec-resource-limits.md)。[离线决策模型](design/test_execution_state.py) 的 240 组输入在调度策略层对照，原生回执另用共享协议夹具与实际进程验证。下方 M1 数据只衡量监督进程。
 
 ## M1 监督器验证
 
@@ -96,5 +111,4 @@ uv run --locked pytest runtime/exec-supervisor/tests/test_interop.py
 
 ## 下一步
 
-1. M2a 可先用 `ToolScope.narrow` 试验纯函数迁移，复用 A1 的 5,184 组策略验证等价性。Python 继续持有授权上下文和派发前复核。完成扩展安装、故障和回退测试后再评估下一模块。
-2. M2b 用同一 Rust 核心验证嵌入式入口，评审兼容性和实际收益后再决定是否进入 M3。
+结合[命令执行状态与 Cron 恢复](../docs/design/execution-state.md)观察恢复误停和隔离情况。M2b 用同一 Rust 核心验证嵌入式入口，评审兼容性和实际收益后再决定是否进入 M3。

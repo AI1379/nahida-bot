@@ -257,6 +257,7 @@ fn finish_captures(result: &mut Response, captures: &[OutputCapture]) {
         if !error.is_empty() {
             result.error = error;
             result.cleanup_succeeded = false;
+            result.cleanup_watch.clear();
             if result.termination_reason == TerminationReason::Completed {
                 result.termination_reason = TerminationReason::CleanupFailed;
             }
