@@ -42,3 +42,25 @@ jobs:
       - name: Round-trip a real Python supervisor exchange through Rust
         if: runner.os != 'macOS'
         run: uv run --locked pytest runtime/exec-supervisor/tests/test_interop.py -o addopts= -q --tb=short
+
+  m3-runtime:
+    name: M3 embedded runtime (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: uv sync --locked --python 3.12 --dev --group telegram
+      - name: Build M3 release, self-check, format, Clippy and unit tests (locked)
+        run: uv run --no-sync python scripts/build_m3_runtime.py --release --check
+      - name: Run real M3 end-to-end tests against the release binary
+        env:
+          NAHIDA_RUNTIME_PATH: ${{ github.workspace }}/runtime/nahida-runtime/target/release/nahida-runtime${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: uv run --no-sync pytest tests/test_m3_runtime.py tests/test_m3_launcher.py -o addopts= -q --tb=short

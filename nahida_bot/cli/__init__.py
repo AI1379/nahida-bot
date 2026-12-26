@@ -1,7 +1,10 @@
 """Command-line interface."""
 
 import asyncio
-from typing import Any
+import importlib
+import sys
+from pathlib import Path
+from typing import Annotated
 
 import structlog
 
@@ -20,7 +23,16 @@ from nahida_bot.core.config import (
     find_env_path,
     load_settings,
 )
-from nahida_bot.core.preflight import check_readiness
+from nahida_bot.core.instance_lock import (
+    InstanceAlreadyRunningError,
+    acquire_instance_lock,
+)
+from nahida_bot.core.runtime_launcher import (
+    launch_rust_runtime,
+    probe_runtime_binary,
+    resolve_runtime_binary,
+)
+from nahida_bot.core.startup_config import StartupOptions
 
 logger = structlog.get_logger(__name__)
 console = Console()
@@ -31,6 +43,32 @@ app.add_typer(config_app, name="config")
 app.add_typer(auth_app, name="auth")
 app.add_typer(webui_app, name="webui")
 app.add_typer(token_app, name="tokens")
+
+
+def _validate_runtime(value: str) -> str:
+    selected = value.strip().lower()
+    if selected not in {"python", "rust"}:
+        raise typer.BadParameter("expected 'python' or 'rust'")
+    return selected
+
+
+RuntimeOption = Annotated[
+    str,
+    typer.Option(
+        "--runtime",
+        envvar="NAHIDA_RUNTIME_BACKEND",
+        callback=_validate_runtime,
+        help="Process startup runtime: 'python' (default) or 'rust' (M3 nahida-runtime).",
+    ),
+]
+RuntimePathOption = Annotated[
+    str | None,
+    typer.Option(
+        "--runtime-path",
+        envvar="NAHIDA_RUNTIME_PATH",
+        help="Explicit path to the nahida-runtime binary.",
+    ),
+]
 
 
 @app.command()
@@ -78,77 +116,75 @@ def start(
         "--skip-preflight",
         help="Skip the pre-flight readiness checks before starting.",
     ),
+    runtime: RuntimeOption = "python",
+    runtime_path: RuntimePathOption = None,
 ) -> None:
     """Start the Nahida Bot application."""
-    resolved_yaml = find_config_yaml(config_yaml)
-    resolved_env = find_env_path(env_path)
-
-    overrides: dict[str, Any] = {"debug": debug}
-    if log_file is not None:
-        overrides["log_file"] = log_file
-    if log_file_level is not None:
-        overrides["log_file_level"] = log_file_level
-    if log_file_max_bytes is not None:
-        overrides["log_file_max_bytes"] = log_file_max_bytes
-    if log_file_backup_count is not None:
-        overrides["log_file_backup_count"] = log_file_backup_count
-    settings = load_settings(
-        config_yaml=resolved_yaml, env_path=resolved_env, **overrides
+    options = StartupOptions(
+        config_yaml=config_yaml,
+        env_path=env_path,
+        debug=debug,
+        log_file=log_file,
+        log_file_level=log_file_level,
+        log_file_max_bytes=log_file_max_bytes,
+        log_file_backup_count=log_file_backup_count,
+        skip_preflight=skip_preflight,
     )
 
-    console.print(
-        f"[bold cyan]Config:[/bold cyan] {resolved_yaml or '(defaults, no config.yaml found)'}"
-    )
-    console.print(
-        f"[bold cyan]Env:[/bold cyan]     {resolved_env or '(no .env found)'}"
-    )
-    console.print(f"[bold cyan]Starting {settings.app_name}...[/bold cyan]")
-    console.print(f"Debug mode: {debug}")
-    console.print(f"Log level: {settings.log_level}")
-    if settings.log_file:
-        console.print(
-            f"Log file: {settings.log_file} "
-            f"({settings.log_file_level or settings.log_level})"
-        )
-    console.print(f"Listening on {settings.host}:{settings.port}")
-
-    # Pre-flight readiness checks: warn loudly when the bot would come up but
-    # be unable to serve (no usable provider, unresolved tokens, ...).
-    if not skip_preflight:
-        from nahida_bot.db.repositories.sqlite_provider_credential_repo import (
-            stored_provider_ids,
-        )
-
-        report = check_readiness(
-            settings,
-            authenticated_provider_ids=stored_provider_ids(settings.db_path),
-        )
-        if report.issues:
-            console.print("[bold yellow]Pre-flight checks found issues:[/bold yellow]")
-            for issue in report.issues:
-                if issue.severity == "error":
-                    tag = "[bold red]ERROR[/bold red]"
-                else:
-                    tag = "[bold yellow]WARN [/bold yellow]"
-                console.print(f"  {tag} {issue.message}")
-                if issue.hint:
-                    console.print(f"         [dim]{issue.hint}[/dim]")
-            if report.errors:
-                console.print(
-                    "\n[bold red]Blocking errors detected. Aborting start.[/bold red]"
-                )
-                raise typer.Exit(1)
+    if runtime == "rust":
+        if sys.platform not in {"win32", "linux"}:
             console.print(
-                "\n[dim]Continuing because these are warnings. The bot may be "
-                "unable to respond until fixed.[/dim]"
+                f"[bold red]Rust startup runtime is not validated on {sys.platform}.[/bold red]"
             )
+            raise typer.Exit(1)
+        binary = resolve_runtime_binary(runtime_path)
+        if binary is None:
+            console.print(
+                "[bold red]nahida-runtime binary not found.[/bold red]\n"
+                "Build it with: uv run --no-sync python scripts/build_m3_runtime.py --release\n"
+                "Or pass --runtime-path /path/to/nahida-runtime (or fall back to --runtime python)."
+            )
+            raise typer.Exit(1)
 
-    app_instance = Application(settings=settings, config_yaml_path=resolved_yaml)
+        try:
+            rc = launch_rust_runtime(binary, options.rust_args())
+        except OSError as exc:
+            console.print(f"Failed to launch nahida-runtime: {exc}", markup=False)
+            raise typer.Exit(1) from exc
+        if rc != 0:
+            raise typer.Exit(rc)
+        return
 
+    prepared = options.prepare(console)
+    if prepared is None:
+        raise typer.Exit(1)
+    settings, resolved_yaml = prepared
     try:
-        asyncio.run(app_instance.run())
-    except KeyboardInterrupt:
-        console.print("[bold yellow]Shutdown complete[/bold yellow]")
+        instance_lock = acquire_instance_lock(settings.db_path, host_mode="python")
+    except InstanceAlreadyRunningError as exc:
+        console.print(f"[bold red]{exc}[/bold red]")
+        raise typer.Exit(3) from exc
+
+    with instance_lock:
+        app_instance = Application(settings=settings, config_yaml_path=resolved_yaml)
+        try:
+            asyncio.run(app_instance.run())
+        except KeyboardInterrupt:
+            console.print("[bold yellow]Shutdown complete[/bold yellow]")
+
+
+def _python_runner_check(required: bool) -> tuple[str, str, str]:
+    """Only the Python host needs the extension installed as a wheel."""
+    name = "nahida_exec_native"
+    severity = "fail" if required else "warn"
+    try:
+        native_mod = importlib.import_module(name)
+    except (ImportError, OSError) as exc:
+        return name, severity, f"Python extension unavailable: {exc}"
+    api_ver = getattr(native_mod, "API_VERSION", None)
+    if api_ver != 1:
+        return name, severity, f"unexpected API_VERSION={api_ver}"
+    return name, "pass", f"API v{api_ver} ({native_mod.__file__})"
 
 
 @app.command()
@@ -165,11 +201,11 @@ def doctor(
         "--env",
         help="Path to .env file (default: ./.env)",
     ),
+    runtime: RuntimeOption = "python",
+    runtime_path: RuntimePathOption = None,
 ) -> None:
     """Run diagnostic checks against the current environment and config."""
     import shutil
-    import sys
-    from pathlib import Path
 
     from nahida_bot.core.config_validation import validate_settings
     from nahida_bot.core.preflight import check_readiness
@@ -280,6 +316,23 @@ def doctor(
             else "run `pnpm webui:build` to enable the WebUI",
         )
     )
+
+    if runtime == "python":
+        rows.append(
+            _python_runner_check(
+                required=settings is not None
+                and settings.execution.runner_backend == "rust"
+            )
+        )
+
+    runtime_bin = resolve_runtime_binary(runtime_path)
+    unavailable = "fail" if runtime == "rust" else "warn"
+    if runtime_bin is None:
+        detail = "not found; set --runtime-path or build with scripts/build_m3_runtime.py --release"
+        rows.append(("nahida-runtime (M3)", unavailable, detail))
+    else:
+        ok, detail, _ = probe_runtime_binary(runtime_bin)
+        rows.append(("nahida-runtime (M3)", "pass" if ok else unavailable, detail))
 
     table = Table(title="Diagnostic Report")
     table.add_column("Check", style="cyan")

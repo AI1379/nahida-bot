@@ -1,6 +1,6 @@
 [workspace]
-members = ["exec-supervisor", "exec-runner", "python"]
-exclude = ["embed-probe"]
+members = ["exec-supervisor", "exec-runner", "py-exec-bridge", "python"]
+exclude = ["embed-probe", "nahida-runtime"]
 resolver = "3"
 
 [workspace.package]

@@ -1,6 +1,7 @@
 """Explicit two-toolchain check. Never replay a live bot request."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -61,7 +62,9 @@ async def test_real_rust_supervisor_binary_roundtrip(tmp_path):
         if sys.platform == "win32"
         else "nahida-exec-supervisor"
     )
-    binary = Path(__file__).resolve().parents[2] / "target" / "debug" / name
+    default_target = Path(__file__).resolve().parents[2] / "target"
+    target = Path(os.environ.get("CARGO_TARGET_DIR", default_target))
+    binary = target.absolute() / "debug" / name
     if not binary.is_file():
         pytest.skip(
             "build the supervisor first: cargo build --manifest-path runtime/Cargo.toml"

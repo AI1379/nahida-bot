@@ -169,10 +169,9 @@ dependencies = [
 name = "nahida-exec-native"
 version = "0.1.0"
 dependencies = [
- "nahida-exec-runner",
+ "nahida-py-exec-bridge",
  "pyo3",
  "pyo3-async-runtimes",
- "serde_json",
  "tokio",
 ]
 
@@ -194,6 +193,16 @@ dependencies = [
  "serde",
  "serde_json",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "nahida-py-exec-bridge"
+version = "0.1.0"
+dependencies = [
+ "nahida-exec-runner",
+ "pyo3",
+ "pyo3-async-runtimes",
+ "serde_json",
 ]
 
 [[package]]

@@ -83,7 +83,9 @@ def rust_supervisor() -> str:
         if sys.platform == "win32"
         else "nahida-exec-supervisor"
     )
-    binary = runtime / "target" / "debug" / name
+    # Windows and WSL can share a checkout, but not the Cargo target directory.
+    target = Path(os.environ.get("CARGO_TARGET_DIR", runtime / "target"))
+    binary = target.absolute() / "debug" / name
     assert binary.is_file()
     return str(binary)
 

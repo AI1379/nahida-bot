@@ -2,7 +2,7 @@
 
 本分支从 `v2@f978b4b` 起步。[架构草案](../docs/design/nahida-v3-architecture.md) 的历史基线是 `aae9db4`。两者相差一笔群聊跟进与时间片更新，所以调度测试同时覆盖原生群聊和整轮兼容模式。
 
-**M2a 的 Rust ExecRunner 已接入可选运行路径。** `execution.runner_backend` 选择应用内执行池，`execution.supervisor_backend` 选择每条命令的监督进程。默认均为 Python。Rust 组合沿用现有 Python 启动入口、插件权限和 SQLite 主库，不新增服务或数据库迁移。Desktop 的 Cargo 工程保持独立。
+**M3 已提供可选的 Rust 启动入口，默认仍为 Python。** `--runtime` 选择进程入口，`execution.runner_backend` 选择应用内执行池，`execution.supervisor_backend` 选择每条命令的监督进程。三项独立，切换入口不会自动切换执行后端。插件、权限和 SQLite 主库仍由 Python 管理，不新增服务或数据库迁移。Desktop 的 Cargo 工程保持独立。
 
 ## 先迁移模块，再交接主进程
 
@@ -16,7 +16,7 @@
 | M3 · 入口交接 | Rust 启动应用，内建模块承接原扩展接口 | 只切换启动与关闭方式。排空整个实例后能回到 M2a，避免重复启动渠道或 Cron |
 | M4–M7 | Rust 调用方直接调用同一核心 | M4 交接协调与授权，M5 交接插件目录和 SDK，M6 交接 Agent 循环，M7 可选交接主库写入权。每次验证旧持有者已退出 |
 
-Windows 上已在独立实验中验证扩展和嵌入两种方式能使用同一份 CPython 3.12.12 虚拟环境，加载 Echo、初始化内存数据库并启动 Python 子进程。实验范围见[架构草案](../docs/design/nahida-v3-architecture.md)第 4.1 节。M2a 现通过独立 wheel 把 Tokio 任务接入 asyncio。Linux 嵌入、Rust 主入口的完整启停及回退留到 M2b 评估。
+M2a 通过独立 wheel 把 Tokio 任务接入 asyncio。M2b 的隔离试验与 M3 正式入口的测试结果分开记录，不能用试验程序的成功代替对实际启动程序的验证。
 
 ## 分支和迁移单位
 
@@ -136,6 +136,44 @@ uv run --no-sync python scripts/run_m2b_embed_probe.py --release
 2. **Windows MSVC 主线程默认 1 MiB 栈偏小**：Rust 二进制在 MSVC 下默认主线程栈仅 1 MiB（`python.exe` 为 2 MiB，Linux 为 8 MiB），在主线程承载 `asyncio` + Pydantic v2 深调用栈时容易触顶；需在 `build.rs` 显式链接更大的栈（如 `/STACK:8388608`）。
 3. **Linux 动态链接 `libpython3.12.so.1.0`**：配合 `uv` 托管解释器时，二进制默认 `ldd` 找不到非系统路径下的 `libpython3.12.so.1.0`。M3 在 Linux（含 systemd 服务）部署时必须显式提供 `LD_LIBRARY_PATH`（或链接 `RPATH`）与 `PYTHONHOME`，并和 `.venv` 解释器小版本锁定一致。
 
-## 下一步
+## M3 Rust 启动入口（`nahida-runtime`）
 
-M2b 的全部 7 组场景（含完整 `Application` 启停、重启、部分失败清理与信号归属）在 Windows 与 WSL2 Arch Linux 均已通过，**满足进入 M3 的前提**。M3 可直接基于本次验证过的 `append_to_inittab!` + 主线程 `asyncio` + Tokio 信号托管架构落地正式 Rust 启动入口 `nahida-runtime`，同时保留原 Python CLI 作为回退路径。
+[Rust 宿主](nahida-runtime/Cargo.toml) 使用独立 Cargo 工程，避免与 M2a `abi3-py312` 扩展的特性冲突。两者复用[执行绑定](py-exec-bridge/src/lib.rs)，但每个进程只加载一个 `nahida_exec_native`。M3 使用内建模块，不需要磁盘 wheel。Python 入口若选用 Rust 执行池，仍需 M2a wheel。
+
+### 构建和离线验证
+
+从仓库根目录使用 CPython 3.12 项目环境。`--check` 在锁定构建和自检后，对独立工程执行 fmt、Clippy 和单测。需要配套 M1 程序时加 `--with-supervisor`。以下命令不启动生产实例：
+
+```sh
+uv run --no-sync python scripts/build_m3_runtime.py --release --check
+uv run --no-sync pytest tests/test_m3_runtime.py tests/test_m3_launcher.py -o addopts= -q -ra
+uv run --no-sync nahida-bot doctor --runtime rust --config-yaml ./config.yaml
+```
+
+默认产物在 `runtime/nahida-runtime/target/release/`。Windows 与 WSL 共用源码时，给 Linux 单独设置 `UV_PROJECT_ENVIRONMENT` 和 `CARGO_TARGET_DIR`。`start` 与 `doctor` 都接受 `--runtime python|rust`、`--runtime-path`，也可设置 `NAHIDA_RUNTIME_BACKEND`、`NAHIDA_RUNTIME_PATH`。显式路径无效时不会另找可执行文件。[专项 CI](../.github/workflows/local-execution.yml) 在 Windows 和 Ubuntu 指定 release 路径，缺少程序会让测试失败，而不是跳过。
+
+`doctor --runtime rust` 调用隔离的 `--self-check`，核对嵌入解释器、子进程解释器版本、内建模块来源、接口版本和 `sqlite_vec`。`doctor --runtime python` 根据执行池配置检查回退环境里的 wheel。两者都使用同一份应用配置；对未选中的 Rust 宿主只给警告。
+
+### 启停与回退
+
+1. 先排空旧实例，确认旧进程、端口、渠道和 Cron 认领均已交接，再运行 `nahida-bot start --runtime rust --config-yaml <配置>`。两个入口使用同一份[配置及预检](../nahida_bot/core/startup_config.py)。Linux CLI 通过 `execve` 保留自身 PID；systemd 如需直接跟踪该 PID，使用虚拟环境的 `bin/nahida-bot` 而非外层 `uv run`。若直接启动 Rust 二进制，须另外配置匹配的解释器、动态库和包路径，见上方 M2b 注意事项。
+2. 两个新入口都在启动消费者前独占 `<db_path>.instance.lock`，冲突退出码为 `3`，不要删除锁文件来绕过检查。旧版没有该锁，升级时仍须停旧进程。健康检查须同时满足 HTTP 200、`status=ok`、`started=true`；端口刚开放时可能仍为 `degraded`。
+3. Tokio 在 CPython 初始化前接管信号，避免 Linux `SIGINT` 同时触发 Python `KeyboardInterrupt`。运行中首次 `SIGINT` 排空、第二次或 `SIGTERM` 中止；若在启动中收到信号，先等初始化协程取消再清理。默认停机总预算 75 秒，不因重复信号延期。超时退出码为 `1`，Rust 端锁由系统在进程退出时释放。**强制退出后仍须核对外部进程和未决动作，不能直接重派任务。**
+4. 回退时完整停止 Rust 实例，确认无残留后用配套环境执行 `nahida-bot doctor --runtime python`，通过后用原配置 `nahida-bot start --runtime python`。若使用 M2a wheel，避免自动同步清掉它；不依赖程序异常后自动切换后端。
+
+### 本地验证（2026-12-26）
+
+使用临时 SQLite 和回环端口验证冷启动、同库互斥、进程硬杀后重启、启动中断、超时退出和部分启动失败。Linux 另测 CLI 保持 PID、单独向该 PID 发 SIGTERM，以及同库同端口切回 Python。M2a 扩展在两端使用独立虚拟环境重新构建和安装，回归覆盖执行器、命令监督、Cron、会话、事务、授权与 CLI。
+
+| 本地环境 | Rust 宿主单测 | M3 专项 pytest | 安装 M2a wheel 后的兼容回归 |
+| --- | ---: | ---: | ---: |
+| Windows · Rust 1.93.1 · CPython 3.12.12 | 6 通过 | 24 通过、2 跳过 | 242 通过、4 跳过 |
+| WSL2 Arch Linux · Rust 1.99.0 · CPython 3.12.14 | 6 通过 | 26 通过 | 246 通过 |
+
+Windows 跳过的是 POSIX SIGTERM、Linux `execve` 和 4 个 Linux 管道用例。Linux 在安装 wheel 后另复跑内建模块自检和 CLI 切回测试，两项均通过。两端 release 自检、fmt 与 Clippy 通过。
+
+### Ubuntu 隔离演练（2026-12-26）
+
+使用本地 WSL2 构建的 Linux x86_64 release，在 Ubuntu 24.04、glibc 2.39、CPython 3.12.3 上通过临时 systemd 用户服务实测。直接启动 Rust、CLI 转交 Rust、切回 Python 三轮复用同一临时数据库和端口，分别在 0.181、0.227 和 0.592 秒退出。三轮均由 Rust 执行池与监督器执行一条固定测试命令并确认清理，插件状态一致，数据库 `quick_check` 通过。未连接真实渠道，这些数字不是生产负载下的停机保证。
+
+部署时让 systemd 直接跟踪 Rust 主进程，保留原有的虚拟环境、插件路径和服务环境。`TimeoutStopSec` 必须大于宿主停机预算，例如外层 90 秒、内层 75 秒；原有的 20 秒上限不能与默认 75 秒预算搭配。切换前按架构设计第 10.3 节单独备份和验收。M4 会话协调与授权不在本次改动内。
