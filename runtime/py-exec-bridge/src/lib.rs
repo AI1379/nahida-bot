@@ -97,10 +97,22 @@ impl ExecRunner {
     }
 }
 
+/// The shared runtime used by this host, not process-wide OS thread counts.
+#[pyfunction]
+fn runtime_metrics() -> (usize, usize, usize) {
+    let metrics = get_runtime().metrics();
+    (
+        metrics.num_alive_tasks(),
+        metrics.global_queue_depth(),
+        metrics.num_workers(),
+    )
+}
+
 /// Populate the `nahida_exec_native` Python module for either M2a wheel or M3 built-in.
 pub fn register_exec_native_module(module: &Bound<'_, PyModule>, embedded: bool) -> PyResult<()> {
     module.add("API_VERSION", API_VERSION)?;
     module.add("BUILTIN_EMBEDDED", embedded)?;
+    module.add_function(wrap_pyfunction!(runtime_metrics, module)?)?;
     module.add_class::<ExecRunner>()?;
     Ok(())
 }

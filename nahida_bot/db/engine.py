@@ -6,9 +6,12 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import aiosqlite
+
+from nahida_bot.core.performance.events import observe
 
 
 class DatabaseWriteLock:
@@ -19,8 +22,10 @@ class DatabaseWriteLock:
         self._writer: asyncio.Task[Any] | None = None
         self._readers = 0
         self._waiting_writers = 0
+        self._held_since: float | None = None
 
     async def acquire(self) -> bool:
+        requested = perf_counter()
         task = asyncio.current_task()
         async with self._condition:
             self._waiting_writers += 1
@@ -34,19 +39,24 @@ class DatabaseWriteLock:
                 raise
             self._waiting_writers -= 1
             self._writer = task
+            self._held_since = perf_counter()
+        observe("db_wait_ms", (self._held_since - requested) * 1000)
         return True
 
-    async def release(self) -> None:
+    async def release(self, *, failed: bool = False) -> None:
         async with self._condition:
+            started, self._held_since = self._held_since, None
             self._writer = None
             self._condition.notify_all()
+        if started is not None:
+            observe("db_write_ms", (perf_counter() - started) * 1000, failed=failed)
 
     async def __aenter__(self) -> "DatabaseWriteLock":
         await self.acquire()
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        await self.release()
+        await self.release(failed=bool(exc and exc[0] is not None))
 
     def locked(self) -> bool:
         return self._writer is not None

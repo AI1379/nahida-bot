@@ -9,11 +9,13 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from nahida_bot.agent.group_reply import UPDATE_WORK, work_selector
+from nahida_bot.core.performance.events import trace_scope
 from nahida_bot.core.task_runtime import deadline_scope
 from nahida_bot.core.task_runtime.attention import Choice
 from nahida_bot.core.task_runtime.slices import (
@@ -405,33 +407,78 @@ class AgentLoop:
             group_reply_first=group_reply_first,
             work=work,
         )
-        runtime = await self._start_loop_runtime(request)
-        driver = (
-            SliceDriver(f"work:{work.key}", lambda: self._advance(runtime))
-            if work
-            else None
-        )
+        trace = self.metrics.new_trace() if self.metrics else None
+        runtime = None
+        driver = None
+        cancelled = False
+
+        # Never hold a ContextVar token across yield: the caller may resume
+        # or close the stream in another task. SliceDriver tasks inherit the
+        # scope at creation, including their resubmission callbacks.
+        def scope() -> AbstractContextManager[None]:
+            return trace_scope(trace.trace_id) if trace else nullcontext()
+
         try:
-            terminal = False
-            while not terminal:
-                events, terminal = (
-                    await driver.receive() if driver else await self._advance(runtime)
-                )
-                for event in events:
-                    yield event
-        except _StopRequested:
-            yield await self._stop_during_provider_event(runtime)
-        except ProviderError as exc:
-            yield await self._provider_error_event(runtime, exc)
+            with scope():
+                runtime = await self._start_loop_runtime(request, trace)
+                if work:
+                    driver = SliceDriver(
+                        f"work:{work.key}", partial(self._advance, runtime)
+                    )
+            try:
+                terminal = False
+                while not terminal:
+                    with scope():
+                        events, terminal = (
+                            await driver.receive()
+                            if driver
+                            else await self._advance(runtime)
+                        )
+                    for event in events:
+                        yield event
+            except _StopRequested:
+                with scope():
+                    event = await self._stop_during_provider_event(runtime)
+                yield event
+            except ProviderError as exc:
+                with scope():
+                    event = await self._provider_error_event(runtime, exc)
+                yield event
+        except (asyncio.CancelledError, GeneratorExit):
+            cancelled = True
+            raise
         finally:
-            # Guarantee the ledger run is finalized even if an unexpected
-            # exception escapes the known exit paths. A no-op when an exit
-            # path already recorded a terminal event.
+            with scope():
+                await self._close_loop_runtime(
+                    runtime, driver, trace, cancelled=cancelled
+                )
+
+    async def _close_loop_runtime(
+        self,
+        runtime: _LoopRuntime | None,
+        driver: SliceDriver[LoopEvent] | None,
+        trace: Trace | None,
+        *,
+        cancelled: bool,
+    ) -> None:
+        """Drain an interrupted provider/tool before closing its trace."""
+        try:
             if driver:
                 await driver.close()
+        finally:
+            # Normal terminal outcomes are already frozen before yield. Startup
+            # failures can leave a trace even before a runtime exists.
+            if trace is not None and trace.terminal_outcome is None:
+                self._record_terminal_outcome(
+                    trace=trace,
+                    step=runtime.step if runtime else 0,
+                    terminal_state="cancelled" if cancelled else "failed",
+                    reason="cancelled" if cancelled else "unhandled",
+                )
+        if runtime is not None:
             runtime.phase = Phase.FINISHED
-            if request.work:
-                request.work.phase = Phase.FINISHED
+            if runtime.request.work:
+                runtime.request.work.phase = Phase.FINISHED
             runtime.outputs.clear()
             await runtime.recorder.ensure_finalized()
 
@@ -949,13 +996,14 @@ class AgentLoop:
             ),
         )
 
-    async def _start_loop_runtime(self, request: _LoopRequest) -> _LoopRuntime:
+    async def _start_loop_runtime(
+        self, request: _LoopRequest, trace: Trace | None
+    ) -> _LoopRuntime:
         """Resolve run-scoped dependencies, start the ledger, and seed messages."""
         active_provider = request.provider or self.provider
         active_builder = (request.context_builder or self.context_builder).for_run(
             active_provider, request.tools
         )
-        trace = self.metrics.new_trace() if self.metrics else None
         provider_default_model = getattr(active_provider, "model", "")
         effective_system_prompt = self._system_prompt_with_tool_guidance(
             request.system_prompt,
@@ -1373,7 +1421,7 @@ class AgentLoop:
         attempts = 0
         while True:
             attempts += 1
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             try:
                 effective_model = model or getattr(active_provider, "model", "")
                 request_id = str(uuid4())
@@ -1410,7 +1458,7 @@ class AgentLoop:
                     effective_model=effective_model,
                     step=step,
                     attempt=attempts,
-                    latency_seconds=round(time.monotonic() - t0, 3),
+                    latency_seconds=round(time.perf_counter() - t0, 3),
                     finish_reason=response.finish_reason or "",
                     tool_call_count=len(response.tool_calls),
                     content_chars=len(response.content or ""),
@@ -1442,7 +1490,7 @@ class AgentLoop:
                 )
                 if trace is not None and self.metrics is not None:
                     self.metrics.record_provider_call(
-                        trace, step=step, latency_seconds=time.monotonic() - t0
+                        trace, step=step, latency_seconds=time.perf_counter() - t0
                     )
                 return response
             except ProviderError as exc:
@@ -1450,7 +1498,7 @@ class AgentLoop:
                     self.metrics.record_provider_call(
                         trace,
                         step=step,
-                        latency_seconds=time.monotonic() - t0,
+                        latency_seconds=time.perf_counter() - t0,
                         error_code=exc.code,
                         retryable=exc.retryable,
                     )
@@ -1465,7 +1513,7 @@ class AgentLoop:
                     step=step,
                     attempt=attempts,
                     max_attempts=self.config.retry_attempts + 1,
-                    latency_seconds=round(time.monotonic() - t0, 3),
+                    latency_seconds=round(time.perf_counter() - t0, 3),
                     error_code=exc.code,
                     error=str(exc),
                     retryable=exc.retryable,
@@ -1497,6 +1545,13 @@ class AgentLoop:
                     await asyncio.sleep(self.config.retry_backoff_seconds)
                 if work and not await work.acquire():
                     raise _StopRequested
+            except (Exception, asyncio.CancelledError):
+                # A stop, task cancellation or non-ProviderError bypasses the
+                # normal records. Exceptions inside the retry handler do not
+                # enter this clause, so a failed attempt is never counted twice.
+                if trace is not None:
+                    trace.observe("provider_ms", time.perf_counter() - t0, failed=True)
+                raise
 
     async def _call_chat_interruptible(
         self,
@@ -2020,7 +2075,7 @@ class AgentLoop:
             tool_call, self.config.tool_timeout_seconds
         )
         for attempt in range(1, max_attempts + 1):
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             logger.debug(
                 "agent_loop.tool_call_start",
                 trace_id=trace.trace_id if trace else "",
@@ -2042,6 +2097,10 @@ class AgentLoop:
                     revision=revision,
                 )
                 result = self._coerce_tool_result(raw_result)
+            except asyncio.CancelledError:
+                if trace is not None:
+                    trace.observe("tool_ms", time.perf_counter() - t0, failed=True)
+                raise
             except TimeoutError:
                 result = ToolExecutionResult.error(
                     code="tool_timeout",
@@ -2079,7 +2138,7 @@ class AgentLoop:
                     trace,
                     step=step,
                     tool_name=tool_call.name,
-                    latency_seconds=time.monotonic() - t0,
+                    latency_seconds=time.perf_counter() - t0,
                     success=not result.is_error,
                     error_code=result.error_code,
                     retryable=result.retryable,
@@ -2107,7 +2166,7 @@ class AgentLoop:
                 success=not result.is_error,
                 error_code=result.error_code or "",
                 retryable=result.retryable,
-                latency_seconds=round(time.monotonic() - t0, 3),
+                latency_seconds=round(time.perf_counter() - t0, 3),
                 result_summary=self._tool_result_summary(result),
             )
             return result, attempt, phase

@@ -44,6 +44,7 @@ from nahida_bot.core.message_batch import (
 )
 from nahida_bot.core.message_context import context_from_inbound
 from nahida_bot.core.outbound import send_channel_message
+from nahida_bot.core.performance.events import observe
 from nahida_bot.core.response_policy import is_failed_response, should_notify_error
 from nahida_bot.core.runtime_settings import runtime_settings_from_meta
 from nahida_bot.core.sentinel import normalize_reply_text
@@ -116,6 +117,7 @@ class _AgentDispatchRequest:
     group_attention: AttentionFrame | None = None
     attention_episode_id: str = ""
     inbound_batch: tuple[InboundMessage, ...] = ()
+    received_tick: float | None = None
 
 
 @dataclass(slots=True)
@@ -127,6 +129,13 @@ class _AgentDeliveryState:
     crashed: bool = False
     done_error: str = ""
     terminal_state: str = ""
+    first_ack: bool = False
+
+    def record_reply(self, request: _AgentDispatchRequest, ack: str | None) -> None:
+        if self.first_ack or not ack or request.received_tick is None:
+            return
+        self.first_ack = True
+        observe("first_reply_ms", (time.perf_counter() - request.received_tick) * 1000)
 
 
 @dataclass(slots=True, frozen=True)
@@ -144,6 +153,7 @@ class PendingMessage:
     parse_commands: bool = True
     batchable: bool = True
     queued_at: float = field(default_factory=time.monotonic)
+    received_tick: float | None = None
 
 
 class MessageRouter:
@@ -711,6 +721,7 @@ class MessageRouter:
         self, event: MessageReceived, ctx: EventContext
     ) -> None:
         """Core dispatch logic: command first, then agent."""
+        received_tick = time.perf_counter()
         inbound: InboundMessage = event.payload.message
         address = _address_from_inbound(inbound)
         session_id = self.get_active_session_id(address)
@@ -763,6 +774,7 @@ class MessageRouter:
                 workspace_id,
                 source_tag=source_tag,
                 reply_to_override=reply_to_override,
+                received_tick=received_tick if source_tag == "user_input" else None,
             )
         finally:
             current_session.reset(token)
@@ -1119,6 +1131,7 @@ class MessageRouter:
         attention_episode_id: str = "",
         parse_commands: bool = True,
         pending_batch: tuple[PendingMessage, ...] = (),
+        received_tick: float | None = None,
     ) -> None:
         """Command matching + agent execution (called within session context)."""
         logger.debug(
@@ -1297,6 +1310,7 @@ class MessageRouter:
                     session_context=current_session.get(),
                     parse_commands=parse_commands,
                     batchable=parse_commands and not match.matched,
+                    received_tick=received_tick,
                 )
             )
             logger.debug(
@@ -1351,6 +1365,7 @@ class MessageRouter:
                     reply_to_override=reply_to_override,
                     group_attention=group_attention,
                     attention_episode_id=attention_episode_id,
+                    received_tick=received_tick,
                     inbound_batch=(
                         tuple(p.inbound for p in pending_batch)
                         if len(pending_batch) > 1
@@ -1550,13 +1565,14 @@ class MessageRouter:
         if send_text is None:
             return
         if send_text and send_text != state.last_sent:
-            await self._send_response(
+            ack = await self._send_response(
                 request.inbound,
                 request.session_id,
                 send_text,
                 reasoning=reasoning,
                 reply_to_override=request.reply_to_override,
             )
+            state.record_reply(request, ack)
             state.last_sent = send_text
         elif reasoning and not send_text:
             await self._send_response(
@@ -1605,13 +1621,15 @@ class MessageRouter:
         if final is None or not final or final == state.last_sent:
             return
         reasoning = self._prepare_reasoning(event.reasoning, reasoning_display)
-        await self._send_response(
+        ack = await self._send_response(
             request.inbound,
             request.session_id,
             final,
             reasoning=reasoning,
             reply_to_override=request.reply_to_override,
         )
+        if not is_failed_response(state.terminal_state, event.error):
+            state.record_reply(request, ack)
 
     async def _should_notify_error(self, request: _AgentDispatchRequest) -> bool:
         return await should_notify_error(
@@ -1764,6 +1782,7 @@ class MessageRouter:
                     attention_episode_id=pending.attention_episode_id,
                     parse_commands=pending.parse_commands,
                     pending_batch=batch,
+                    received_tick=pending.received_tick,
                 )
             finally:
                 current_session.reset(token)

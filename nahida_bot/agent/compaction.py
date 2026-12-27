@@ -14,6 +14,7 @@ import structlog
 from nahida_bot.agent.context import ContextBuilder, ContextMessage
 from nahida_bot.agent.providers.base import current_provider_request_context
 from nahida_bot.agent.tool_output import READ_OUTPUT
+from nahida_bot.core.performance.events import timed
 from nahida_bot.core.task_runtime.deadlines import remaining_seconds
 
 if TYPE_CHECKING:
@@ -218,9 +219,13 @@ class ModelCompactor:
                 ) as granted:
                     if not granted:
                         return None
-                    response = await provider.chat(
-                        messages=prompt, tools=[], timeout_seconds=timeout, model=model
-                    )
+                    with timed("provider_ms"):
+                        response = await provider.chat(
+                            messages=prompt,
+                            tools=[],
+                            timeout_seconds=timeout,
+                            model=model,
+                        )
                 summary = (response.content or "").strip()
                 if not self._valid_response(response):
                     return self._failed("invalid_response")

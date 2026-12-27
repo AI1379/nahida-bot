@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref } from "vue";
+import { RouterLink } from "vue-router";
+import { Activity } from "lucide-vue-next";
 import { useStatus, useSystemRestart, useSystemShutdown } from "@/api/queries";
 import Card from "@/components/ui/Card.vue";
 import Badge from "@/components/ui/Badge.vue";
@@ -100,7 +102,13 @@ function handleShutdown() {
 
       <!-- Resources -->
       <section class="section">
-        <h2 class="section-title">Resources</h2>
+        <div class="section-head">
+          <h2 class="section-title">Resources</h2>
+          <RouterLink to="/performance" class="perf-link">
+            <Activity :size="13" />
+            <span>Performance &rarr;</span>
+          </RouterLink>
+        </div>
         <div class="grid grid-4">
           <Card>
             <div class="metric-label">CPU</div>
@@ -232,6 +240,11 @@ function handleShutdown() {
   color: var(--color-muted-foreground);
   margin: 0 0 0.5rem;
 }
+
+.section-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem; }
+.section-head .section-title { margin: 0; }
+.perf-link { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.75rem; font-weight: 500; color: var(--color-primary); text-decoration: none; padding: 0.125rem 0.375rem; border-radius: var(--radius-sm); }
+.perf-link:hover { background: color-mix(in srgb, var(--color-primary) 10%, transparent); }
 
 .grid {
   display: grid;

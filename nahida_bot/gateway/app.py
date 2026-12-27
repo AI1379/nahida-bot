@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
+from nahida_bot.core.performance.events import capture, observe
 from nahida_bot.gateway.auth import require_token
 from nahida_bot.gateway.errors import register_error_handlers
 from nahida_bot.gateway.services.webui_auth import WebUIAuthService
@@ -42,9 +43,19 @@ class _RequestLoggingMiddleware(BaseHTTPMiddleware):
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
-        start = time.monotonic()
-        response = await call_next(request)
-        elapsed_ms = round((time.monotonic() - start) * 1000)
+        start = time.perf_counter()
+        monitor = getattr(request.app.state.application, "performance", None)
+        # Never let opening the performance tab drive its own HTTP numbers.
+        with capture(monitor.sink if monitor is not None else None):
+            failed = True
+            try:
+                response = await call_next(request)
+                failed = response.status_code >= 400
+            finally:
+                duration = (time.perf_counter() - start) * 1000
+                if request.url.path.rstrip("/") != "/api/performance":
+                    observe("http_ms", duration, failed=failed)
+        elapsed_ms = round(duration)
 
         logger.info(
             "webapi.request",

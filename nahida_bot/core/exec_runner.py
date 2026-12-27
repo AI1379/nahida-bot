@@ -10,7 +10,7 @@ import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Any
 
 import psutil
@@ -28,6 +28,7 @@ from nahida_bot.core.exec_state import (
     ExecResult as ExecResult,
     classify_execution as classify_execution,
 )
+from nahida_bot.core.performance.events import observe
 from nahida_bot.core.task_runtime import (
     AdmissionError,
     ExecutionAdmission,
@@ -209,23 +210,51 @@ class ExecRunner:
     ) -> ExecResult:
         attempt = attempt or ExecAttempt()
         attempt.begin()
+        submitted = perf_counter()
         owner, service_class = self._submission_identity(owner, service_class)
-        if self._unavailable_error is not None:
-            result = ExecResult(
-                termination_reason="execution_unavailable",
-                error=self._unavailable_error,
-                started=False,
-            )
-        elif self._native is not None:
-            result = await self._native.run(
-                command, timeout, cwd, env, owner, service_class, attempt
-            )
-        else:
-            result = await self._python_run(
-                command, timeout, cwd, env, owner, service_class, attempt
-            )
+        try:
+            if self._unavailable_error is not None:
+                result = ExecResult(
+                    termination_reason="execution_unavailable",
+                    error=self._unavailable_error,
+                    started=False,
+                )
+            elif self._native is not None:
+                result = await self._native.run(
+                    command, timeout, cwd, env, owner, service_class, attempt
+                )
+            else:
+                result = await self._python_run(
+                    command, timeout, cwd, env, owner, service_class, attempt
+                )
+        except (Exception, asyncio.CancelledError) as exc:
+            # The native runner publishes its receipt before re-raising a
+            # cancellation. Python has only its local queue clock in that case.
+            if self._native is not None and isinstance(exc, asyncio.CancelledError):
+                receipt = attempt.snapshot().result
+                if receipt is not None:
+                    observe(
+                        "exec_queue_ms",
+                        receipt.queue_wait_seconds * 1000,
+                        failed=receipt.started is False,
+                    )
+            observe("exec_ms", (perf_counter() - submitted) * 1000, failed=True)
+            raise
         if attempt.snapshot().result is None:
             attempt.finish(result)
+        # End-to-end time includes admission. A command that exits nonzero
+        # after admission is an execution failure, not a queue failure.
+        elapsed_ms = (perf_counter() - submitted) * 1000
+        if (
+            self._unavailable_error is None
+            and result.termination_reason != "request_too_large"
+        ):
+            observe(
+                "exec_queue_ms",
+                result.queue_wait_seconds * 1000,
+                failed=result.outcome is ExecOutcome.DEFERRED,
+            )
+        observe("exec_ms", elapsed_ms, failed=not result.succeeded)
         logger.debug(
             "exec_runner.finished",
             backend=self.runner_backend,
@@ -262,6 +291,7 @@ class ExecRunner:
             )
         self._recover_finished_commands()
         queued_at = monotonic()
+        waited = None
         remaining = remaining_seconds()
         queue_budget = (
             min(self.queue_timeout_seconds, remaining)
@@ -284,6 +314,13 @@ class ExecRunner:
                     attempt=attempt,
                 )
                 result = replace(result, queue_wait_seconds=waited)
+        except asyncio.CancelledError:
+            observe(
+                "exec_queue_ms",
+                ((monotonic() - queued_at) if waited is None else waited) * 1000,
+                failed=waited is None,
+            )
+            raise
         except AdmissionError as exc:
             result = ExecResult(
                 termination_reason=exc.code,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -90,13 +91,24 @@ def collect_status(app: Application) -> AppStatus:
     return status
 
 
+@lru_cache(maxsize=1)
+def _status_process(pid: int):
+    import psutil
+
+    return psutil.Process(pid)
+
+
 def _collect_resources(app: Application) -> ResourceInfo:
     info = ResourceInfo()
     try:
         import psutil
 
-        proc = psutil.Process(os.getpid())
-        info.cpu_percent = proc.cpu_percent(interval=0) or 0.0
+        proc = _status_process(os.getpid())
+        latest = getattr(getattr(app, "performance", None), "latest", None)
+        cpu = getattr(latest, "cpu_percent", None)
+        info.cpu_percent = (
+            cpu if isinstance(cpu, (int, float)) else proc.cpu_percent(None)
+        )
         mem_info = proc.memory_info()
         info.memory_rss_bytes = mem_info.rss
         info.memory_percent = proc.memory_percent()

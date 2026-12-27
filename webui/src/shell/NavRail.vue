@@ -10,6 +10,7 @@ import {
   ScrollText,
   Plug,
   Boxes,
+  Activity,
   Coins,
   Brain,
   BookOpen,
@@ -42,6 +43,7 @@ const items: NavItem[] = [
   { name: "logs", icon: ScrollText, to: "/logs", label: "Logs" },
   { name: "plugins", icon: Plug, to: "/plugins", label: "Plugins" },
   { name: "processes", icon: Boxes, to: "/processes", label: "Processes" },
+  { name: "performance", icon: Activity, to: "/performance", label: "Performance" },
   { name: "kb", icon: BookOpen, to: "/kb", label: "Knowledge" },
   { name: "skills", icon: Brain, to: "/skills", label: "Skills" },
   { name: "usage", icon: Coins, to: "/usage", label: "Usage" },
@@ -85,6 +87,7 @@ function toggleSidebar() {
         class="nav-item"
         :class="{ active: activeName === item.name }"
         :title="!expanded ? item.label : undefined"
+        :aria-label="item.label"
       >
         <component :is="item.icon" :size="20" class="nav-icon" />
         <span v-if="expanded" class="nav-label">{{ item.label }}</span>
@@ -147,6 +150,9 @@ function toggleSidebar() {
   flex-direction: column;
   gap: 0.25rem;
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .nav-rail.expanded .nav-items {
@@ -231,5 +237,17 @@ function toggleSidebar() {
 .toggle-btn:hover {
   background: var(--color-accent);
   color: var(--color-foreground);
+}
+
+@media (max-width: 720px) {
+  .nav-rail.expanded {
+    width: 52px;
+    align-items: center;
+    padding: 0.75rem 0;
+  }
+  .nav-rail.expanded .nav-label,
+  .nav-rail.expanded .logo-text { display: none; }
+  .nav-rail.expanded .nav-item { width: 36px; justify-content: center; padding: 0; margin: 0 auto; }
+  .nav-footer { display: none; }
 }
 </style>

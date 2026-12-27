@@ -98,6 +98,12 @@ const routes: RouteRecordRaw[] = [
         meta: { label: "Processes", icon: "Boxes" },
       },
       {
+        path: "performance",
+        name: "performance",
+        component: () => import("@/features/performance/PerformancePage.vue"),
+        meta: { label: "Performance", icon: "Activity" },
+      },
+      {
         path: "kb",
         name: "kb",
         component: () => import("@/features/kb/KbPage.vue"),

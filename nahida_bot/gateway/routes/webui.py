@@ -51,6 +51,12 @@ async def get_bootstrap(
         features=[
             {"id": "home", "route": "/", "label": "Overview", "scope": "operator.read"},
             {
+                "id": "performance",
+                "route": "/performance",
+                "label": "Performance",
+                "scope": "operator.read",
+            },
+            {
                 "id": "config",
                 "route": "/config",
                 "label": "Config",

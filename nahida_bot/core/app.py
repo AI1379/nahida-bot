@@ -30,6 +30,8 @@ from nahida_bot.core.events import (
 )
 from nahida_bot.core.exceptions import ApplicationError, StartupError
 from nahida_bot.core.logging import configure_logging
+from nahida_bot.core.performance.events import capture
+from nahida_bot.core.performance.monitor import PerformanceMonitor
 from nahida_bot.core.router import MessageRouter, RouterConfig
 from nahida_bot.core.tasks import TaskManager
 from nahida_bot.core.task_runtime.postprocess import PostprocessQueue
@@ -103,6 +105,9 @@ class Application:
         )
         self.channel_registry = ChannelRegistry()
         self.exec_runner = ExecRunner(config=self.settings.execution)
+        self.performance = PerformanceMonitor(
+            self.settings, lambda: self.exec_runner.admission.snapshot
+        )
         self.plugin_manager: PluginManager | None = None
         self.message_router: MessageRouter | None = None
         self.agent_loop: AgentLoop | None = None
@@ -166,6 +171,11 @@ class Application:
 
     async def initialize(self) -> None:
         """Initialize application components."""
+        # Pre-agent plugins may spawn work before Application.start().
+        with capture(self.performance.sink):
+            await self._initialize()
+
+    async def _initialize(self) -> None:
         if self._initialized:
             logger.warning("application.already_initialized")
             return
@@ -1073,6 +1083,12 @@ class Application:
 
     async def start(self) -> None:
         """Start the application."""
+        # Child tasks inherit this sink, but another application on the same
+        # loop and the caller of start() do not.
+        with capture(self.performance.sink):
+            await self._start()
+
+    async def _start(self) -> None:
         if not self._initialized:
             await self.initialize()
 
@@ -1188,6 +1204,7 @@ class Application:
                 raise StartupError(
                     f"Lifecycle handler(s) failed during start: {details}"
                 )
+            await self.performance.start()
             self._started = True
             self._started_at = datetime.now(UTC)
             logger.info(
@@ -1375,16 +1392,15 @@ class Application:
 
             if self._shutdown_event is not None:
                 self._shutdown_event.set()
-            logger.info(
-                "application.stopped",
-                app_name=self.settings.app_name,
-            )
         except Exception as e:
             logger.exception(
                 "application.stop_failed",
                 app_name=self.settings.app_name,
             )
             raise ApplicationError(f"Failed to stop application: {e}") from e
+        finally:
+            await self.performance.stop()
+        logger.info("application.stopped", app_name=self.settings.app_name)
 
     def request_shutdown(self, sig: signal.Signals | None = None) -> None:
         """Request application shutdown from external callers or signals."""

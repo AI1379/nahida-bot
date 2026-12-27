@@ -13,6 +13,8 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
+from nahida_bot.core.performance.events import observe, trace_scope
+
 
 # ---------------------------------------------------------------------------
 # Data structures
@@ -116,7 +118,8 @@ class Trace:
     """Accumulator for a single agent loop run."""
 
     trace_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
-    started_at: float = field(default_factory=time.monotonic)
+    # On Windows CPython 3.12 monotonic() can quantize 15 ms of work to zero.
+    started_at: float = field(default_factory=time.perf_counter)
 
     provider_calls: list[ProviderCallRecord] = field(default_factory=list)
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
@@ -126,10 +129,17 @@ class Trace:
     cache_usage: list[CacheUsageRecord] = field(default_factory=list)
     # Single terminal outcome per run; None until the run records one.
     terminal_outcome: TerminalOutcomeRecord | None = None
+    ended_at: float | None = field(default=None, init=False)
 
     @property
     def total_duration_seconds(self) -> float:
-        return time.monotonic() - self.started_at
+        end = self.ended_at if self.ended_at is not None else time.perf_counter()
+        return end - self.started_at
+
+    def observe(self, metric: str, seconds: float, *, failed: bool) -> None:
+        # A terminal record can originate outside the task that ran the step.
+        with trace_scope(self.trace_id):
+            observe(metric, seconds * 1000, failed=failed)
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +192,7 @@ class MetricsCollector:
                 retryable=retryable,
             )
         )
+        trace.observe("provider_ms", latency_seconds, failed=error_code is not None)
 
     def record_tool_call(
         self,
@@ -205,6 +216,7 @@ class MetricsCollector:
                 retryable=retryable,
             )
         )
+        trace.observe("tool_ms", latency_seconds, failed=not success)
 
     def record_context_prune(
         self,
@@ -296,6 +308,9 @@ class MetricsCollector:
         Called once per run on every exit path. Pure telemetry in Phase 0: it
         does not influence the loop's emitted events or returned result.
         """
+        if trace.terminal_outcome is not None:
+            return
+        trace.ended_at = time.perf_counter()
         record = TerminalOutcomeRecord(
             trace_id=trace.trace_id,
             step=step,
@@ -310,6 +325,11 @@ class MetricsCollector:
         self._terminal_counters[key] = self._terminal_counters.get(key, 0) + 1
         if protocol_anomaly:
             self._protocol_anomaly_total += 1
+        trace.observe(
+            "agent_ms",
+            trace.total_duration_seconds,
+            failed=terminal_state != "completed",
+        )
 
     # -- aggregate queries ------------------------------------------------
 

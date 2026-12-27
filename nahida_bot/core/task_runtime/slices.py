@@ -13,12 +13,13 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
-from time import monotonic, perf_counter
+from time import perf_counter
 from typing import Any, Generic, TypeVar
 from uuid import uuid4
 
 import structlog
 
+from nahida_bot.core.performance.events import observe
 from nahida_bot.core.task_runtime.attention import GroupAttention
 
 logger = structlog.get_logger(__name__)
@@ -207,7 +208,7 @@ class SessionLane:
         else:
             queue = self._fresh.setdefault(item.owner, deque())
         queue.append(ticket)
-        submitted = monotonic()
+        submitted = perf_counter()
         stopped = None
         try:
             self._dispatch()
@@ -222,11 +223,15 @@ class SessionLane:
             assert self._holder is ticket
             item.decisions += 1
             item.phase = Phase.DECIDING
+            wait_ms = (perf_counter() - submitted) * 1000
+            observe(
+                "slice_first_ms" if item.decisions == 1 else "slice_resume_ms", wait_ms
+            )
             logger.debug(
                 "session_slice.granted",
                 work_id=item.key,
                 decision=item.decisions,
-                wait_ms=round((monotonic() - submitted) * 1000),
+                wait_ms=round(wait_ms),
                 queued=self.queued,
             )
             yield True

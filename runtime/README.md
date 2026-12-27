@@ -177,3 +177,17 @@ Windows 跳过的是 POSIX SIGTERM、Linux `execve` 和 4 个 Linux 管道用例
 使用本地 WSL2 构建的 Linux x86_64 release，在 Ubuntu 24.04、glibc 2.39、CPython 3.12.3 上通过临时 systemd 用户服务实测。直接启动 Rust、CLI 转交 Rust、切回 Python 三轮复用同一临时数据库和端口，分别在 0.181、0.227 和 0.592 秒退出。三轮均由 Rust 执行池与监督器执行一条固定测试命令并确认清理，插件状态一致，数据库 `quick_check` 通过。未连接真实渠道，这些数字不是生产负载下的停机保证。
 
 部署时让 systemd 直接跟踪 Rust 主进程，保留原有的虚拟环境、插件路径和服务环境。`TimeoutStopSec` 必须大于宿主停机预算，例如外层 90 秒、内层 75 秒；原有的 20 秒上限不能与默认 75 秒预算搭配。切换前按架构设计第 10.3 节单独备份和验收。M4 会话协调与授权不在本次改动内。
+
+## M3.5 观测和性能对照
+
+在 WebUI 的 Overview → Performance 或侧栏 Performance 查看。按宿主启动实例对照资源曲线、单步和多步 Agent 时长、首次/恢复排队、执行池、写锁和渠道确认。开启 WebAPI 后默认每 10 秒采样，历史独立于业务库。详见[配置与统计口径](../docs/guide/runtime-performance.md)。
+
+在具备开发依赖的隔离环境中构建，避免在生产环境安装或跑基准：
+
+```sh
+uv run --no-sync python scripts/build_exec_runtime.py --install
+uv run --no-sync python scripts/build_m3_runtime.py --release --check
+uv run --no-sync python scripts/bench_runtime.py --cases A,B,C,D --iterations 3
+```
+
+新版本的 M3 内建模块和 M2a wheel 均可查询 Tokio 快照。旧版缺少这个可选接口时显示缺测；只更新 Python 源码不能更新已发布的 Rust 模块。前端另需 `pnpm --filter webui build`。

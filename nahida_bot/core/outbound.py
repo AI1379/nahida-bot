@@ -10,6 +10,7 @@ import structlog
 from nahida_bot.core.chat_address import ChatAddress
 from nahida_bot.core.context import current_session
 from nahida_bot.core.events import MessagePayload, MessageSending, MessageSent
+from nahida_bot.core.performance.events import timed
 from nahida_bot_sdk.messaging import (
     ChatContext,
     InboundMessage,
@@ -141,11 +142,12 @@ async def send_channel_message(
     )
     if event_bus is not None:
         await event_bus.publish(MessageSending(payload=payload, source=source))
-    message_id = await service.send_message(target, message)
-    if not isinstance(message_id, str) or not message_id.strip():
-        raise DeliveryError(
-            "Channel did not acknowledge delivery; do not blindly retry"
-        )
+    with timed("delivery_ms"):
+        message_id = await service.send_message(target, message)
+        if not isinstance(message_id, str) or not message_id.strip():
+            raise DeliveryError(
+                "Channel did not acknowledge delivery; do not blindly retry"
+            )
     if event_bus is not None:
         try:
             address = _delivered_address(channel, target, message, payload)

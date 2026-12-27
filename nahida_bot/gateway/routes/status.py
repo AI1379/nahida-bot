@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
+from nahida_bot.core.performance.models import Dashboard
 from nahida_bot.gateway.deps import get_application
 from nahida_bot.gateway.schemas import StatusResponse
 from nahida_bot.gateway.services.status_service import collect_status
 
 router = APIRouter()
+
+
+@router.get("/api/performance", response_model=Dashboard)
+async def get_performance(
+    response: Response,
+    window_minutes: int = Query(60),
+    baseline_id: str | None = Query(None, pattern=r"^(none|[a-f0-9]{16})$"),
+    app=Depends(get_application),
+) -> Dashboard:
+    """Compare this boot's recent window with the end of a previous boot."""
+    if window_minutes not in (15, 60, 360, 1440):
+        raise HTTPException(422, "window_minutes must be 15, 60, 360 or 1440")
+    response.headers["Cache-Control"] = "no-store"
+    return await app.performance.dashboard(window_minutes, baseline_id)
 
 
 @router.get("/api/status", response_model=StatusResponse)

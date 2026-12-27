@@ -634,6 +634,18 @@ class ExecutionConfig(BaseModel):
         return self
 
 
+class PerformanceConfig(BaseModel):
+    """Bounded, numeric telemetry for WebAPI-enabled instances."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    enabled: bool = True
+    persistent: bool = True
+    interval_seconds: int = Field(default=10, ge=5, le=300)
+    retention_hours: int = Field(default=168, ge=1, le=24 * 30)
+    max_mib: int = Field(default=64, ge=8, le=128)
+
+
 class Settings(BaseModel):
     """Main application settings."""
 
@@ -692,6 +704,7 @@ class Settings(BaseModel):
     mute: MuteConfig = Field(default_factory=MuteConfig)
     webapi: WebAPIConfigModel = WebAPIConfigModel()
     webui: WebUIConfigModel = WebUIConfigModel()
+    performance: PerformanceConfig = PerformanceConfig()
     motion_planner: MotionPlannerConfigModel = MotionPlannerConfigModel()
     memory: MemoryConfig = MemoryConfig()
     kb_auto_recall: KBAutoRecallConfig = KBAutoRecallConfig()
