@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
 from typing import Any
 
@@ -41,6 +43,10 @@ class MCPPlugin(Plugin):
     def __init__(self, api: Any, manifest: Any) -> None:
         super().__init__(api, manifest)
         self._connections: dict[str, MCPServerConnection] = {}
+        self._pending: dict[str, MCPServerConnection] = {}
+        self._closing: dict[str, asyncio.Task[None]] = {}
+        self._failed_closes: set[str] = set()
+        self._stopping = False
         self._tool_names_by_server: dict[str, list[str]] = {}
         self._static_server_keys: set[str] = set()
 
@@ -86,16 +92,58 @@ class MCPPlugin(Plugin):
         self._register_management_tools()
 
     async def on_unload(self) -> None:
-        for connection in self._connections.values():
-            try:
-                await connection.disconnect()
-            except Exception:
-                logger.debug("mcp.disconnect_error", server=connection.server_key)
+        self._stopping = True
+        # The host has already retired every command/tool. Stop all connections
+        # concurrently, including those still preparing their declarations.
+        for key, connection in (*self._connections.items(), *self._pending.items()):
+            self._start_close(key, connection)
+        self._pending.clear()
         self._connections.clear()
         self._tool_names_by_server.clear()
         self._static_server_keys.clear()
-        # Tool unregistration is handled automatically by
-        # PluginManager.disable() calling unregister_by_plugin("mcp").
+        if self._closing:
+            await asyncio.gather(
+                *(asyncio.shield(t) for t in tuple(self._closing.values())),
+                return_exceptions=True,
+            )
+        if (
+            self._failed_closes
+            and getattr(type(self.api), "update_tools", None) is not None
+        ):
+            raise RuntimeError(
+                "MCP connection cleanup unconfirmed; host restart required"
+            )
+
+    def _start_close(
+        self, key: str, connection: MCPServerConnection
+    ) -> asyncio.Task[None]:
+        # A management request may be cancelled at any await. Retain its
+        # shutdown work so no replacement can overtake an unfinished close.
+        def done(task: asyncio.Task[None]) -> None:
+            if task.cancelled() or task.exception() is not None:
+                self._failed_closes.add(key)
+                logger.warning("mcp.disconnect_error", server=key)
+            if self._closing.get(key) is task:
+                self._closing.pop(key)
+
+        retire = getattr(type(connection), "retire", None)
+        if retire is not None:
+            retire(connection)
+        task = asyncio.create_task(
+            connection.disconnect(),
+            name=f"mcp-close:{key}",
+            context=contextvars.Context(),
+        )
+        self._closing[key] = task
+        task.add_done_callback(done, context=contextvars.Context())
+        return task
+
+    async def _wait_for_close(self, key: str) -> None:
+        closing = self._closing.get(key)
+        if closing is not None:
+            await asyncio.shield(closing)
+        if self._stopping or key in self._failed_closes:
+            raise RuntimeError("MCP connection is stopping or requires a host restart")
 
     # ── Dynamic Server Management ─────────────────────
 
@@ -227,7 +275,11 @@ class MCPPlugin(Plugin):
         else:
             config = None
 
-        if server_key in self._connections or server_key in self._tool_names_by_server:
+        if (
+            server_key in self._connections
+            or server_key in self._tool_names_by_server
+            or server_key in self._pending
+        ):
             # Disconnect and unregister existing tools.
             await self._disconnect_and_unregister(server_key)
 
@@ -351,78 +403,101 @@ class MCPPlugin(Plugin):
         return True, ""
 
     async def _disconnect_and_unregister(self, server_key: str) -> None:
-        """Disconnect a server and unregister its tools."""
+        """Withdraw routing before disconnecting the owning session."""
+        await self._wait_for_close(server_key)
+        tool_names = self._tool_names_by_server.get(server_key, [])
+        update = getattr(type(self.api), "update_tools", None)
+        if tool_names and update is not None:
+            await update(self.api, getattr(self.api, "catalog_version"), tool_names, [])
+        else:
+            for tool_name in tool_names:
+                try:
+                    self.api.unregister_tool(tool_name)
+                except Exception:
+                    logger.debug("mcp.tool_unregister_failed", tool=tool_name)
+        self._tool_names_by_server.pop(server_key, None)
         connection = self._connections.pop(server_key, None)
+        if connection is None:
+            connection = self._pending.pop(server_key, None)
         if connection is not None:
-            try:
-                await connection.disconnect()
-            except Exception:
-                logger.debug("mcp.disconnect_error", server=server_key)
-
-        tool_names = self._tool_names_by_server.pop(server_key, [])
-        for tool_name in tool_names:
-            try:
-                self.api.unregister_tool(tool_name)
-            except Exception:
-                logger.debug("mcp.tool_unregister_failed", tool=tool_name)
+            await asyncio.shield(self._start_close(server_key, connection))
 
     async def _connect_and_register(
+        self, server_key: str, server_config: MCPServerConfig
+    ) -> None:
+        """A server becomes active only after an acknowledged tool publication."""
+        await self._wait_for_close(server_key)
+        if server_key in self._pending or server_key in self._connections:
+            raise RuntimeError("MCP connection replaced during setup")
+        connection = MCPServerConnection(server_key, server_config)
+        self._pending[server_key] = connection
+        try:
+            version = getattr(self.api, "catalog_version", None)
+            stage = "connect"
+            try:
+                await connection.connect()
+                if self._pending.get(server_key) is not connection:
+                    return
+                stage = "list_tools"
+                tools = await connection.list_tools()
+            except Exception:
+                logger.warning(
+                    "mcp.server_setup_failed", stage=stage, server=server_key
+                )
+                return
+
+            if self._pending.get(server_key) is not connection or self._stopping:
+                raise RuntimeError("MCP connection replaced before registration")
+            registered = await self._publish_tools(
+                connection, server_key, server_config, tools, version
+            )
+            del self._pending[server_key]
+            self._connections[server_key] = connection
+            self._tool_names_by_server[server_key] = registered
+            logger.info(
+                "mcp.server_tools_registered", server=server_key, count=len(registered)
+            )
+        finally:
+            if self._pending.get(server_key) is connection:
+                del self._pending[server_key]
+                await asyncio.shield(self._start_close(server_key, connection))
+
+    async def _publish_tools(
         self,
+        connection: MCPServerConnection,
         server_key: str,
         server_config: MCPServerConfig,
-    ) -> None:
-        """Connect to a single MCP server and register its tools."""
-        connection = MCPServerConnection(server_key, server_config)
-        try:
-            await connection.connect()
-        except Exception:
-            logger.warning(
-                "mcp.server_connect_failed",
-                server=server_key,
-                transport=server_config.transport,
-            )
-            return
-
-        self._connections[server_key] = connection
-
-        try:
-            tools = await connection.list_tools()
-        except Exception:
-            logger.warning("mcp.list_tools_failed", server=server_key)
-            return
-
+        tools: list[Any],
+        version: int | None,
+    ) -> list[str]:
         namespace = server_config.namespace or server_key
-        registered: list[str] = []
-
-        # Collect already-registered names to avoid collisions.
-        existing = set(self._tool_names_by_server.get(server_key, []))
-        for names_list in self._tool_names_by_server.values():
-            existing.update(names_list)
-
-        for mcp_tool in tools:
-            name, description, parameters, handler = mcp_tool_to_entry(
+        existing = {
+            name for names in self._tool_names_by_server.values() for name in names
+        }
+        entries = [
+            mcp_tool_to_entry(
                 connection=connection,
                 namespace=namespace,
-                mcp_tool=mcp_tool,
+                mcp_tool=tool,
                 timeout=server_config.tool_timeout_seconds,
                 reserved_names=existing,
             )
+            for tool in tools
+        ]
+        update = getattr(type(self.api), "update_tools", None)
+        if update is not None:
+            if entries:
+                await update(self.api, version, [], entries)
+            return [entry[0] for entry in entries]
+
+        registered = []
+        for name, description, parameters, handler in entries:
             try:
                 self.api.register_tool(name, description, parameters, handler)
                 registered.append(name)
             except KeyError:
-                logger.warning(
-                    "mcp.tool_name_conflict",
-                    name=name,
-                    server=server_key,
-                )
-
-        self._tool_names_by_server[server_key] = registered
-        logger.info(
-            "mcp.server_tools_registered",
-            server=server_key,
-            count=len(registered),
-        )
+                logger.warning("mcp.tool_name_conflict", name=name, server=server_key)
+        return registered
 
     def _register_management_tools(self) -> None:
         """Register LLM-callable tools for MCP server management."""

@@ -7,7 +7,9 @@ from pathlib import Path
 import structlog
 
 from nahida_bot.agent.storage.document_store import DocumentStore
+from nahida_bot.agent.storage.repository import _safe_collection_name
 from nahida_bot.agent.storage.sqlite_document_store import SQLiteDocumentStore
+from nahida_bot.agent.storage.vector import SQLiteVecIndex
 from nahida_bot.db.engine import DatabaseEngine
 
 logger = structlog.get_logger(__name__)
@@ -79,7 +81,21 @@ class DocumentStoreManager:
         """Return the collection's database file path in split mode."""
         if self._storage_dir is None:
             return None
-        return self._storage_dir / f"{name}.db"
+        return self._storage_dir / f"{_safe_collection_name(name)}.db"
+
+    def vector_index(self, name: str, *, dimensions: int) -> SQLiteVecIndex:
+        """Bind the KB index to its registered store before any split file closes."""
+        _safe_collection_name(name)
+        if name not in self._stores:
+            raise LookupError("Collection unavailable")
+        if type(dimensions) is not int or dimensions < 1:
+            raise ValueError("Expected a positive vector dimension")
+        return SQLiteVecIndex(
+            self.engine_for(name),
+            dimensions=dimensions,
+            table_name=f"kb_{name}_embedding_vec",
+            map_table=f"kb_{name}_vec_map",
+        )
 
     async def _engine_for_create(self, name: str) -> DatabaseEngine:
         """Return (creating if needed) the engine for a new collection."""

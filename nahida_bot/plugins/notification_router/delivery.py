@@ -48,7 +48,10 @@ class NotificationDelivery:
         )
         try:
             result = await self.api.call_plugin_service(
-                "host.desktop:v1", "endpoints", {}, actor_account_key=record["owner"]
+                "host.desktop:v1",
+                "endpoints",
+                {"notification_id": record["id"]},
+                actor_account_key=record["owner"],
             )
             endpoints = result["endpoints"]
         except (ValueError, RuntimeError):

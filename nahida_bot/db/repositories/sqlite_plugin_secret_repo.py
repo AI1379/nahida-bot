@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from nahida_bot.db.engine import DatabaseEngine
@@ -29,9 +30,16 @@ class SQLitePluginSecretRepository:
         )
         return None if row is None else str(row["secret"])
 
-    async def set(self, plugin_id: str, key: str, secret: str) -> None:
+    async def set(
+        self,
+        plugin_id: str,
+        key: str,
+        secret: str,
+        *,
+        guard: Callable[[], None] | None = None,
+    ) -> None:
         now = _utc_now_iso()
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction(guard=guard):
             await self._engine.execute(
                 """
                 INSERT INTO plugin_secrets
@@ -43,13 +51,17 @@ class SQLitePluginSecretRepository:
                 """,
                 (plugin_id, key, secret, now, now),
             )
-            await self._engine.db.commit()
 
-    async def delete(self, plugin_id: str, key: str) -> bool:
-        async with self._engine.write_lock:
+    async def delete(
+        self,
+        plugin_id: str,
+        key: str,
+        *,
+        guard: Callable[[], None] | None = None,
+    ) -> bool:
+        async with self._engine.write_transaction(guard=guard):
             cursor = await self._engine.execute(
                 "DELETE FROM plugin_secrets WHERE plugin_id = ? AND key = ?",
                 (plugin_id, key),
             )
-            await self._engine.db.commit()
             return cursor.rowcount > 0

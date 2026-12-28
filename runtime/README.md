@@ -225,3 +225,15 @@ uv run --no-sync python -m pytest runtime/session-core/tests/test_lane_parity.py
 | M4.5 | 显式启用、真实进程停止、硬退出、重开同库与 Python 调度回退 | `tests/test_m4_runtime.py` |
 
 网关验收覆盖受保护的 HTTP 写入、Node 请求与单向事件。插件测试覆盖 SDK 后台任务名额、停用期间的派发检查、Milky 视频回执丢失和 MCP 断线。部署时仍需逐项核对启用的扩展及自有传输。回退优先保留本版本，在排空后把调度器切回 Python。
+
+
+## M5 插件目录与 SDK
+
+`plugin-core` 使用 Rust 标准库管理可见目录、代次与调用记录。`py-exec-bridge/src/plugins.rs` 是 wheel 与内建模块共用的绑定入口。Python 的命令、服务和工具查询通过目录视图解析回调，受信宿主持有函数和异步任务。启用和回退参见[插件目录指南](../docs/guide/plugin-catalog.md)。
+
+```sh
+cargo test --manifest-path runtime/Cargo.toml --locked -p nahida-plugin-core
+uv run --no-sync python -m pytest -q tests/test_m5_catalog.py tests/test_m5_ports.py tests/test_m5_matrix.py tests/test_m5_edges.py tests/test_m5_authority.py tests/test_m5_storage.py tests/test_m5_runtime.py
+```
+
+正式验收设置 `NAHIDA_REQUIRE_M5=1`、`NAHIDA_REQUIRE_M4=1` 和 `NAHIDA_RUNTIME_PATH`（匹配的 release 程序绝对路径）。CI 在 Windows、Linux 构建并安装实际扩展，运行原版 Echo、账号隔离、持久待办、CalDAV 回执丢失、MCP、消息渠道、知识库、旧代次取消和同库回退。未安装扩展时仍可单独使用 SDK 与 Python 后端。

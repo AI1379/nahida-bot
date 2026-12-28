@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-
+from collections.abc import MutableMapping
 import structlog
 
 if TYPE_CHECKING:
+    from nahida_bot.plugins.catalog import NativeCatalog
     from nahida_bot.core.task_runtime.permits import PermitPool
     from nahida_bot.db.repositories.coordination import CoordinationStore
     from nahida_bot.plugins.base import ChannelService
@@ -23,12 +24,21 @@ class ChannelRegistry:
     """
 
     def __init__(self) -> None:
-        self._channels: dict[str, ChannelService] = {}
+        self._channels: MutableMapping[str, ChannelService] = {}
         self.coordination_store: CoordinationStore | None = None
         self.delivery_permits: PermitPool | None = None
         self._generations: dict[str, int] = {}
+        self._catalog: NativeCatalog | None = None
+
+    def bind_catalog(self, catalog: NativeCatalog) -> None:
+        if self._channels or self._catalog is not None:
+            raise RuntimeError("Channel directory already in use")
+        self._catalog = catalog
+        self._channels = catalog.view("channel")
 
     def generation(self, platform: str) -> int:
+        if self._catalog is not None:
+            return self._catalog.reference("channel", platform)
         return self._generations.get(platform, 0)
 
     def register(self, channel: ChannelService) -> None:

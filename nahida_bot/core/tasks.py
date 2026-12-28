@@ -283,54 +283,44 @@ class TaskManager:
                 self._finalize_task(key, managed.task)
         return cancelled
 
-    async def cancel_by_owner_and_await(
-        self, owner: str, timeout: float = 5.0
-    ) -> list[str]:
-        """Cancel and await all tasks for *owner*."""
-        keys = list(self._by_owner.get(owner, set()))
-        tasks_to_await: list[asyncio.Task[Any]] = []
-        cancelled: list[str] = []
+    async def _cancel_group(
+        self, keys: list[str], timeout: float
+    ) -> tuple[list[str], bool]:
+        """Bound the observer wait even if a task suppresses cancellation."""
+        running: dict[str, asyncio.Task[Any]] = {}
         for key in keys:
             managed = self._tasks.get(key)
-            if managed is not None:
-                if managed.task.done():
-                    self._finalize_task(key, managed.task)
-                else:
-                    managed.task.cancel()
-                    tasks_to_await.append(managed.task)
-                    cancelled.append(key)
-        if tasks_to_await:
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*tasks_to_await, return_exceptions=True),
-                    timeout=timeout,
-                )
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
-        return cancelled
-
-    async def cancel_all_and_await(self, timeout: float = 10.0) -> list[str]:
-        """Cancel and await all managed tasks."""
-        all_keys = list(self._tasks.keys())
-        tasks_to_await: list[asyncio.Task[Any]] = []
-        cancelled: list[str] = []
-        for key in all_keys:
-            managed = self._tasks[key]
+            if managed is None:
+                continue
             if managed.task.done():
                 self._finalize_task(key, managed.task)
             else:
                 managed.task.cancel()
-                tasks_to_await.append(managed.task)
-                cancelled.append(key)
-        if tasks_to_await:
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*tasks_to_await, return_exceptions=True),
-                    timeout=timeout,
-                )
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
-        return cancelled
+                running[key] = managed.task
+        if not running:
+            return [], True
+        _, pending = await asyncio.wait(set(running.values()), timeout=timeout)
+        if pending:
+            self._logger.warning("task_manager.drain_incomplete", pending=len(pending))
+        return list(running), not pending
+
+    async def drain_plugin(self, owner: str, timeout: float) -> bool:
+        _, drained = await self._cancel_group(
+            list(self._by_owner.get(owner, set())), timeout
+        )
+        return drained
+
+    async def cancel_by_owner_and_await(
+        self, owner: str, timeout: float = 5.0
+    ) -> list[str]:
+        keys, _ = await self._cancel_group(
+            list(self._by_owner.get(owner, set())), timeout
+        )
+        return keys
+
+    async def cancel_all_and_await(self, timeout: float = 10.0) -> list[str]:
+        keys, _ = await self._cancel_group(list(self._tasks), timeout)
+        return keys
 
     # ── Query ─────────────────────────────────────────
 
@@ -381,6 +371,8 @@ class TaskManager:
             if self.coordination_store and managed.admission_check:
                 await self._run_plugin_task(coro, managed, self.coordination_store)
             else:
+                if managed.admission_check:
+                    managed.admission_check()
                 managed.started = True
                 await coro
         except asyncio.CancelledError:

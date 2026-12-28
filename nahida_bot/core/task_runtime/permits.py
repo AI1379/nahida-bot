@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections import defaultdict, deque
@@ -9,7 +10,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from nahida_bot.core.context import current_agent_run, current_session
 from nahida_bot.core.task_runtime.effects import Effect, digest
@@ -33,6 +34,42 @@ class PermitPool(Protocol):
     def revoke(self, permit: object) -> None: ...
     def consume(self, permit: object, facts: Facts, current: Policy) -> None: ...
     def release(self, permit: object) -> None: ...
+
+
+_children: ContextVar[set[asyncio.Task[Any]] | None] = ContextVar(
+    "permit_callbacks", default=None
+)
+
+
+def hold_callback(task: asyncio.Task[Any]) -> None:
+    """A detached M5 callback may outlive the cancelled Python observer."""
+    active = _children.get()
+    if active is not None:
+        active.add(task)
+        task.add_done_callback(active.discard)
+
+
+@contextmanager
+def _hold_permit(pool: PermitPool, permit: object) -> Iterator[None]:
+    children: set[asyncio.Task[Any]] = set()
+    token = _children.set(children)
+    try:
+        yield
+    finally:
+        _children.reset(token)
+        pending = {task for task in children if not task.done()}
+        if not pending:
+            pool.release(permit)
+        else:
+            # Keep the lease until every callback actually unwinds. Late
+            # completion cannot release another generation's handle.
+            def finished(task: asyncio.Task[Any]) -> None:
+                pending.discard(task)
+                if not pending:
+                    pool.release(permit)
+
+            for task in tuple(pending):
+                task.add_done_callback(finished)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,10 +108,8 @@ class Boundary:
         except (TypeError, ValueError, OverflowError):
             pool.revoke(handle)
             raise
-        try:
+        with _hold_permit(pool, handle):
             yield
-        finally:
-            pool.release(handle)
 
 
 def policy_watch(
@@ -110,11 +145,45 @@ class _Dispatch:
     gated: bool
     gate: Callable[[], AuthorizationGate | None] | None
 
+    def check(self) -> None:
+        work = self.work
+        if (self.stop and self.stop.is_set()) or (
+            work
+            and (
+                work.invalidated or work.stop.is_set() or work.revision != self.revision
+            )
+        ):
+            raise PermissionError("Work revision no longer active")
+
 
 _dispatch: ContextVar[tuple[_Dispatch, Sequence[ToolCall]] | None] = ContextVar(
     "tool_dispatch", default=None
 )
 _slot: ContextVar[tuple[int, int] | None] = ContextVar("decision_slot", default=None)
+current_tool_revision: ContextVar[int] = ContextVar("tool_revision", default=0)
+_tool_check: ContextVar[Callable[[], None] | None] = ContextVar(
+    "live_tool_check", default=None
+)
+
+
+def check_tool_authority() -> None:
+    check = _tool_check.get()
+    if check is not None:
+        check()
+
+
+@contextmanager
+def independent_tool_call() -> Iterator[None]:
+    """A child Agent receives its own task authority, retaining delegation limits."""
+    check = _tool_check.set(None)
+    revision = current_tool_revision.set(0)
+    children = _children.set(None)
+    try:
+        yield
+    finally:
+        _children.reset(children)
+        current_tool_revision.reset(revision)
+        _tool_check.reset(check)
 
 
 @contextmanager
@@ -139,12 +208,17 @@ def dispatch_context(
     gate: Callable[[], AuthorizationGate | None] | None = None,
 ) -> Iterator[None]:
     """Expose trusted loop inputs, never infer identity from a session string."""
-    token = _dispatch.set(
-        (_Dispatch(work, revision, actor, chat, stop, gated, gate), calls)
-    )
+    ctx = _Dispatch(work, revision, actor, chat, stop, gated, gate)
+    token = _dispatch.set((ctx, calls))
+    # Plugin generation checks are also available with the Python session
+    # scheduler. They must see a real work revision even without a permit pool.
+    live = _tool_check.set(ctx.check)
+    version = current_tool_revision.set(revision)
     try:
         yield
     finally:
+        current_tool_revision.reset(version)
+        _tool_check.reset(live)
         _dispatch.reset(token)
 
 
@@ -358,15 +432,26 @@ class PermitBatch:
             raise
         return permit
 
+    def _check_live(self) -> None:
+        """A grant to enter a handler must not outlive a superseding request."""
+        if self.dispatch:
+            self.dispatch.check()
+        if self.closed or (self.authorized and not self.authorized()):
+            raise PermissionError("Tool authority expired")
+
     @contextmanager
     def invoking(self, pool: PermitPool, permit: object) -> Iterator[None]:
         # Concurrent siblings have separate contexts. A child Agent gets a new
         # batch, but a direct re-entry cannot borrow a sibling's approval.
         token = self._invoking.set(True)
+        live = _tool_check.set(self._check_live)
+        revision = current_tool_revision.set(
+            self.dispatch.revision if self.dispatch else 0
+        )
         try:
-            yield
+            with _hold_permit(pool, permit):
+                yield
         finally:
+            current_tool_revision.reset(revision)
+            _tool_check.reset(live)
             self._invoking.reset(token)
-            # Only the Python invocation ended. Process cleanup and quarantine
-            # remain the responsibility of the existing exec runner.
-            pool.release(permit)

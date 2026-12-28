@@ -140,6 +140,10 @@ class AgentRuntimeConfig(BaseModel):
 
     # Startup-only. An explicit native choice never falls back mid-session.
     coordination_backend: Literal["python", "rust"] = "python"
+    # Catalog selection is independent of the host and M4 session backend.
+    plugin_backend: Literal["python", "rust"] = "python"
+    trusted_plugin_ids: frozenset[str] | None = None
+    plugin_drain_seconds: float = Field(default=5.0, gt=0, le=60)
     max_session_tasks: int = Field(default=256, ge=1, le=4096)
     max_tool_invocations: int = Field(default=256, ge=1, le=65536)
 

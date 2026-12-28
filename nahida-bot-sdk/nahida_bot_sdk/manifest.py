@@ -130,6 +130,8 @@ class GatewayRuntimeFacet(BaseModel):
 
     entrypoint: str = Field(min_length=1, max_length=256)
     mode: Literal["python"] = "python"
+    # A mandatory isolation request must never fall back to an in-process import.
+    isolation: Literal["embedded", "process"] = "embedded"
 
 
 class NodeRuntimeFacet(BaseModel):

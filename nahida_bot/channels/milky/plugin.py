@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from nahida_bot_sdk.runtime import background_task, start_consumer
 import json
 import os
 import re
@@ -226,7 +227,7 @@ class MilkyPlugin(Plugin):
         if self._self_id <= 0:
             self._start_login_info_retry()
         self._event_stream = MilkyEventStream(self.config, self.handle_inbound_event)
-        await self._event_stream.start()
+        await start_consumer(self.api, self._event_stream.start)
         if self.config.enable_media_download_tool:
             self._register_resource_tool()
             self._register_file_download_tool()
@@ -1211,7 +1212,7 @@ class MilkyPlugin(Plugin):
     def _start_login_info_retry(self) -> None:
         if self._login_info_task is not None and not self._login_info_task.done():
             return
-        self._login_info_task = asyncio.create_task(self._login_info_retry_loop())
+        self._login_info_task = background_task(self.api, self._login_info_retry_loop())
 
     async def _stop_login_info_retry(self) -> None:
         task = self._login_info_task

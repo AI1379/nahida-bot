@@ -12,6 +12,8 @@ import structlog
 
 from nahida_bot.core.exceptions import PluginLoadError, PluginStateError
 from nahida_bot.plugins.api_bridge import RealBotAPI
+from nahida_bot.plugins.catalog import NativeCatalog
+from nahida_bot.plugins.native_api import NativeBotAPI
 from nahida_bot.plugins.commands import CommandRegistry
 from nahida_bot.plugins.permissions import PermissionChecker
 from nahida_bot.plugins.loader import PluginLoader
@@ -69,7 +71,9 @@ class PluginRecord:
     configured_enabled: bool = True
     config_overrides: dict[str, Any] | None = None
     instance: Plugin | None = None
-    api_bridge: RealBotAPI | None = None
+    api_bridge: RealBotAPI | NativeBotAPI | None = None
+    generation: int | None = None
+    restart_required: bool = False
     error_message: str = ""
 
 
@@ -107,7 +111,15 @@ class PluginManager:
         memory_cross_chat_weights: dict[str, float] | None = None,
         speech_service: Any | None = None,
         exec_runner: Any | None = None,
+        *,
+        plugin_backend: str = "python",
+        trusted_plugin_ids: frozenset[str] | None = None,
+        plugin_drain_seconds: float = 5.0,
     ) -> None:
+        if plugin_backend not in ("python", "rust"):
+            raise ValueError("Invalid plugin backend")
+        self.trusted_plugin_ids = trusted_plugin_ids
+        self.catalog = NativeCatalog() if plugin_backend == "rust" else None
         self._event_bus = event_bus
         self._workspace = workspace_manager
         self._memory = memory_store
@@ -130,13 +142,20 @@ class PluginManager:
         self._document_store_manager: Any | None = None
         self._chat_metadata_store: Any | None = None
         self._loader = PluginLoader()
-        self._tool_registry = ToolRegistry()
+        self._tool_registry = ToolRegistry(self.catalog)
         self._handler_registry = HandlerRegistry()
-        self._command_registry = CommandRegistry()
-        self._supplement_registry = PromptSupplementRegistry()
-        self._status_provider_registry = StatusProviderRegistry()
-        self._desktop_surface_registry = DesktopSurfaceRegistry()
-        self.service_registry = PluginServiceRegistry()
+        self._command_registry = CommandRegistry(self.catalog)
+        self._supplement_registry = PromptSupplementRegistry(self.catalog)
+        self._status_provider_registry = StatusProviderRegistry(self.catalog)
+        self._desktop_surface_registry = DesktopSurfaceRegistry(catalog=self.catalog)
+        self.service_registry = PluginServiceRegistry(self.catalog)
+        self._native = None
+        if self.catalog is not None:
+            from nahida_bot.plugins.native_lifecycle import NativeLifecycle
+
+            if channel_registry is not None:
+                channel_registry.bind_catalog(self.catalog)
+            self._native = NativeLifecycle(self, self.catalog, plugin_drain_seconds)
         self._records: dict[str, PluginRecord] = {}
 
     def set_runtime_services(
@@ -210,7 +229,9 @@ class PluginManager:
             self._speech_service = speech_service
         for record in self._records.values():
             if record.api_bridge is not None:
-                record.api_bridge.set_runtime_services(
+                bridge = record.api_bridge
+                host = bridge._host if isinstance(bridge, NativeBotAPI) else bridge
+                host.set_runtime_services(
                     workspace_manager=self._workspace,
                     memory_store=self._memory,
                     message_delivery_store=self._message_delivery_store,
@@ -269,6 +290,21 @@ class PluginManager:
     def get_record(self, plugin_id: str) -> PluginRecord | None:
         """Look up a plugin record by ID."""
         return self._records.get(plugin_id)
+
+    def active_instance(self, plugin_id: str) -> Any | None:
+        """Resolve only an active instance. KB callers receive a fenced port."""
+        record = self.get_record(plugin_id)
+        if record is None or record.state != PluginState.ENABLED:
+            return None
+        if self.catalog is not None:
+            api = record.api_bridge
+            if not isinstance(api, NativeBotAPI) or not self.catalog.core.active(
+                api._calls.lease
+            ):
+                return None
+            if plugin_id == "knowledge_base":
+                return self.catalog.resolve("lifecycle", plugin_id)
+        return record.instance
 
     def list_plugins(self) -> list[PluginRecord]:
         """Return all known plugin records."""
@@ -332,7 +368,11 @@ class PluginManager:
 
     async def load(self, plugin_id: str, *, reload: bool = False) -> None:
         """Load a discovered plugin, optionally doing an explicit reload."""
+        if self._native:
+            await self._native.change(plugin_id, "load", reload=reload)
+            return
         record = self._require_record(plugin_id)
+        self._check_admission(record.manifest)
         self._require_state(
             record,
             PluginState.FOUND,
@@ -361,12 +401,32 @@ class PluginManager:
             record.error_message = str(exc)
             raise
 
-        checker = PermissionChecker(record.manifest)
+        api_bridge = self._create_api(record)
 
-        # TODO: Use a simpler way to inject dependencies into the API bridge
-        # instead of passing everything through the constructor. Maybe a context
-        # object or direct references to the manager's registries and services?
-        api_bridge = RealBotAPI(
+        try:
+            instance = plugin_class(api=api_bridge, manifest=record.manifest)
+        except Exception as exc:  # noqa: BLE001
+            self._loader.unload(record.manifest)
+            record.state = PluginState.ERROR
+            record.error_message = f"{type(exc).__name__}: {exc}"
+            raise PluginLoadError(
+                f"Plugin '{plugin_id}' failed to initialize: {exc}"
+            ) from exc
+        api_bridge.add_decorated_registrations(instance)
+        record.instance = instance
+        record.api_bridge = api_bridge
+        record.state = PluginState.LOADED
+
+        logger.info(
+            "plugin_manager.loaded",
+            plugin_id=plugin_id,
+        )
+        await self._publish_plugin_event("PluginLoaded", record)
+
+    def _create_api(self, record: PluginRecord) -> RealBotAPI:
+        plugin_id = record.manifest.id
+        checker = PermissionChecker(record.manifest)
+        return RealBotAPI(
             plugin_id=plugin_id,
             exec_runner=self._exec_runner,
             manifest=record.manifest,
@@ -399,26 +459,6 @@ class PluginManager:
             speech_service=self._speech_service,
         )
 
-        try:
-            instance = plugin_class(api=api_bridge, manifest=record.manifest)
-        except Exception as exc:  # noqa: BLE001
-            self._loader.unload(record.manifest)
-            record.state = PluginState.ERROR
-            record.error_message = f"{type(exc).__name__}: {exc}"
-            raise PluginLoadError(
-                f"Plugin '{plugin_id}' failed to initialize: {exc}"
-            ) from exc
-        api_bridge.add_decorated_registrations(instance)
-        record.instance = instance
-        record.api_bridge = api_bridge
-        record.state = PluginState.LOADED
-
-        logger.info(
-            "plugin_manager.loaded",
-            plugin_id=plugin_id,
-        )
-        await self._publish_plugin_event("PluginLoaded", record)
-
     async def load_all(self, *, phase: str | None = None) -> None:
         """Load configured plugins. Errors are logged, not raised."""
         for plugin_id in list(self._records):
@@ -435,6 +475,9 @@ class PluginManager:
 
     async def enable(self, plugin_id: str, *, reload: bool = False) -> None:
         """Ensure a plugin is loaded, then activate its lifecycle."""
+        if self._native:
+            await self._native.change(plugin_id, "enable", reload=reload)
+            return
         record = self._require_record(plugin_id)
         self._require_state(
             record,
@@ -491,6 +534,9 @@ class PluginManager:
 
     async def disable(self, plugin_id: str) -> None:
         """Deactivate an enabled plugin and release its loaded instance."""
+        if self._native:
+            await self._native.change(plugin_id, "disable")
+            return
         record = self._require_record(plugin_id)
         self._require_state(record, PluginState.ENABLED)
 
@@ -527,6 +573,9 @@ class PluginManager:
 
     async def reload(self, plugin_id: str) -> None:
         """Re-read a plugin and restore its previous runtime activation level."""
+        if self._native:
+            await self._native.change(plugin_id, "reload")
+            return
         record = self._require_record(plugin_id)
         should_reenable = record.state in (PluginState.ENABLED, PluginState.ERROR)
         was_loaded = record.state == PluginState.LOADED
@@ -540,6 +589,9 @@ class PluginManager:
         manifest_path = record.plugin_dir / "plugin.yaml"
         try:
             new_manifest = parse_manifest(manifest_path)
+            if new_manifest.id != plugin_id:
+                raise PluginLoadError("Plugin ID changed during reload")
+            self._check_admission(new_manifest)
         except Exception as exc:  # noqa: BLE001
             record.state = PluginState.ERROR
             record.error_message = f"{type(exc).__name__}: {exc}"
@@ -561,6 +613,9 @@ class PluginManager:
 
     async def unload(self, plugin_id: str) -> None:
         """Unload a plugin: call on_unload, release resources."""
+        if self._native:
+            await self._native.change(plugin_id, "unload")
+            return
         record = self._require_record(plugin_id)
         self._require_state(record, PluginState.LOADED, PluginState.ERROR)
 
@@ -583,10 +638,16 @@ class PluginManager:
 
     # ── Shutdown ───────────────────────────────────────
 
+    def fence(self) -> None:
+        if self._native:
+            self._native.fence()
+
     async def shutdown_all(self) -> None:
         """Disable and unload all active plugins in reverse insertion order."""
         # Reverse order so that plugins loaded later (which may depend on
         # earlier ones) are shut down first.
+        if self._native:
+            await self._native.close_admission()
         reversed_ids = list(reversed(self._records))
 
         # Disable all enabled plugins. Disable also unloads their instances.
@@ -603,6 +664,35 @@ class PluginManager:
                 PluginState.ERROR,
             ):
                 await self._safe_call(plugin_id, "unload")
+
+        if self.catalog is not None:
+            self.catalog.close_host()
+
+    def _check_admission(self, manifest: PluginManifest) -> None:
+        if manifest.id in ("host.runtime", "host.desktop") or ":" in manifest.id:
+            raise PluginLoadError("Reserved plugin ID")
+        if (
+            self.trusted_plugin_ids is not None
+            and manifest.id not in self.trusted_plugin_ids
+        ):
+            raise PluginLoadError(
+                f"Plugin '{manifest.id}' is not approved for this host"
+            )
+        gateway = manifest.runtimes.gateway
+        if gateway is not None and gateway.isolation != "embedded":
+            raise PluginLoadError(
+                f"Plugin '{manifest.id}' requires an unavailable isolated host"
+            )
+
+    @property
+    def catalog_status(self) -> dict[str, Any]:
+        return {
+            "backend": "rust" if self.catalog else "python",
+            "restart_required": sum(
+                record.restart_required for record in self._records.values()
+            ),
+            **(self.catalog.snapshot if self.catalog else {}),
+        }
 
     # ── Internal Helpers ───────────────────────────────
 

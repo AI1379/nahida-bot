@@ -91,7 +91,11 @@ class FeishuEventStream:
             and thread.is_alive()
             and threading.current_thread() is not thread
         ):
-            thread.join(timeout=5.0)
+            await asyncio.to_thread(thread.join, 5.0)
+            if thread.is_alive():
+                raise RuntimeError(
+                    "Feishu consumer did not drain; host restart required"
+                )
         self._thread = None
         self._sdk_loop = None
         self._sdk_client = None

@@ -295,7 +295,9 @@ class AgentOrchestrator:
             # targets the chat the user actually spoke to (issue #41).
             chat_address=session_ctx.chat_address,
         )
-        with independent_deadline_scope():
+        from nahida_bot.core.task_runtime.permits import independent_tool_call
+
+        with independent_deadline_scope(), independent_tool_call():
             run.asyncio_task = asyncio.create_task(
                 self._run_subagent(run, payload, spec)
             )

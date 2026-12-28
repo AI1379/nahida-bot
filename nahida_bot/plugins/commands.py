@@ -9,6 +9,8 @@ are defined in nahida_bot_sdk.commands. Internal infrastructure stays here.
 from __future__ import annotations
 
 import re
+from collections.abc import MutableMapping
+from nahida_bot.plugins.catalog import CatalogView, NativeCatalog
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
@@ -55,13 +57,17 @@ class CommandEntry:
 class CommandRegistry:
     """Registry mapping command names and aliases to their handlers."""
 
-    def __init__(self) -> None:
-        self._commands: dict[str, CommandEntry] = {}  # name/alias → entry
+    def __init__(self, catalog: NativeCatalog | None = None) -> None:
+        self._commands: MutableMapping[str, CommandEntry] = (
+            catalog.view("command") if catalog else {}
+        )
         self.permits: PermitPool | None = None
         self._epoch = 0
         self._generations: dict[str, int] = {}
 
     def generation(self, command: str) -> int:
+        if isinstance(self._commands, CatalogView):
+            return self._commands.generation(command)
         return self._generations.get(command, 0)
 
     def register(self, entry: CommandEntry) -> None:

@@ -28,6 +28,17 @@ async def get_coordination(
     }
 
 
+@router.get("/api/plugin-catalog")
+async def get_plugin_catalog(
+    response: Response, app=Depends(get_application)
+) -> dict[str, int | str]:
+    """Expose the selected backend and bounded counts only."""
+    response.headers["Cache-Control"] = "no-store"
+    if app.plugin_manager is None:
+        raise HTTPException(503, "Plugin manager not initialized")
+    return app.plugin_manager.catalog_status
+
+
 @router.get("/api/performance", response_model=Dashboard)
 async def get_performance(
     response: Response,

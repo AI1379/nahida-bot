@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from collections.abc import Iterator
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -15,6 +16,7 @@ from nahida_bot.core.events import MessagePayload, MessageSending, MessageSent
 from nahida_bot.core.performance.events import timed
 from nahida_bot.core.task_runtime.effects import Effect, digest, fresh_operation
 from nahida_bot.core.task_runtime.permits import Boundary
+from nahida_bot.core.task_runtime.dispatch import dispatch_guarded, Admission
 from nahida_bot_sdk.messaging import (
     ChatContext,
     InboundMessage,
@@ -147,9 +149,9 @@ async def send_channel_message(
         else outbound_payload(target, channel, message)
     )
 
-    async def dispatch() -> str:
+    async def dispatch(admit: Admission) -> str:
         with timed("delivery_ms"):
-            ack = await service.send_message(target, message)
+            ack = await dispatch_guarded(service.send_message, admit, target, message)
             if not isinstance(ack, str) or not ack.strip():
                 raise DeliveryError(
                     "Channel did not acknowledge delivery; do not blindly retry"
@@ -162,7 +164,14 @@ async def send_channel_message(
     if store is None:
         if event_bus is not None:
             await event_bus.publish(MessageSending(payload=payload, source=source))
-        message_id = await dispatch()
+
+        @contextmanager
+        def untracked() -> Iterator[None]:
+            if admission_check is not None:
+                admission_check()
+            yield
+
+        message_id = await dispatch(untracked)
     else:
         if admission_check:
             admission_check()
@@ -190,24 +199,29 @@ async def send_channel_message(
                 return attempt.receipt
             if event_bus is not None:
                 await event_bus.publish(MessageSending(payload=payload, source=source))
-            if (
-                registry.get(channel) is not service
-                or registry.generation(channel) != generation
-            ):
-                raise DeliveryError("Channel changed before dispatch")
-            if digest(channel, target, asdict(message)) != bound:
-                raise DeliveryError("Message changed before dispatch")
-            if admission_check:
-                admission_check()
-            if callable(check):
-                check(target, message)
-            with (
-                approved.consume(pool, binding())
-                if approved and pool
-                else nullcontext()
-            ):
-                attempt.started = True
-                attempt.receipt = message_id = await dispatch()
+
+            @contextmanager
+            def admit() -> Iterator[None]:
+                if (
+                    registry.get(channel) is not service
+                    or registry.generation(channel) != generation
+                ):
+                    raise DeliveryError("Channel changed before dispatch")
+                if digest(channel, target, asdict(message)) != bound:
+                    raise DeliveryError("Message changed before dispatch")
+                if admission_check:
+                    admission_check()
+                if callable(check):
+                    check(target, message)
+                with (
+                    approved.consume(pool, binding())
+                    if approved and pool
+                    else nullcontext()
+                ):
+                    attempt.started = True
+                    yield
+
+            attempt.receipt = message_id = await dispatch(admit)
     if event_bus is not None:
         try:
             address = _delivered_address(channel, target, message, payload)

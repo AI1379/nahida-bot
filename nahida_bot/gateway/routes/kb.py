@@ -101,8 +101,13 @@ def _require_kb_plugin(app) -> Any:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Plugin manager not initialized",
         )
-    record = manager.get_record("knowledge_base")
-    plugin = getattr(record, "instance", None) if record is not None else None
+    from nahida_bot.plugins.manager import PluginManager
+
+    if isinstance(manager, PluginManager):
+        plugin = manager.active_instance("knowledge_base")
+    else:
+        record = manager.get_record("knowledge_base")
+        plugin = getattr(record, "instance", None) if record is not None else None
     required = (
         "list_collection_summaries",
         "get_collection_summary",

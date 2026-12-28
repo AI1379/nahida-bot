@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, MutableMapping
+from nahida_bot.plugins.catalog import NativeCatalog
 from dataclasses import dataclass
 
 import structlog
@@ -44,8 +46,15 @@ class DesktopSurfaceProviderEntry:
 class DesktopSurfaceRegistry:
     """Tracks active providers and resolves a snapshot for one Desktop node."""
 
-    def __init__(self, *, provider_timeout_seconds: float = 5.0) -> None:
-        self._entries: dict[str, DesktopSurfaceProviderEntry] = {}
+    def __init__(
+        self,
+        *,
+        provider_timeout_seconds: float = 5.0,
+        catalog: NativeCatalog | None = None,
+    ) -> None:
+        self._entries: MutableMapping[str, DesktopSurfaceProviderEntry] = (
+            catalog.view("surface") if catalog else {}
+        )
         self._provider_timeout_seconds = provider_timeout_seconds
         self._change_callback: DesktopSurfaceChangeCallback | None = None
 
@@ -151,8 +160,11 @@ class DesktopSurfaceRegistry:
         callback = self._change_callback
         if callback is None:
             return
+        # A queued refresh belongs to the Desktop session, never to the
+        # authorization, attachments or tool deadline of the triggering user.
+        context = contextvars.Context()
         try:
-            result = callback()
+            result = context.run(callback)
         except Exception:  # noqa: BLE001 - sync must not break plugin lifecycle
             logger.exception("desktop_surface.change_callback_failed")
             return
@@ -160,7 +172,7 @@ class DesktopSurfaceRegistry:
             return
         guarded = self._await_change_callback(result)
         try:
-            asyncio.ensure_future(guarded)
+            context.run(asyncio.ensure_future, guarded)
         except RuntimeError:
             # Registration can happen in a synchronous unit test without a loop.
             guarded.close()

@@ -13,6 +13,8 @@ Nahida Bot 从 YAML 文件、`.env` 文件和环境变量读取配置。值的�
 
 ## 顶层设置
 
+`agent_runtime.coordination_backend` 与 `agent_runtime.plugin_backend` 分别控制[会话协调](./session-coordination.md)和[插件目录](./plugin-catalog.md)，都可选 `python` 或 `rust`，默认 `python`。两项都需要排空并重启后切换。宿主入口通过 `--runtime` 独立选择。
+
 | 键 | 类型 | 默认值 | 说明 |
 |----|------|--------|------|
 | `app_name` | `str` | `"Nahida Bot"` | 应用名称，用于日志、生命周期事件和 memory dreaming prompt |

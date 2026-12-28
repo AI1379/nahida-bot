@@ -12,6 +12,7 @@ doctest = false
 
 [dependencies]
 nahida-exec-runner = { path = "../exec-runner" }
+nahida-plugin-core = { path = "../plugin-core" }
 nahida-session-core = { path = "../session-core" }
 pyo3 = { version = "0.27.2" }
 pyo3-async-runtimes = { version = "0.27", features = ["tokio-runtime"] }

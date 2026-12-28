@@ -618,23 +618,17 @@ class CronTools:
             # WebAPI mutations already pass through the authenticated Gateway
             # boundary and do not carry a channel sender context.
             return None
-        event_bus = getattr(self._api, "_event_bus", None)
-        app = getattr(getattr(event_bus, "context", None), "app", None)
-        gate = getattr(app, "_authorization_gate", None)
-        if gate is None or not getattr(gate, "enabled", False):
-            return None
         from nahida_bot.identity.authorization import ActionDenied, NotAuthorized
+        from nahida_bot.plugins.m5_ports import review_script
 
-        address = typed_address_from_session_context(context)
+        authorize = getattr(self._api, "authorize_cron_script", None)
         try:
-            await gate.authorize_call(
-                "exec",
-                context.actor_account_key,
-                {"command": command, "working_dir": working_dir},
-                chat_address=address.chat_key if address is not None else "",
-                user_request=prompt,
-                tool_description="Persist a recurring host shell script; it will be reviewed again at execution.",
-            )
+            if authorize is not None:
+                await authorize(command=command, working_dir=working_dir, prompt=prompt)
+            else:
+                await review_script(
+                    self._api, command=command, working_dir=working_dir, prompt=prompt
+                )
         except (NotAuthorized, ActionDenied) as exc:
             return f"Error: {exc}"
         return None

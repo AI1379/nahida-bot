@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from uuid import uuid4
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, cast
 
@@ -85,6 +86,7 @@ class _EventRegistration:
     adapted_handler: Callable[..., Awaitable[None]] | None = None
     subscription: Any | None = None
     active: bool = False
+    registration_id: str = field(default_factory=lambda: uuid4().hex)
 
 
 @dataclass(slots=True)
@@ -402,11 +404,13 @@ class RealBotAPI(PluginServiceAPI):
             return {"account_key": account_key, "unlinked": changed}
         raise ValueError(f"unknown identity action: {action}")
 
-    def _admission_check(self) -> Callable[[], None] | None:
+    def _admission_check(
+        self, capability: str = "send_message"
+    ) -> Callable[[], None] | None:
         """An old plugin instance cannot publish or start new work after disable."""
         from nahida_bot.core.channel_registry import ChannelRegistry
 
-        if (
+        if self._native_check is None and (
             not isinstance(self._channel_registry, ChannelRegistry)
             or self._channel_registry.coordination_store is None
         ):
@@ -416,6 +420,8 @@ class RealBotAPI(PluginServiceAPI):
         def check() -> None:
             if not self._registrations_active or generation != self._generation:
                 raise PermissionError("Plugin registration expired")
+            if self._native_check:
+                self._native_check(capability)
 
         return check
 
@@ -1698,14 +1704,18 @@ class RealBotAPI(PluginServiceAPI):
         self._permissions.check_plugin_data_write()
         if self._plugin_data_repo is None:
             raise RuntimeError("Plugin data store is not available")
-        await self._plugin_data_repo.set(self._plugin_id, key, value)
+        await self._plugin_data_repo.set(
+            self._plugin_id, key, value, **self._write_guard("plugin_data_set")
+        )
 
     async def plugin_data_delete(self, key: str) -> bool:
         """Delete a key from this plugin's data store."""
         self._permissions.check_plugin_data_write()
         if self._plugin_data_repo is None:
             raise RuntimeError("Plugin data store is not available")
-        return await self._plugin_data_repo.delete(self._plugin_id, key)
+        return await self._plugin_data_repo.delete(
+            self._plugin_id, key, **self._write_guard("plugin_data_delete")
+        )
 
     async def plugin_data_list(self, prefix: str = "") -> dict[str, Any]:
         """List key-value pairs, optionally filtered by key prefix."""
@@ -1730,14 +1740,18 @@ class RealBotAPI(PluginServiceAPI):
         self._permissions.check_plugin_secrets_write()
         if self._plugin_secret_repo is None:
             raise RuntimeError("Plugin secret store is not available")
-        await self._plugin_secret_repo.set(self._plugin_id, key, secret)
+        await self._plugin_secret_repo.set(
+            self._plugin_id, key, secret, **self._write_guard("plugin_secret_set")
+        )
 
     async def plugin_secret_delete(self, key: str) -> bool:
         """Delete one opaque secret owned by this plugin."""
         self._permissions.check_plugin_secrets_write()
         if self._plugin_secret_repo is None:
             raise RuntimeError("Plugin secret store is not available")
-        return await self._plugin_secret_repo.delete(self._plugin_id, key)
+        return await self._plugin_secret_repo.delete(
+            self._plugin_id, key, **self._write_guard("plugin_secret_delete")
+        )
 
     # ── Workspace ──────────────────────────────────────
 
@@ -2627,7 +2641,7 @@ class RealBotAPI(PluginServiceAPI):
         if self._task_manager is None:
             coro.close()
             raise RuntimeError("TaskManager is not available")
-        check = self._admission_check()
+        check = self._admission_check("spawn_task")
         if check is None:
             self._task_manager.spawn(
                 name=name, coro=coro, owner=self._plugin_id, kind=kind
@@ -2658,7 +2672,7 @@ class RealBotAPI(PluginServiceAPI):
         """Spawn a periodic task owned by this plugin."""
         if self._task_manager is None:
             raise RuntimeError("TaskManager is not available")
-        check = self._admission_check()
+        check = self._admission_check("spawn_interval_task")
         if check is None:
             self._task_manager.spawn_interval(
                 name=name,

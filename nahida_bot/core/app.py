@@ -186,6 +186,10 @@ class Application:
 
         try:
             # Resolve the complete binding before enabling any plugin or process.
+            if self.settings.agent_runtime.plugin_backend == "rust":
+                from nahida_bot.plugins.catalog import require_plugin_native
+
+                require_plugin_native()
             if self.settings.agent_runtime.coordination_backend == "rust":
                 self._coordinator_native = require_native()
                 self.channel_registry.delivery_permits = (
@@ -239,6 +243,9 @@ class Application:
             )
             self.plugin_manager = PluginManager(
                 event_bus=self.event_bus,
+                plugin_backend=self.settings.agent_runtime.plugin_backend,
+                trusted_plugin_ids=self.settings.agent_runtime.trusted_plugin_ids,
+                plugin_drain_seconds=self.settings.agent_runtime.plugin_drain_seconds,
                 exec_runner=self.exec_runner,
                 channel_registry=self.channel_registry,
                 webhost_service=self.webhost_service,
@@ -1129,14 +1136,13 @@ class Application:
         """Discover one built-in plugin package by module name."""
         if self.plugin_manager is None:
             return
-        try:
-            module = importlib.import_module(module_name)
-        except ImportError:
-            return
-        module_file = getattr(module, "__file__", None)
-        if module_file is None:
-            return
-        await self.plugin_manager.discover([Path(module_file).parent])
+        # Package __init__ may import the plugin implementation. Discovery
+        # must read its manifest before deciding whether imports are allowed.
+        package = (
+            Path(__file__).resolve().parents[1].joinpath(*module_name.split(".")[1:])
+        )
+        if (package / "plugin.yaml").is_file():
+            await self.plugin_manager.discover([package])
 
     def _inject_plugin_configs(self) -> None:
         """Apply plugin config and framework-reserved lifecycle settings."""
@@ -1366,6 +1372,11 @@ class Application:
                     )
                 if self.orchestration_service is not None:
                     await self.orchestration_service.shutdown(timeout=0.0)
+                if (
+                    self.plugin_manager is not None
+                    and self.settings.agent_runtime.plugin_backend == "rust"
+                ):
+                    self.plugin_manager.fence()
                 await self.task_manager.shutdown(timeout=10.0)
                 if self.memory_postprocessor is not None:
                     await self.memory_postprocessor.close(timeout=0.0)
@@ -1413,6 +1424,11 @@ class Application:
                         ),
                     )
                 # Stop every producer before draining committed-turn maintenance.
+                if (
+                    self.plugin_manager is not None
+                    and self.settings.agent_runtime.plugin_backend == "rust"
+                ):
+                    self.plugin_manager.fence()
                 await self.task_manager.shutdown(timeout=10.0)
                 if self.memory_postprocessor is not None:
                     await self.memory_postprocessor.close(
@@ -1591,10 +1607,7 @@ class Application:
         """
         if self.plugin_manager is None:
             return None
-        record = self.plugin_manager.get_record("knowledge_base")
-        if record is None:
-            return None
-        return record.instance
+        return self.plugin_manager.active_instance("knowledge_base")
 
     @property
     def is_started(self) -> bool:

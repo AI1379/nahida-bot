@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from nahida_bot_sdk.runtime import background_task
 import json
 import random
 import re
@@ -289,7 +290,7 @@ class ConversationJoinerPlugin(Plugin):
         if not cfg.enabled:
             return
 
-        task = asyncio.create_task(self._handle_observed(event, address, cfg))
+        task = background_task(self.api, self._handle_observed(event, address, cfg))
         self._tasks.add(task)
         task.add_done_callback(self._on_task_done)
 
@@ -308,8 +309,8 @@ class ConversationJoinerPlugin(Plugin):
         cfg = effective_group_config(self._config, address.chat_key)
         if not cfg.enabled:
             return
-        task = asyncio.create_task(
-            self._remember_triggered_observation(message, address, cfg)
+        task = background_task(
+            self.api, self._remember_triggered_observation(message, address, cfg)
         )
         self._tasks.add(task)
         task.add_done_callback(self._on_task_done)
@@ -364,7 +365,9 @@ class ConversationJoinerPlugin(Plugin):
             ),
             source="poke",
         )
-        task = asyncio.create_task(self._handle_observed(synthetic_event, address, cfg))
+        task = background_task(
+            self.api, self._handle_observed(synthetic_event, address, cfg)
+        )
         self._tasks.add(task)
         task.add_done_callback(self._on_task_done)
 
@@ -1151,14 +1154,15 @@ class ConversationJoinerPlugin(Plugin):
         engagement_cfg: EngagementConfig,
         session_id: str,
     ) -> None:
-        task = asyncio.create_task(
+        task = background_task(
+            self.api,
             self._window_flush_callback(
                 chat_key,
                 address,
                 cfg,
                 engagement_cfg,
                 session_id,
-            )
+            ),
         )
         self._tasks.add(task)
         task.add_done_callback(self._on_task_done)
@@ -1469,7 +1473,8 @@ class ConversationJoinerPlugin(Plugin):
         # defer that feedback until the request releases the lock instead.
         lock = self._locks.setdefault(chat_key, asyncio.Lock())
         if lock.locked():
-            task = asyncio.create_task(
+            task = background_task(
+                self.api,
                 self._apply_message_sent_feedback(event, chat_key),
             )
             self._tasks.add(task)
@@ -1626,7 +1631,8 @@ class ConversationJoinerPlugin(Plugin):
     ) -> None:
         """Start or replace the NO_REPLY monitor for one chat."""
         self._cancel_monitor(chat_key)
-        monitor = asyncio.create_task(
+        monitor = background_task(
+            self.api,
             self._monitor_agent_run(
                 chat_key,
                 session_id,

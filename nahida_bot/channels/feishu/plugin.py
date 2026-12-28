@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from nahida_bot_sdk.runtime import background_task, after_activation
 import json
 import time
 import uuid as uuid_module
@@ -151,7 +152,7 @@ class FeishuPlugin(Plugin):
         if not self._self_open_id:
             self._start_bot_info_retry()
         self._event_stream = FeishuEventStream(self.config, self.handle_inbound_event)
-        self._event_stream.start()
+        after_activation(self.api, self._event_stream.start)
         if self.config.enable_media_download_tool:
             self._register_file_download_tool()
         logger.info("feishu.event_stream_started", channel=self.channel_id)
@@ -788,7 +789,7 @@ class FeishuPlugin(Plugin):
     def _start_bot_info_retry(self) -> None:
         if self._bot_info_task is not None and not self._bot_info_task.done():
             return
-        self._bot_info_task = asyncio.create_task(self._bot_info_retry_loop())
+        self._bot_info_task = background_task(self.api, self._bot_info_retry_loop())
 
     async def _stop_bot_info_retry(self) -> None:
         task = self._bot_info_task

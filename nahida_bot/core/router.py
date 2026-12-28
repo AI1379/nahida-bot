@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import OrderedDict, deque
-from contextlib import aclosing, nullcontext, suppress
+from contextlib import aclosing, contextmanager, nullcontext, suppress
+from collections.abc import Iterator
+from nahida_bot.core.task_runtime.dispatch import dispatch_guarded
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
@@ -2111,17 +2113,32 @@ class MessageRouter:
             ):
                 if attempt and attempt.receipt:
                     raise EffectUnconfirmed("Command already dispatched")
-                if self._commands.get(entry.name) is not entry or issued != binding():
-                    raise PermissionError("Command registration has expired")
-                with issued.consume(permits, binding()) if permits else nullcontext():
-                    if attempt:
-                        attempt.started = True
-                    result = await entry.handler(
-                        args=args, inbound=inbound, session_id=session_id
-                    )
-                    if attempt:
-                        attempt.receipt = "handler_returned"
-                    return result
+
+                @contextmanager
+                def admit() -> Iterator[None]:
+                    if (
+                        issued is None
+                        or self._commands.get(entry.name) is not entry
+                        or issued != binding()
+                    ):
+                        raise PermissionError("Command registration has expired")
+                    with (
+                        issued.consume(permits, binding()) if permits else nullcontext()
+                    ):
+                        if attempt:
+                            attempt.started = True
+                        yield
+
+                result = await dispatch_guarded(
+                    entry.handler,
+                    admit,
+                    args=args,
+                    inbound=inbound,
+                    session_id=session_id,
+                )
+                if attempt:
+                    attempt.receipt = "handler_returned"
+                return result
 
         try:
             return await asyncio.wait_for(

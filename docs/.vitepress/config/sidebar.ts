@@ -10,6 +10,7 @@ export const sidebar: DefaultTheme.Sidebar = {
         { text: "开发规范", link: "/guide/development" },
         { text: "配置参考", link: "/guide/configuration" },
         { text: "会话协调与回退", link: "/guide/session-coordination" },
+        { text: "插件目录与 SDK", link: "/guide/plugin-catalog" },
         { text: "运行时性能面板", link: "/guide/runtime-performance" },
         { text: "CalDAV 提醒事项与日历", link: "/guide/caldav" },
       ],

@@ -64,7 +64,7 @@ class Probe(Plugin):
 
 
 @contextmanager
-def boot(tmp_path, binary, *, embedded, backend, token):
+def boot(tmp_path, binary, *, embedded, backend, token, plugin_backend=None):
     port = _free_port()
     cfg, empty = _write_minimal_config(tmp_path, port, runner_backend="python")
     data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
@@ -74,6 +74,12 @@ def boot(tmp_path, binary, *, embedded, backend, token):
         processes={"enabled": False},
         scheduler={"memory_dreaming_enabled": False},
     )
+    if plugin_backend is not None:
+        data["agent_runtime"]["plugin_backend"] = plugin_backend
+        data["plugin_paths"].append(str(REPO_ROOT / "plugins" / "echo"))
+        data["todo"] = {"enabled": True}
+        data["notification-router"] = {"enabled": True}
+        data["daily-brief"] = {"enabled": True}
     data["webapi"]["auth_token"] = token
     cfg.write_text(yaml.safe_dump(data), encoding="utf-8")
     common = ["--config-yaml", str(cfg), "--env", str(empty)]
@@ -136,9 +142,14 @@ def boot(tmp_path, binary, *, embedded, backend, token):
     try:
         _wait_for_health(port, proc, timeout=70)
         mode = json.loads((tmp_path / "mode.json").read_text())
-        assert mode["lane"] == (
-            "NativeSessionLane" if backend == "rust" else "SessionLane"
-        )
+        if plugin_backend is None:
+            assert mode["lane"] == (
+                "NativeSessionLane" if backend == "rust" else "SessionLane"
+            )
+        else:
+            assert mode["sdk"] == (
+                "NativeBotAPI" if plugin_backend == "rust" else "RealBotAPI"
+            )
         assert mode["embedded"] is embedded
         if embedded:
             assert mode["pid"] == proc.pid

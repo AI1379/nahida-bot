@@ -262,6 +262,8 @@ def _record_to_response(record: PluginRecord) -> PluginSummaryResponse:
     config = manifest.config or {}
     return PluginSummaryResponse(
         id=manifest.id,
+        generation=record.generation,
+        restart_required=record.restart_required,
         name=manifest.name,
         version=manifest.version,
         description=manifest.description,

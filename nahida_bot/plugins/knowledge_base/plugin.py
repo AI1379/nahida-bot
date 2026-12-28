@@ -30,7 +30,6 @@ from nahida_bot.agent.retrieval import (
 )
 from nahida_bot.agent.storage.embedding import RoutedEmbeddingProvider
 from nahida_bot.agent.storage.models import SearchResult
-from nahida_bot.agent.storage.vector import SQLiteVecIndex
 from nahida_bot.plugins.base import (
     CommandHandlerResult,
     InboundMessage,
@@ -109,13 +108,13 @@ class KnowledgeBasePlugin(Plugin):
     def __init__(self, api: Any, manifest: Any) -> None:
         super().__init__(api, manifest)
         self._config = parse_kb_config(self.manifest.config)
-        self._manager: Any = None  # DocumentStoreManager — set in on_load
+        self._manager: Any = None  # Collection operations, resolved during load.
         self._embedding_provider: Any | None = None
         self._vector_indexes: dict[str, Any | None] = {}
         self._embedded_collections: set[str] = set()
         self._embedding_locks: dict[str, asyncio.Lock] = {}
         self._embedding_dimensions = self._config.embedding.dimensions
-        self._embedding_tasks: dict[str, asyncio.Task[None]] = {}
+        self._embedding_tasks: set[asyncio.Task[None]] = set()
         self._embedding_status: dict[str, str] = {}  # "idle" | "embedding" | "embedded"
         self._dream_promotion_task: asyncio.Task[None] | None = None
 
@@ -135,7 +134,11 @@ class KnowledgeBasePlugin(Plugin):
         self._register_tool()
         self._register_command()
         await self._register_supplement()
-        self._start_dream_promotion_loop()
+        defer = getattr(self.api, "defer_until_active", None)
+        if callable(defer):
+            defer(self._start_dream_promotion_loop)
+        else:
+            self._start_dream_promotion_loop()
 
         self.api.logger.info(
             "kb.loaded",
@@ -147,13 +150,11 @@ class KnowledgeBasePlugin(Plugin):
         # cancel any in-flight background embedding tasks so they don't outlive
         # the plugin (orphaned coroutines would write to a torn-down store and
         # surface as "Task exception was never retrieved").
-        for task in list(self._embedding_tasks.values()):
+        pending = tuple(self._embedding_tasks)
+        for task in pending:
             task.cancel()
-        for task in list(self._embedding_tasks.values()):
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         self._embedding_tasks.clear()
         if self._dream_promotion_task is not None:
             self._dream_promotion_task.cancel()
@@ -170,7 +171,8 @@ class KnowledgeBasePlugin(Plugin):
         config = self._config.dream_promotion
         if not config.enabled:
             return
-        self._dream_promotion_task = asyncio.create_task(
+        spawn = getattr(self.api, "create_background_task", asyncio.create_task)
+        self._dream_promotion_task = spawn(
             self._dream_promotion_loop(), name="kb-dream-promotion"
         )
         self.api.logger.info(
@@ -837,11 +839,15 @@ class KnowledgeBasePlugin(Plugin):
         """Delete a collection, its documents, and persisted metadata."""
         collection_name = self._validate_collection_name(collection_name)
         manager = self._require_manager()
+        if manager.get(collection_name) is None:
+            raise LookupError(f"Collection '{collection_name}' not found.")
+        # A split collection owns its engine until delete_collection returns.
+        # Never resolve an absent collection against the shared database.
+        await self._drop_vector_index(collection_name)
         deleted = await manager.delete_collection(collection_name)
         if not deleted:
             raise LookupError(f"Collection '{collection_name}' not found.")
 
-        await self._drop_vector_index(collection_name)
         await self._remove_collection_meta(collection_name)
         self._embedded_collections.discard(collection_name)
         await self._refresh_supplement()
@@ -1120,11 +1126,12 @@ class KnowledgeBasePlugin(Plugin):
                     )
             except Exception:
                 self._embedding_status[collection_name] = "idle"
-            finally:
-                self._embedding_tasks.pop(collection_name, None)
 
-        task = asyncio.create_task(_background())
-        self._embedding_tasks[collection_name] = task
+        # Track every job, even when imports overlap for one collection.
+        spawn = getattr(self.api, "create_background_task", asyncio.create_task)
+        task = spawn(_background(), name="kb-embedding")
+        self._embedding_tasks.add(task)
+        task.add_done_callback(self._embedding_tasks.discard)
 
     async def _refresh_embeddings_after_import(
         self,
@@ -1218,13 +1225,8 @@ class KnowledgeBasePlugin(Plugin):
             self._vector_indexes[collection_name] = None
             return None
 
-        index = SQLiteVecIndex(
-            manager.engine_for(collection_name),
-            dimensions=dimensions,
-            table_name=f"kb_{collection_name}_embedding_vec",
-            map_table=f"kb_{collection_name}_vec_map",
-        )
         try:
+            index = manager.vector_index(collection_name, dimensions=dimensions)
             await index.setup()
         except Exception as exc:
             self.api.logger.warning(
@@ -1265,20 +1267,11 @@ class KnowledgeBasePlugin(Plugin):
         vector_index = self._vector_indexes.pop(collection_name, None)
         if vector_index is None:
             manager = self._require_manager()
-            engine_for = getattr(manager, "engine_for", None)
-            engine: Any | None
-            engine = (
-                engine_for(collection_name)
-                if callable(engine_for)
-                else getattr(manager, "engine", None)
-            )
-            if engine is None:
+            factory = getattr(manager, "vector_index", None)
+            if not callable(factory):
                 return
-            vector_index = SQLiteVecIndex(
-                engine,
-                dimensions=max(1, self._embedding_dimensions),
-                table_name=f"kb_{collection_name}_embedding_vec",
-                map_table=f"kb_{collection_name}_vec_map",
+            vector_index = factory(
+                collection_name, dimensions=max(1, self._embedding_dimensions)
             )
         drop = getattr(vector_index, "drop", None)
         if not callable(drop):

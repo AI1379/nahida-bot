@@ -78,6 +78,8 @@ class SystemActionResponse(BaseModel):
 
 class PluginSummaryResponse(BaseModel):
     id: str
+    generation: int | None = None
+    restart_required: bool = False
     name: str
     version: str
     description: str = ""

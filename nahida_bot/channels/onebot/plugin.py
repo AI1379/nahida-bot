@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from nahida_bot_sdk.runtime import start_consumer
+
 import hashlib
 import json
 import os
@@ -91,7 +93,7 @@ class OneBotPlugin(Plugin):
                 self._config,
                 on_event=self.handle_inbound_event,
             )
-            await self._connection.start()
+            await start_consumer(self.api, self._connection.start)
             logger.info("onebot.event_stream_started", channel=self.channel_id)
 
         if self._config.enable_media_download_tool:

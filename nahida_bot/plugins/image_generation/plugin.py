@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Coroutine
+from typing import Any, Coroutine, cast
 
 from nahida_bot.core.chat_address import (
     typed_address_from_session_context as _typed_address_from_session_context,
@@ -525,6 +525,11 @@ class ImageGenerationPlugin(Plugin):
         """
 
         async def resolver() -> Any:
+            resolve = getattr(self.api, "resolve_image_token", None)
+            if callable(resolve):
+                return await cast(Callable[[str], Awaitable[Any]], resolve)(
+                    backend.provider_id
+                )
             get_manager = getattr(self.api, "get_provider_manager", None)
             manager: Any = get_manager() if callable(get_manager) else None
             if manager is None:

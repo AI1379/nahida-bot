@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from nahida_bot_sdk.runtime import background_task
 import hashlib
 import hmac
 import json
@@ -483,7 +484,7 @@ class GitHubChannelPlugin(Plugin):
     def _start_bot_login_retry(self) -> None:
         if self._bot_info_task is not None and not self._bot_info_task.done():
             return
-        self._bot_info_task = asyncio.create_task(self._bot_login_retry_loop())
+        self._bot_info_task = background_task(self.api, self._bot_login_retry_loop())
 
     async def _stop_bot_login_retry(self) -> None:
         task = self._bot_info_task
@@ -508,7 +509,7 @@ class GitHubChannelPlugin(Plugin):
     # ── task management ───────────────────────────────────────────
 
     def _spawn_task(self, coro: Any) -> None:
-        task = asyncio.create_task(coro)
+        task = background_task(self.api, coro)
         self._background_tasks.add(task)
 
         def _discard(done: asyncio.Task[None]) -> None:

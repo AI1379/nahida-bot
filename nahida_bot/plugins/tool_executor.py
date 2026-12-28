@@ -9,6 +9,7 @@ from typing import Iterator
 from nahida_bot.agent.loop import ToolExecutionResult, ToolExecutor
 from nahida_bot.agent.providers import ToolCall, ToolDefinition
 from nahida_bot.core.task_runtime.permits import PermitBatch, PermitPool
+from nahida_bot.core.task_runtime.dispatch import dispatch_guarded
 from nahida_bot.core.task_runtime.effects import EffectUnconfirmed
 from nahida_bot.db.repositories.coordination import (
     CoordinationConflict,
@@ -16,6 +17,7 @@ from nahida_bot.db.repositories.coordination import (
 )
 from nahida_bot.plugins.registry import ToolEntry, ToolRegistry
 from nahida_bot.plugins.tooling import ToolFailure
+from nahida_bot.plugins.plugin_calls import PluginCallbackError
 from nahida_bot.core.exec_runner import ExecCommandError, ExecRunner
 
 
@@ -116,40 +118,49 @@ class RegistryToolExecutor(ToolExecutor):
             ) as attempt:
                 if attempt and attempt.receipt:
                     raise EffectUnconfirmed("Already dispatched")
-                invocation = nullcontext()
-                if pool is not None and batch is not None:
-                    # Storage can yield. Bind and consume *after* it, without
-                    # another await before entering the registered handler.
-                    try:
-                        permit = batch.acquire(pool, self._registry, entry, tool_call)
-                        invocation = batch.invoking(pool, permit)
-                    except BlockingIOError as exc:
-                        raise _InvocationBusy from exc
-                    except (
-                        PermissionError,
-                        ValueError,
-                        TypeError,
-                        OverflowError,
-                        RecursionError,
-                    ) as exc:
-                        raise _InvocationDenied from exc
-                with invocation:
-                    if attempt:
-                        attempt.started = True
-                    result = await entry.handler(**tool_call.arguments)
-                    if attempt:
-                        if (
-                            isinstance(result, ToolFailure)
-                            and result.code == "effect_unconfirmed"
-                        ):
-                            raise EffectUnconfirmed("Tool receipt lost")
-                        # Only attest to the return from this handler. Network
-                        # delivery and exec cleanup have separate evidence.
-                        attempt.receipt = (
-                            "handler_failed"
-                            if isinstance(result, ToolFailure)
-                            else "handler_returned"
-                        )
+
+                @contextmanager
+                def admit() -> Iterator[None]:
+                    invocation = nullcontext()
+                    if pool is not None and batch is not None:
+                        # Storage can yield. Bind and consume *after* it, without
+                        # another await before entering the registered handler.
+                        try:
+                            permit = batch.acquire(
+                                pool, self._registry, entry, tool_call
+                            )
+                            invocation = batch.invoking(pool, permit)
+                        except BlockingIOError as exc:
+                            raise _InvocationBusy from exc
+                        except (
+                            PermissionError,
+                            ValueError,
+                            TypeError,
+                            OverflowError,
+                            RecursionError,
+                        ) as exc:
+                            raise _InvocationDenied from exc
+                    with invocation:
+                        if attempt:
+                            attempt.started = True
+                        yield
+
+                result = await dispatch_guarded(
+                    entry.handler, admit, **tool_call.arguments
+                )
+                if attempt:
+                    if (
+                        isinstance(result, ToolFailure)
+                        and result.code == "effect_unconfirmed"
+                    ):
+                        raise EffectUnconfirmed("Tool receipt lost")
+                    # Only attest to the return from this handler. Network
+                    # delivery and exec cleanup have separate evidence.
+                    attempt.receipt = (
+                        "handler_failed"
+                        if isinstance(result, ToolFailure)
+                        else "handler_returned"
+                    )
         except _InvocationBusy:
             return ToolExecutionResult.error(
                 code="invocation_capacity",
@@ -163,6 +174,10 @@ class RegistryToolExecutor(ToolExecutor):
                 code="operation_not_replayable",
                 message="Operation already issued or awaiting reconciliation.",
                 retryable=False,
+            )
+        except PluginCallbackError as exc:
+            return ToolExecutionResult.error(
+                code=exc.code, message=str(exc), retryable=False
             )
         except ExecCommandError as exc:
             return ToolExecutionResult.error(

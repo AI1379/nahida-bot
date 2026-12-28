@@ -37,6 +37,7 @@ from nahida_bot.plugins.builtin.tools.message import MessageTools
 from nahida_bot.plugins.builtin.tools.plan import PlanTools
 from nahida_bot.plugins.builtin.tools.web_fetch import WebFetchTools
 from nahida_bot.plugins.builtin.tools.workspace import WorkspaceTools
+from nahida_bot.plugins.m5_ports import ExecPort, stop_status
 from nahida_bot.plugins.tooling import register_tool_definitions
 
 from nahida_bot.core.chat_address import (
@@ -63,7 +64,11 @@ class BuiltinCommandsPlugin(Plugin):
     def __init__(self, api: BotAPI, manifest: PluginManifest) -> None:
         super().__init__(api, manifest)
         runner = getattr(api, "exec_runner", None)
-        self._exec_runner = runner if isinstance(runner, ExecRunner) else ExecRunner()
+        # A native host shares one execution pool with the scheduler. Keep its
+        # checked port instead of silently constructing an uncoordinated pool.
+        self._exec_runner = (
+            runner if isinstance(runner, (ExecRunner, ExecPort)) else ExecRunner()
+        )
         self._agent_tools = AgentTools(api)
         self._cron_tools = CronTools(api)
         self._desktop_tools = DesktopTools(api)
@@ -1265,11 +1270,6 @@ class BuiltinCommandsPlugin(Plugin):
         router = self._get_router()
         if router is None:
             return "⚠️ Router not available."
-        runner = router._runner
-        if runner is None:
-            return "ℹ️ No active session runner."
-
-        tracker = runner.run_tracker
         if inbound.is_group:
             result = router.control_group_work(session_id, inbound, "stop", args)
             if result is not None:
@@ -1279,11 +1279,17 @@ class BuiltinCommandsPlugin(Plugin):
         # any component can request a stop without reaching into router
         # internals. publish_event runs the router's priority-0 handler inline,
         # so the stop_event is set before this returns.
-        run = tracker.get(session_id)
-        if run is None:
+        inspect_stop = getattr(router, "stop_status", None)
+        state = (
+            inspect_stop(session_id)
+            if callable(inspect_stop)
+            else stop_status(router, session_id)
+        )
+        if state == "unavailable":
+            return "ℹ️ No active session runner."
+        if state == "idle":
             return "ℹ️ No active agent run for this session."
-        if run.task.done():
-            tracker.finish(session_id)
+        if state == "finished":
             return "✅ Agent already finished."
 
         await self.api.publish_event(

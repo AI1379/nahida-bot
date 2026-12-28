@@ -186,10 +186,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nahida-plugin-core"
+version = "0.1.0"
+
+[[package]]
 name = "nahida-py-exec-bridge"
 version = "0.1.0"
 dependencies = [
  "nahida-exec-runner",
+ "nahida-plugin-core",
  "nahida-session-core",
  "pyo3",
  "pyo3-async-runtimes",

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import MutableMapping
+from nahida_bot.plugins.catalog import CatalogView, NativeCatalog
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -40,13 +42,17 @@ class HandlerEntry:
 class ToolRegistry:
     """Registry mapping tool names to their definitions and handlers."""
 
-    def __init__(self) -> None:
-        self._tools: dict[str, ToolEntry] = {}
+    def __init__(self, catalog: NativeCatalog | None = None) -> None:
+        self._tools: MutableMapping[str, ToolEntry] = (
+            catalog.view("tool") if catalog else {}
+        )
         self._generation = 0
         self._registered: dict[str, int] = {}
 
     def generation(self, name: str) -> int:
         """Incarnation of this registration, even if the same object is reused."""
+        if isinstance(self._tools, CatalogView):
+            return self._tools.generation(name)
         return self._registered.get(name, 0)
 
     def register(self, entry: ToolEntry) -> None:
@@ -140,8 +146,10 @@ class PromptSupplementEntry:
 class PromptSupplementRegistry:
     """Registry mapping keys to prompt supplement entries with match logic."""
 
-    def __init__(self) -> None:
-        self._entries: dict[str, PromptSupplementEntry] = {}
+    def __init__(self, catalog: NativeCatalog | None = None) -> None:
+        self._entries: MutableMapping[str, PromptSupplementEntry] = (
+            catalog.view("supplement") if catalog else {}
+        )
         self._epochs: dict[str, int] = {}
         self._epoch = 0
 
@@ -190,6 +198,11 @@ class PromptSupplementRegistry:
             results.append(entry.instruction)
         return results
 
+    def _generation(self, key: str) -> int | None:
+        if isinstance(self._entries, CatalogView):
+            return self._entries.generation(key)
+        return self._epochs.get(key)
+
     async def collect_context(
         self, request: "AgentContextRequest"
     ) -> list[tuple[str, str]]:
@@ -198,10 +211,10 @@ class PromptSupplementRegistry:
         for entry in list(self._entries.values()):
             if entry.context_provider is None:
                 continue
-            epoch = self._epochs.get(entry.key)
+            epoch = self._generation(entry.key)
             try:
                 text = await asyncio.wait_for(entry.context_provider(request), 10.0)
-                if self._epochs.get(entry.key) != epoch:
+                if self._generation(entry.key) != epoch:
                     continue
                 if isinstance(text, str) and text.strip():
                     result.append((entry.key, text[:4000]))
@@ -225,8 +238,10 @@ class StatusProviderEntry:
 class StatusProviderRegistry:
     """Registry mapping keys to status provider entries."""
 
-    def __init__(self) -> None:
-        self._entries: dict[str, StatusProviderEntry] = {}
+    def __init__(self, catalog: NativeCatalog | None = None) -> None:
+        self._entries: MutableMapping[str, StatusProviderEntry] = (
+            catalog.view("status") if catalog else {}
+        )
 
     def register(self, entry: StatusProviderEntry) -> None:
         """Register a status provider. Raises KeyError if key is taken."""

@@ -25,6 +25,7 @@ class PluginLoader:
         # Track which module path each plugin has bound to, so we can
         # enforce one-module-one-plugin and prevent unload conflicts.
         self._module_to_plugin: dict[str, str] = {}
+        self._added_roots: dict[str, str] = {}
 
     def discover(self, paths: list[Path]) -> list[tuple[PluginManifest, Path]]:
         """Scan directories for plugin.yaml files.
@@ -46,6 +47,38 @@ class PluginLoader:
         return results
 
     def load(
+        self,
+        manifest: PluginManifest,
+        plugin_dir: Path,
+        *,
+        reload: bool = False,
+    ) -> type[Plugin]:
+        """Track only paths this loader actually added, including failed imports."""
+        module = manifest.entrypoint.rsplit(":", 1)[0]
+        root = str(plugin_dir.resolve())
+        added = not module.startswith("nahida_bot.") and root not in sys.path
+        try:
+            plugin = self._load_class(manifest, plugin_dir, reload=reload)
+        except BaseException:
+            if added and root in sys.path:
+                sys.path.remove(root)
+            raise
+        if added:
+            self._added_roots[module] = root
+        return plugin
+
+    def adopt_generation(self, manifest: PluginManifest, plugin_dir: Path) -> None:
+        """Reserve the public name and import root for a private replacement."""
+        module = manifest.entrypoint.rsplit(":", 1)[0]
+        if self._module_to_plugin.get(module, manifest.id) != manifest.id:
+            raise PluginLoadError("Entrypoint already in use")
+        self._module_to_plugin[module] = manifest.id
+        root = str(plugin_dir.resolve())
+        if not module.startswith("nahida_bot.") and root not in sys.path:
+            sys.path.insert(0, root)
+            self._added_roots[module] = root
+
+    def _load_class(
         self,
         manifest: PluginManifest,
         plugin_dir: Path,
@@ -187,6 +220,11 @@ class PluginLoader:
         the original module's namespace.
         """
         module_path = manifest.entrypoint.rsplit(":", 1)[0]
+        if self._module_to_plugin.get(module_path) != manifest.id:
+            return
+        root = self._added_roots.pop(module_path, None)
+        if root and root in sys.path:
+            sys.path.remove(root)
         is_builtin = module_path.startswith("nahida_bot.")
         if not is_builtin:
             sys.modules.pop(module_path, None)

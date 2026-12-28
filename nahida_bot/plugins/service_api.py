@@ -1,5 +1,7 @@
 """Service registration and atomic plugin storage additions to the API bridge."""
 
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from nahida_bot.core.context import current_session
@@ -12,6 +14,7 @@ class PluginServiceAPI:
     _registrations_active: bool
     _permissions: Any
     _plugin_data_repo: Any
+    _native_check: Callable[[str], None] | None = None
     _service_registry: PluginServiceRegistry | None
     _registered_services: dict[str, ServiceEntry]
 
@@ -50,6 +53,11 @@ class PluginServiceAPI:
         context = PluginServiceContext(actor, caller_plugin_id=self._plugin_id)
         return await self._service_registry.call(service, operation, arguments, context)
 
+    def _write_guard(self, capability: str) -> dict[str, Callable[[], None]]:
+        """Only native-backed writes need an extra repository argument."""
+        check = self._native_check
+        return {"guard": partial(check, capability)} if check is not None else {}
+
     async def plugin_data_compare_and_set(
         self,
         key: str,
@@ -65,4 +73,5 @@ class PluginServiceAPI:
             key,
             expected,
             value,
+            **self._write_guard("plugin_data_compare_and_set"),
         )

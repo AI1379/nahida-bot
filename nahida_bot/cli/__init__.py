@@ -317,6 +317,23 @@ def doctor(
         )
     )
 
+    native_plugins = (
+        settings is not None and settings.agent_runtime.plugin_backend == "rust"
+    )
+    if settings is not None:
+        from nahida_bot.plugins.plugin_preflight import catalog_checks
+
+        rows.extend(catalog_checks(settings))
+    if runtime == "python" and native_plugins:
+        from nahida_bot.plugins.catalog import require_plugin_native
+
+        try:
+            require_plugin_native()
+        except (RuntimeError, OSError) as exc:
+            rows.append(("M5 plugin catalog", "fail", str(exc)))
+        else:
+            rows.append(("M5 plugin catalog", "pass", "wheel API v1"))
+
     native_coordination = (
         settings is not None and settings.agent_runtime.coordination_backend == "rust"
     )
@@ -345,6 +362,15 @@ def doctor(
         rows.append(("nahida-runtime (M3)", unavailable, detail))
     else:
         ok, detail, report = probe_runtime_binary(runtime_bin)
+        if runtime == "rust" and native_plugins:
+            catalog_ready = ok and report and report.get("plugin_api_version") == 1
+            rows.append(
+                (
+                    "M5 plugin catalog",
+                    "pass" if catalog_ready else "fail",
+                    "built-in API v1" if catalog_ready else "rebuild M5 host",
+                )
+            )
         if runtime == "rust" and native_coordination:
             ready = ok and report and report.get("coordination_api_version") == 1
             rows.append(

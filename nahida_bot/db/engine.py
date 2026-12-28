@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from time import perf_counter
@@ -737,17 +737,27 @@ class DatabaseEngine:
         return self._write_lock
 
     @asynccontextmanager
-    async def write_transaction(self) -> AsyncIterator[None]:
-        """Own one write until commit or rollback has finished on the DB thread."""
+    async def write_transaction(
+        self, *, guard: Callable[[], None] | None = None
+    ) -> AsyncIterator[None]:
+        """Own the write through commit or rollback, rechecking any revocable grant."""
         async with self.write_lock:
             db = self.db
             if db.in_transaction:
                 raise RuntimeError("Cannot adopt an existing SQLite transaction")
+            if guard is not None:
+                guard()
             try:
                 # Cancellation of an await does not stop a queued SQLite operation.
                 # Include BEGIN itself and queue rollback behind any pending work.
                 await self.execute("BEGIN IMMEDIATE")
+                if guard is not None:
+                    guard()
                 yield
+                # A grant can expire while SQL runs on the worker thread.
+                # Once COMMIT is queued, cancellation cannot prove rollback.
+                if guard is not None:
+                    guard()
                 await db.commit()
             except BaseException:
                 rollback = asyncio.create_task(self._rollback_or_close(db))

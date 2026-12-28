@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from nahida_bot_sdk.runtime import background_task
 import hashlib
 import hmac
 import json
@@ -168,7 +169,8 @@ class GitHubNotifierPlugin(Plugin):
         if not self._config.is_repo_configured:
             return
         if self._config.polling.enabled and self._polling_task is None:
-            self._polling_task = asyncio.create_task(
+            self._polling_task = background_task(
+                self.api,
                 self._polling_loop(),
                 name="github-notifier-polling",
             )
@@ -590,7 +592,7 @@ class GitHubNotifierPlugin(Plugin):
         return hmac.compare_digest(expected, signature)
 
     def _spawn_task(self, coro: Any) -> None:
-        task = asyncio.create_task(coro)
+        task = background_task(self.api, coro)
         self._background_tasks.add(task)
 
         def _discard(done: asyncio.Task[None]) -> None:

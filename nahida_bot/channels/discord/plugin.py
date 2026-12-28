@@ -10,6 +10,7 @@ everything here works on plain dicts and is testable without the library.
 from __future__ import annotations
 
 import asyncio
+from nahida_bot_sdk.runtime import background_task
 import os
 import re
 import time
@@ -147,7 +148,7 @@ class DiscordPlugin(Plugin):
     async def on_enable(self) -> None:
         """Start the gateway connection and register the download tool."""
         assert self._transport is not None, "Transport not ready — on_load failed?"
-        self._gateway_task = asyncio.create_task(self._gateway_loop())
+        self._gateway_task = background_task(self.api, self._gateway_loop())
         self._register_download_tool()
         self.api.subscribe(PluginEnabled, self._on_plugin_state_changed)
         self.api.subscribe(PluginDisabled, self._on_plugin_state_changed)
@@ -415,8 +416,9 @@ class DiscordPlugin(Plugin):
         while len(self._pending_interactions) >= _PENDING_INTERACTION_CAP:
             oldest = next(iter(self._pending_interactions))
             self._discard_pending_interaction(oldest)
-        watchdog = asyncio.create_task(
-            self._resolve_orphaned_interaction(key, _THINKING_WATCHDOG_SECONDS)
+        watchdog = background_task(
+            self.api,
+            self._resolve_orphaned_interaction(key, _THINKING_WATCHDOG_SECONDS),
         )
         self._pending_interactions[key] = _PendingInteraction(
             obj, time.monotonic(), watchdog
@@ -489,7 +491,7 @@ class DiscordPlugin(Plugin):
     async def _on_plugin_state_changed(self, event: Any) -> None:
         """Resync slash commands when another plugin's commands change."""
         if self._gateway_task is not None:
-            asyncio.create_task(self._sync_application_commands())
+            background_task(self.api, self._sync_application_commands())
 
     # ── Outbound ──────────────────────────────────────────
 

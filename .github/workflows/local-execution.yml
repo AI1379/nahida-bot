@@ -72,15 +72,18 @@ jobs:
         env:
           NAHIDA_RUNTIME_PATH: ${{ github.workspace }}/runtime/nahida-runtime/target/release/nahida-runtime${{ runner.os == 'Windows' && '.exe' || '' }}
         run: uv run --no-sync pytest tests/test_m3_runtime.py tests/test_m3_launcher.py -o addopts= -q --tb=short
-      - name: Install matching M4 wheel for cutover and recovery tests
+      - name: Install matching native wheel for M4 and M5 acceptance
         run: uv run --no-sync python scripts/build_exec_runtime.py --install
-      - name: Verify M4 grants, ledger, rollback and channel receipt loss
+      - name: Verify M4 grants, M5 plugin generations and dual-host recovery
         env:
           NAHIDA_REQUIRE_M4: '1'
+          NAHIDA_REQUIRE_M5: '1'
           NAHIDA_RUNTIME_PATH: ${{ github.workspace }}/runtime/nahida-runtime/target/release/nahida-runtime${{ runner.os == 'Windows' && '.exe' || '' }}
           NAHIDA_SUPERVISOR_PATH: ${{ github.workspace }}/runtime/target/release/nahida-exec-supervisor${{ runner.os == 'Windows' && '.exe' || '' }}
         run: >-
           uv run --no-sync python -m pytest -o addopts= -q -ra --tb=short
           tests/test_coordination_store.py tests/test_m4_sessions.py tests/test_m4_graph.py
           tests/test_m4_effects.py tests/test_m4_occurrence.py tests/test_m4_permits.py
-          tests/test_m4_runtime.py
+          tests/test_m4_runtime.py tests/test_m5_catalog.py tests/test_m5_ports.py
+          tests/test_m5_matrix.py tests/test_m5_edges.py tests/test_m5_authority.py
+          tests/test_m5_storage.py tests/test_m5_runtime.py

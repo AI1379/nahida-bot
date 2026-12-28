@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from nahida_bot_sdk.runtime import background_task
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -114,7 +115,7 @@ class TelegramPlugin(Plugin):
     async def on_enable(self) -> None:
         """Start long polling and register the download_media tool."""
         assert self._bot is not None, "Bot not initialized — on_load failed?"
-        self._polling_task = asyncio.create_task(self._poll_loop())
+        self._polling_task = background_task(self.api, self._poll_loop())
         self._register_download_tool()
         logger.info("telegram.polling_started")
 

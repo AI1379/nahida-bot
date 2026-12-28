@@ -1,6 +1,9 @@
 """Small lifecycle-owned registry for versioned plugin services."""
 
 import asyncio
+from collections.abc import MutableMapping
+from contextvars import ContextVar
+from nahida_bot.plugins.catalog import NativeCatalog
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,8 +19,13 @@ class ServiceEntry:
 
 
 class PluginServiceRegistry:
-    def __init__(self) -> None:
-        self._entries: dict[str, ServiceEntry] = {}
+    def __init__(self, catalog: NativeCatalog | None = None) -> None:
+        self._entries: MutableMapping[str, ServiceEntry] = (
+            catalog.view("service") if catalog else {}
+        )
+        self._chain: ContextVar[tuple[str, ...]] = ContextVar(
+            "service_chain", default=()
+        )
 
     def register(self, entry: ServiceEntry) -> None:
         key = f"{entry.owner}:{entry.name}"
@@ -26,9 +34,9 @@ class PluginServiceRegistry:
         self._entries[key] = entry
 
     def unregister_owner(self, owner: str) -> None:
-        self._entries = {
-            key: entry for key, entry in self._entries.items() if entry.owner != owner
-        }
+        for key, entry in list(self._entries.items()):
+            if entry.owner == owner:
+                del self._entries[key]
 
     async def call(
         self,
@@ -46,5 +54,12 @@ class PluginServiceRegistry:
             raise PermissionError("This service is not exposed to Desktop")
         if not context.actor_account_key:
             raise PermissionError("An authenticated account is required")
-        async with asyncio.timeout(15):
-            return await entry.handler(operation, arguments, context)
+        chain = self._chain.get()
+        if service in chain or len(chain) >= 16:
+            raise RuntimeError("Plugin service call cycle or depth limit")
+        token = self._chain.set((*chain, service))
+        try:
+            async with asyncio.timeout(15):
+                return await entry.handler(operation, arguments, context)
+        finally:
+            self._chain.reset(token)
