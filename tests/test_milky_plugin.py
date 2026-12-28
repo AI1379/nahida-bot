@@ -1311,6 +1311,29 @@ async def test_video_native_send_succeeds() -> None:
     assert client.group_files == []
 
 
+async def test_video_ack_lost_does_not_upload_or_send_again() -> None:
+    class LostAck(_FakeClient):
+        async def send_group_message(self, group_id, message):
+            self.group_messages.append((group_id, message))
+            raise MilkyNetworkError(
+                "ack lost", api_name="send_group_message", retryable=False
+            )
+
+    plugin = MilkyPlugin(api=RecordingMockBotAPI(), manifest=_manifest())
+    client = LostAck()
+    plugin._client = client  # type: ignore[assignment]
+    await plugin.on_load()
+    with pytest.raises(MilkyNetworkError):
+        await plugin.send_message(
+            "group:20001",
+            OutboundMessage(
+                text="see this",
+                attachments=[Attachment(type="video", path="file:///tmp/a.mp4")],
+            ),
+        )
+    assert len(client.group_messages) == 1 and not client.group_files
+
+
 async def test_video_native_fail_falls_back_to_file_upload_with_text() -> None:
     api = RecordingMockBotAPI()
     plugin = MilkyPlugin(api=api, manifest=_manifest())

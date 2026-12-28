@@ -303,5 +303,7 @@ class VoiceLabRuntime:
             await asyncio.gather(task, return_exceptions=True)
 
     async def close(self) -> None:
-        await self.cancel_response()
-        self.core.close()
+        try:
+            await self.cancel_response()
+        finally:
+            self.core.close()

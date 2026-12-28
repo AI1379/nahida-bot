@@ -35,6 +35,8 @@ from nahida_bot.core.performance.monitor import PerformanceMonitor
 from nahida_bot.core.router import MessageRouter, RouterConfig
 from nahida_bot.core.tasks import TaskManager
 from nahida_bot.core.task_runtime.postprocess import PostprocessQueue
+from nahida_bot.core.task_runtime.native_lane import require_native
+from nahida_bot.db.repositories.coordination import CoordinationStore
 from nahida_bot.core.process_supervisor import ProcessSupervisor
 from nahida_bot.core.exec_runner import ExecRunner
 from nahida_bot.plugins.commands import CommandMatcher
@@ -114,6 +116,8 @@ class Application:
         self.memory_store: SQLiteMemoryStore | None = None
         self.workspace_manager: WorkspaceManager | None = None
         self._db_engine: DatabaseEngine | None = None
+        self.coordination_store: CoordinationStore | None = None
+        self._coordinator_native: Any = None
         self.message_delivery_store: SQLiteMessageDeliveryStore | None = None
         self.chat_metadata_store: Any | None = None
         self._provider_manager: ProviderManager | None = None
@@ -181,6 +185,14 @@ class Application:
             return
 
         try:
+            # Resolve the complete binding before enabling any plugin or process.
+            if self.settings.agent_runtime.coordination_backend == "rust":
+                self._coordinator_native = require_native()
+                self.channel_registry.delivery_permits = (
+                    self._coordinator_native.PermitPool(
+                        self.settings.agent_runtime.max_tool_invocations
+                    )
+                )
             logger.info(
                 "application.initializing",
                 app_name=self.settings.app_name,
@@ -251,6 +263,7 @@ class Application:
             # run, so type-key conflicts with built-ins are caught consistently.
             importlib.import_module("nahida_bot.agent.providers")
 
+            await self._open_database()
             await self.plugin_manager.load_all(phase="pre-agent")
             await self.plugin_manager.enable_all(phase="pre-agent")
 
@@ -279,11 +292,27 @@ class Application:
                 self.agent_loop.tool_executor = RegistryToolExecutor(
                     self.plugin_manager.tool_registry,
                     exec_runner=self.exec_runner,
+                    permit_pool=self._coordinator_native.PermitPool(
+                        self.settings.agent_runtime.max_tool_invocations
+                    )
+                    if self._coordinator_native
+                    else None,
+                    coordination_store=self.coordination_store
+                    if self._coordinator_native
+                    else None,
                     timeout_overrides=self.settings.agent.tool_timeout_overrides,
                 )
 
             # Initialize scheduler
             self._init_scheduler()
+            if self._coordinator_native:
+                # A control command must not wait for a slot held by the tool
+                # or outbound operation it is trying to stop.
+                self.plugin_manager.command_registry.permits = (
+                    self._coordinator_native.PermitPool(
+                        self.settings.agent_runtime.max_session_tasks
+                    )
+                )
             self.plugin_manager.set_runtime_services(
                 workspace_manager=self.workspace_manager,
                 memory_store=self.memory_store,
@@ -318,6 +347,32 @@ class Application:
             )
             raise StartupError(f"Failed to initialize application: {e}") from e
 
+    async def _open_database(self) -> None:
+        """Recover dispatch evidence before any plugin can admit work."""
+        from nahida_bot.db.engine import DatabaseEngine
+
+        if self._db_engine is not None:
+            return
+        db_path = self.settings.db_path
+        engine = DatabaseEngine(db_path)
+        self._db_engine = engine
+        await engine.initialize()
+        # A rollback changes the scheduler, not evidence about already-issued
+        # actions. Keep the effect fence for databases previously run with M4.
+        if self._coordinator_native or await engine.fetch_one(
+            "SELECT 1 FROM coordination_effects UNION ALL SELECT 1 FROM coordination_active_children LIMIT 1"
+        ):
+            self.coordination_store = CoordinationStore(engine)
+            recovered = await self.coordination_store.recover_pending()
+            self.channel_registry.coordination_store = self.coordination_store
+            if recovered:
+                logger.warning("coordination.unconfirmed_effects", count=recovered)
+        self.task_manager.coordination_store = self.coordination_store
+        if self._coordinator_native:
+            self.task_manager.permits = self._coordinator_native.PermitPool(
+                self.settings.agent_runtime.max_session_tasks
+            )
+
     async def _init_agent_subsystem(self) -> None:
         """Create ProviderManager, AgentLoop, and MemoryStore."""
         from nahida_bot.agent.context import ContextBuilder
@@ -326,7 +381,6 @@ class Application:
         from nahida_bot.agent.memory.sqlite import SQLiteMemoryStore
         from nahida_bot.agent.providers import create_provider
         from nahida_bot.agent.providers.manager import ProviderManager, ProviderSlot
-        from nahida_bot.db.engine import DatabaseEngine
         from nahida_bot.db.repositories.sqlite_message_delivery_repo import (
             SQLiteMessageDeliveryStore,
         )
@@ -340,11 +394,10 @@ class Application:
             SQLiteProviderCredentialRepository,
         )
 
-        # Database + Memory
+        await self._open_database()
+        engine = self._db_engine
+        assert engine is not None
         db_path = self.settings.db_path
-        engine = DatabaseEngine(db_path)
-        await engine.initialize()
-        self._db_engine = engine
         self.memory_store = SQLiteMemoryStore(engine)
         self.message_delivery_store = SQLiteMessageDeliveryStore(engine)
         self._plugin_data_repo = SQLitePluginDataRepository(engine)
@@ -795,6 +848,9 @@ class Application:
             )
         self.session_runner = SessionRunner(
             agent_loop=self.agent_loop,
+            coordination_store=self.coordination_store,
+            coordination_backend=self.settings.agent_runtime.coordination_backend,
+            max_session_tasks=self.settings.agent_runtime.max_session_tasks,
             memory_store=self.memory_store,
             provider_manager=self._provider_manager,
             model_router=self._model_router,
@@ -846,9 +902,14 @@ class Application:
             SQLiteBackgroundTaskStore,
         )
 
-        task_store = SQLiteBackgroundTaskStore(self._db_engine)
+        task_store = SQLiteBackgroundTaskStore(
+            self._db_engine, coordinated=self._coordinator_native is not None
+        )
         self.orchestration_service = AgentOrchestrator(
             executor=LocalAgentRunExecutor(self.session_runner),
+            task_graph=self._coordinator_native.TaskGraph()
+            if self._coordinator_native
+            else None,
             task_store=task_store,
             memory_store=self.memory_store,
             config=OrchestrationConfig(
@@ -867,6 +928,9 @@ class Application:
                 self.channel_registry, event_bus=self.event_bus
             ),
         )
+
+        if self._coordinator_native:
+            self.session_runner.orchestrator = self.orchestration_service
 
         # Register image_understand tool when fallback mode is "tool"
         if multimodal.image_fallback_mode == "tool" and tool_registry is not None:
@@ -912,6 +976,12 @@ class Application:
         scheduler_cfg = self.settings.scheduler
         self.scheduler_service = SchedulerService(
             repo,
+            coordination_store=self.coordination_store,
+            script_permits=self._coordinator_native.PermitPool(
+                scheduler_cfg.max_concurrent_fires
+            )
+            if self._coordinator_native
+            else None,
             exec_runner=self.exec_runner,
             authorization=self._authorization_gate,
             runner=self.session_runner,

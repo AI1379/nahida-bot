@@ -662,6 +662,42 @@ _SCHEMA_MIGRATIONS = [
     CREATE INDEX IF NOT EXISTS idx_memory_preference
         ON memory_items(json_extract(metadata_json, '$.preference_key'), status);
     """,
+    # Migration 033: M4 decision versions and dispatch evidence, no payloads.
+    """
+    CREATE TABLE IF NOT EXISTS coordination_decisions (
+        commit_id TEXT PRIMARY KEY NOT NULL,
+        session_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK(revision >= 0),
+        version INTEGER NOT NULL CHECK(version > 0),
+        fingerprint TEXT NOT NULL,
+        UNIQUE(session_id, version)
+    );
+    CREATE INDEX IF NOT EXISTS idx_coordination_task_revision
+        ON coordination_decisions(session_id, task_id, revision);
+
+    CREATE TABLE IF NOT EXISTS coordination_effects (
+        scope TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('unstarted', 'dispatching', 'confirmed', 'unknown')),
+        receipt TEXT,
+        PRIMARY KEY(scope, operation_id),
+        CHECK((state = 'confirmed') = (receipt IS NOT NULL))
+    );
+    CREATE INDEX IF NOT EXISTS idx_coordination_pending
+        ON coordination_effects(state) WHERE state IN ('dispatching', 'unknown');
+    CREATE TABLE IF NOT EXISTS coordination_active_children (
+        task_id TEXT PRIMARY KEY NOT NULL REFERENCES background_tasks(task_id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS coordination_turn_commits (
+        commit_id TEXT PRIMARY KEY NOT NULL,
+        fingerprint TEXT NOT NULL,
+        turn_ids TEXT NOT NULL
+    );
+    """,
 ]
 
 
@@ -714,7 +750,7 @@ class DatabaseEngine:
                 yield
                 await db.commit()
             except BaseException:
-                rollback = asyncio.create_task(db.rollback())
+                rollback = asyncio.create_task(self._rollback_or_close(db))
                 while not rollback.done():
                     try:
                         await asyncio.shield(rollback)
@@ -722,6 +758,15 @@ class DatabaseEngine:
                         continue
                 rollback.result()
                 raise
+
+    async def _rollback_or_close(self, db: aiosqlite.Connection) -> None:
+        try:
+            await db.rollback()
+        except BaseException:
+            # Never let the next writer commit leftovers from a failed rollback.
+            self._db = None
+            await db.close()
+            raise
 
     async def initialize(self) -> None:
         """Open the database connection and run pending migrations."""

@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from contextlib import aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from weakref import WeakValueDictionary
+from uuid import uuid4
 from typing import TYPE_CHECKING, AbstractSet, Any, Awaitable, Callable, cast
 
 import structlog
@@ -26,7 +27,11 @@ from nahida_bot.agent.memory.scope import resolve_scope_from_session
 from nahida_bot.agent.providers import ToolDefinition
 from nahida_bot.core.attachments import resolve_attachment
 from nahida_bot.core.config import ContextConfig, MediaContextPolicy
-from nahida_bot.core.context import current_attachments, current_session
+from nahida_bot.core.context import (
+    current_agent_run,
+    current_attachments,
+    current_session,
+)
 from nahida_bot.core.group_timeline import (
     GROUP_CONTINUITY_RUNS,
     GROUP_TIMELINE_INSTRUCTION,
@@ -36,6 +41,11 @@ from nahida_bot.core.group_timeline import (
     build_group_timeline,
 )
 from nahida_bot.core.task_runtime.postprocess import PostprocessClosed, PostprocessQueue
+from nahida_bot.core.task_runtime.native_lane import (
+    NativeSessionLane,
+    TurnVerdict,
+    require_native,
+)
 from nahida_bot.core.task_runtime.slices import SessionLane, WorkItem
 from nahida_bot.core.knowledge_context import load_knowledge_context
 from nahida_bot.core.message_batch import (
@@ -67,7 +77,9 @@ from nahida_bot.core.runtime_settings import (
 )
 
 if TYPE_CHECKING:
+    from nahida_bot.agent.orchestration import AgentOrchestrator
     from collections.abc import AsyncGenerator, AsyncIterator
+    from nahida_bot.db.repositories.coordination import CoordinationStore
     from nahida_bot_sdk.messaging import AgentContextRequest
 
     from nahida_bot.agent.loop import AgentLoop
@@ -195,6 +207,8 @@ class _SessionRunRequest:
     stop_event: asyncio.Event | None
     inbound_batch: tuple[InboundMessage, ...] = ()
     group_input: GroupRunInput | None = None
+    coordination_id: str | None = None
+    verdict: TurnVerdict = field(default_factory=TurnVerdict, compare=False)
 
 
 @dataclass(slots=True)
@@ -223,12 +237,29 @@ class _SessionRunRuntime:
 class ActiveRunTracker:
     """Track work lifetime independently from the per-session model lease."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, native_store: CoordinationStore | None = None, max_tasks: int = 256
+    ) -> None:
+        if native_store is not None:
+            require_native()
+        self._native_store = native_store
+        self._max_tasks = max_tasks
+        self._blocked: set[str] = set()
         self._runs: dict[str, list[ActiveRun]] = {}
         self._lanes: WeakValueDictionary[str, SessionLane] = WeakValueDictionary()
 
     def runs_for(self, session_id: str) -> tuple[ActiveRun, ...]:
         return tuple(self._runs.get(session_id, ()))
+
+    @property
+    def coordination_status(self) -> dict[str, int | str]:
+        lanes = list(self._lanes.values())
+        return {
+            "backend": "rust" if self._native_store is not None else "python",
+            "lanes": len(lanes),
+            "queued_decisions": sum(lane.queued for lane in lanes),
+            "blocked_sessions": len(self._blocked),
+        }
 
     def changed(self, session_id: str) -> None:
         lane = self._lanes.get(session_id)
@@ -245,7 +276,13 @@ class ActiveRunTracker:
     ) -> WorkItem:
         lane = self._lanes.get(session_id)
         if lane is None:
-            lane = self._lanes[session_id] = SessionLane()
+            lane = self._lanes[session_id] = (
+                NativeSessionLane(
+                    session_id, self._native_store, self._max_tasks, self._blocked
+                )
+                if self._native_store is not None
+                else SessionLane()
+            )
         return WorkItem(lane, owner, message_ids, stop, proactive=proactive)
 
     def start(
@@ -294,6 +331,19 @@ class ActiveRunTracker:
         if active and active.work is None and active.task is not asyncio.current_task():
             await active.finished.wait()
         if work is not None:
+            if self._native_store is not None:
+                if not isinstance(
+                    work.lane, NativeSessionLane
+                ) or work.lane is not self._lanes.get(request.session_id):
+                    raise RuntimeError("Foreign work cannot bypass Rust coordination")
+                async with work.lane.drive(
+                    work,
+                    whole=False,
+                    task_id=request.coordination_id,
+                    verdict=request.verdict,
+                ) as granted:
+                    yield granted
+                return
             # Native group decisions acquire the same lane inside AgentLoop.
             # An outer lease would deadlock and hold the lane across tool I/O.
             yield True
@@ -306,6 +356,15 @@ class ActiveRunTracker:
             (),
             proactive=request.source_tag == "cron_trigger",
         )
+        if isinstance(turn.lane, NativeSessionLane):
+            async with turn.lane.drive(
+                turn,
+                whole=True,
+                task_id=request.coordination_id,
+                verdict=request.verdict,
+            ) as granted:
+                yield granted
+            return
         async with turn.lane.decision(turn) as granted:
             yield granted
 
@@ -365,6 +424,9 @@ class SessionRunner:
         kb_plugin_resolver: Callable[[], Any] | None = None,
         transcript_projector: TranscriptProjector | None = None,
         memory_postprocessor: PostprocessQueue | None = None,
+        coordination_store: CoordinationStore | None = None,
+        coordination_backend: str = "python",
+        max_session_tasks: int = 256,
     ) -> None:
         self._agent = agent_loop
         self._memory = memory_store
@@ -398,7 +460,16 @@ class SessionRunner:
         self._kb_auto_recall_config = kb_auto_recall_config
         self._kb_plugin_resolver = kb_plugin_resolver
         self._transcript_projector = transcript_projector
-        self._run_tracker = ActiveRunTracker()
+        if coordination_backend not in ("python", "rust"):
+            raise ValueError("Unknown coordination backend")
+        if coordination_backend == "rust" and coordination_store is None:
+            raise ValueError("Rust coordination requires durable storage")
+        self.coordination_store = coordination_store
+        self.orchestrator: AgentOrchestrator | None = None
+        self._run_tracker = ActiveRunTracker(
+            native_store=coordination_store if coordination_backend == "rust" else None,
+            max_tasks=max_session_tasks,
+        )
         self._group_time_slicing = group_time_slicing
         self._memory_postprocessor = memory_postprocessor
 
@@ -611,7 +682,7 @@ class SessionRunner:
         inbound_batch: tuple[InboundMessage, ...] = (),
         group_input: GroupRunInput | None = None,
         work: WorkItem | None = None,
-    ) -> AsyncIterator[LoopEvent]:
+    ) -> AsyncGenerator[LoopEvent]:
         """Run the agent loop, yielding :class:`LoopEvent` as progress happens.
 
         Text events are yielded immediately when the provider produces
@@ -656,8 +727,16 @@ class SessionRunner:
                 for message in inbound_batch
                 for attachment in message.attachments
             )
+        parent = current_agent_run.get()
+        coordination_id = (
+            (parent.task_id if parent and parent.session_id == session_id else None)
+            or uuid4().hex
+            if self.coordination_store
+            else None
+        )
         request = _SessionRunRequest(
             user_message=user_message,
+            coordination_id=coordination_id,
             session_id=session_id,
             system_prompt=system_prompt,
             workspace_id=workspace_id,
@@ -691,8 +770,26 @@ class SessionRunner:
                     type="done", terminal_state="cancelled", error="cancelled"
                 )
                 return
-            async with aclosing(self._run_session(runtime)) as stream:
-                async for event in stream:
+            root = (
+                self.orchestrator.root_run(session_id, coordination_id, request.verdict)
+                if self.orchestrator and coordination_id
+                else nullcontext()
+            )
+            async with root as identity, aclosing(self._run_session(runtime)) as stream:
+                while True:
+                    # Never leak the task identity to the stream consumer.
+                    token = (
+                        current_agent_run.set(identity)
+                        if identity is not None
+                        else None
+                    )
+                    try:
+                        event = await anext(stream, None)
+                    finally:
+                        if token is not None:
+                            current_agent_run.reset(token)
+                    if event is None:
+                        break
                     yield event
 
     async def _run_session(
@@ -734,11 +831,27 @@ class SessionRunner:
                 runtime.run_kwargs["work"] = work
             self._log_agent_run_start(runtime)
 
-            async for event in self._agent.run_stream(**runtime.run_kwargs):
-                self._log_session_agent_event(request.session_id, event)
-                if event.type == "done":
-                    done_event = event
-                yield event
+            stream = self._agent.run_stream(**runtime.run_kwargs)
+            # Some adapters expose only AsyncIterator. Native async generators
+            # must finish the tool driver before the enclosing lane is sealed.
+            async with AsyncExitStack() as cleanup:
+                close = getattr(stream, "aclose", None)
+                if callable(close):
+                    cleanup.push_async_callback(
+                        cast(Callable[[], Awaitable[None]], close)
+                    )
+                async for event in stream:
+                    self._log_session_agent_event(request.session_id, event)
+                    if event.type == "done":
+                        done_event = event
+                        if (
+                            event.terminal_state == "cancelled"
+                            or event.error == "cancelled"
+                        ):
+                            request.verdict.status = "cancelled"
+                        elif event.terminal_state == "completed" and not event.error:
+                            request.verdict.status = "succeeded"
+                    yield event
             self._log_session_agent_done(runtime, done_event)
             if not work or not work.invalidated:
                 await self._persist_session_run(runtime, done_event)
@@ -969,6 +1082,7 @@ class SessionRunner:
         return await self._persist_batch_messages(
             request.session_id,
             request.group_input.messages,
+            commit_id=request.coordination_id,
             image_descriptions=runtime.image_descriptions,
             source_tag=request.source_tag,
             group_snapshot_at=runtime.group_timeline.snapshot_at,
@@ -1429,6 +1543,7 @@ class SessionRunner:
             request.session_id,
             request.user_message,
             result,
+            commit_id=request.coordination_id,
             attachments=list(request.attachments),
             image_descriptions=runtime.image_descriptions,
             message_context=request.message_context,
@@ -3503,6 +3618,7 @@ class SessionRunner:
         inbound_batch: tuple[InboundMessage, ...] = (),
         group_snapshot_at: datetime | None = None,
         input_records: list[MemoryRecord] | None = None,
+        commit_id: str | None = None,
     ) -> None:
         if self._memory is None:
             logger.debug(
@@ -3543,12 +3659,21 @@ class SessionRunner:
                 attention_episode_id=attention_episode_id,
             )
         )
+        assistant_turns = self._assistant_visible_turns(
+            result,
+            include_message_context=message_context is not None,
+        )
+        # Group replies are projected from acknowledged MessageSent events.
+        # Private turns commit the original input and every visible answer together.
+        answers = assistant_turns if group_snapshot_at is None else []
         if input_records is not None:
             evidence_records = input_records
         elif inbound_batch:
             evidence_records = await self._persist_batch_messages(
                 session_id,
                 inbound_batch,
+                commit_id=commit_id,
+                answers=answers,
                 image_descriptions=image_descriptions,
                 source_tag=source_tag,
                 group_snapshot_at=group_snapshot_at,
@@ -3557,13 +3682,9 @@ class SessionRunner:
             user_turn = ConversationTurn(
                 role="user", content=user_message, source=source_tag, metadata=metadata
             )
-            turn_id = await self._memory.append_turn(session_id, user_turn)
-            evidence_records = [MemoryRecord(turn_id, session_id, user_turn)]
-
-        assistant_turns = self._assistant_visible_turns(
-            result,
-            include_message_context=message_context is not None,
-        )
+            evidence_records = await self._write_projection(
+                session_id, [user_turn], answers, commit_id
+            )
         if assistant_turns and group_snapshot_at is None:
             assistant_messages = result.assistant_messages
             tool_messages = result.tool_messages
@@ -3585,8 +3706,6 @@ class SessionRunner:
                 ],
                 tool_sources=[message.source for message in tool_messages[:10]],
             )
-            for assistant_turn in assistant_turns:
-                await self._memory.append_turn(session_id, assistant_turn)
 
         recorded_input = None
         if group_snapshot_at is not None and self._transcript_projector is not None:
@@ -3626,6 +3745,23 @@ class SessionRunner:
             else len(assistant_turns),
         )
 
+    async def _write_projection(
+        self,
+        session_id: str,
+        inputs: list[ConversationTurn],
+        answers: list[ConversationTurn],
+        commit_id: str | None,
+    ) -> list[MemoryRecord]:
+        from nahida_bot.agent.memory.sqlite import SQLiteMemoryStore
+
+        assert self._memory is not None
+        turns = [*inputs, *answers]
+        if commit_id and isinstance(self._memory, SQLiteMemoryStore):
+            ids = await self._memory.commit_turns(session_id, commit_id, turns)
+        else:
+            ids = [await self._memory.append_turn(session_id, turn) for turn in turns]
+        return [MemoryRecord(ids[i], session_id, turn) for i, turn in enumerate(inputs)]
+
     async def _persist_batch_messages(
         self,
         session_id: str,
@@ -3636,11 +3772,13 @@ class SessionRunner:
         group_snapshot_at: datetime | None = None,
         trigger_kind: str = "",
         attention_episode_id: str = "",
+        commit_id: str | None = None,
+        answers: list[ConversationTurn] | None = None,
     ) -> list[MemoryRecord]:
         """Persist the original inputs separately, without a synthetic extra turn."""
         if self._memory is None:
             return []
-        records = []
+        turns = []
         message_ids = [message.message_id for message in messages]
         for index, message in enumerate(messages):
             context = context_from_inbound(message)
@@ -3663,9 +3801,8 @@ class SessionRunner:
             turn = ConversationTurn(
                 role="user", content=message.text, source=source_tag, metadata=metadata
             )
-            turn_id = await self._memory.append_turn(session_id, turn)
-            records.append(MemoryRecord(turn_id, session_id, turn))
-        return records
+            turns.append(turn)
+        return await self._write_projection(session_id, turns, answers or [], commit_id)
 
     async def _persist_transcript(
         self,

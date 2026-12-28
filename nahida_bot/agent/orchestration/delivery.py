@@ -100,6 +100,8 @@ class ChannelCompletionDeliverer:
             chat_address=target.get("chat_address", ""),
         )
         try:
+            from nahida_bot.core.task_runtime.effects import Effect, digest
+
             await send_channel_message(
                 self._channel_registry,
                 channel_name,
@@ -107,6 +109,11 @@ class ChannelCompletionDeliverer:
                 message,
                 event_bus=self._event_bus,
                 source="subagent_completion",
+                operation=Effect(
+                    "subagent_completion",
+                    digest(task.task_id),
+                    digest(channel_name, recipient, target.get("chat_address"), text),
+                ),
                 payload=outbound_payload(
                     recipient, channel_name, message, notification=True
                 ),

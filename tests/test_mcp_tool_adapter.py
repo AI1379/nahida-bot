@@ -143,7 +143,7 @@ class TestCreateToolHandler:
         assert "timed out" in output
 
     @pytest.mark.asyncio
-    async def test_reconnect_on_failure(self) -> None:
+    async def test_reconnect_after_lost_receipt_only_serves_next_call(self) -> None:
         conn = AsyncMock()
         conn.server_key = "test"
         conn.reconnect.return_value = True
@@ -158,7 +158,9 @@ class TestCreateToolHandler:
         handler = create_tool_handler(conn, "flaky_tool", timeout=5.0)
         output = await handler(x=1)
 
-        assert output == "recovered"
+        assert "unknown" in output and "do not retry" in output
+        conn.call_tool.assert_awaited_once_with("flaky_tool", {"x": 1})
+        assert await handler(x=2) == "recovered"
         assert conn.call_tool.await_count == 2
         conn.reconnect.assert_awaited_once()
 

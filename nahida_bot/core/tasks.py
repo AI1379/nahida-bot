@@ -10,13 +10,18 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Awaitable, Callable, Coroutine, Literal
 
 import structlog
 
+from nahida_bot.core.context import current_agent_run
 from nahida_bot.core.task_runtime import independent_deadline_scope
+from nahida_bot.core.task_runtime.effects import Effect, digest, fresh_operation
+from nahida_bot.core.task_runtime.permits import Boundary, PermitPool
+from nahida_bot.db.repositories.coordination import CoordinationStore
 
 logger = structlog.get_logger(__name__)
 
@@ -57,6 +62,7 @@ class _ManagedTask:
     status: Literal["running", "cancelled", "done", "failed"] = "running"
     error: str | None = None
     started: bool = False
+    admission_check: Callable[[], None] | None = None
 
 
 # ── TaskManager ────────────────────────────────────────────
@@ -80,6 +86,8 @@ class TaskManager:
     """
 
     def __init__(self) -> None:
+        self.coordination_store: CoordinationStore | None = None
+        self.permits: PermitPool | None = None
         self._tasks: dict[str, _ManagedTask] = {}
         self._by_owner: dict[str, set[str]] = defaultdict(set)
         self._completed: dict[str, TaskInfo] = {}
@@ -101,6 +109,7 @@ class TaskManager:
         owner: str,
         kind: Literal["oneshot", "interval", "reconnecting"] = "oneshot",
         on_error: OnErrorCallback | None = None,
+        admission_check: Callable[[], None] | None = None,
     ) -> asyncio.Task[Any]:
         """Register and start a named background task.
 
@@ -124,6 +133,7 @@ class TaskManager:
             created_at=datetime.now(UTC),
             kind=kind,
             on_error=on_error,
+            admission_check=admission_check,
         )
 
         wrapped = self._run_tracked(coro, managed)
@@ -162,6 +172,7 @@ class TaskManager:
         interval_seconds: float,
         initial_delay: float = 0.0,
         on_error: OnErrorCallback | None = None,
+        admission_check: Callable[[], None] | None = None,
     ) -> asyncio.Task[Any]:
         """Spawn a task that calls *func* every *interval_seconds*."""
 
@@ -169,11 +180,18 @@ class TaskManager:
             if initial_delay > 0:
                 await asyncio.sleep(initial_delay)
             while True:
+                if admission_check:
+                    admission_check()
                 await func()
                 await asyncio.sleep(interval_seconds)
 
         return self.spawn(
-            name, _loop(), owner=owner, kind="interval", on_error=on_error
+            name,
+            _loop(),
+            owner=owner,
+            kind="interval",
+            on_error=on_error,
+            admission_check=admission_check,
         )
 
     def spawn_reconnecting(
@@ -358,9 +376,13 @@ class TaskManager:
         managed: _ManagedTask,
     ) -> None:
         """Wrap a coroutine with error handling and status tracking."""
-        managed.started = True
+        token = current_agent_run.set(None)
         try:
-            await coro
+            if self.coordination_store and managed.admission_check:
+                await self._run_plugin_task(coro, managed, self.coordination_store)
+            else:
+                managed.started = True
+                await coro
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -372,6 +394,45 @@ class TaskManager:
                 exc=exc,
             )
             raise
+
+        finally:
+            current_agent_run.reset(token)
+            if not managed.started:
+                coro.close()
+
+    async def _run_plugin_task(
+        self,
+        coro: Coroutine[Any, Any, Any],
+        managed: _ManagedTask,
+        store: CoordinationStore,
+    ) -> None:
+        """Admit a task once. Its sends and other actions have separate receipts."""
+        key = self._key(managed.owner, managed.name)
+        fingerprint = digest(key, managed.kind, managed.created_at.isoformat())
+        operation = Effect("plugin_task", fresh_operation(), fingerprint)
+
+        def binding() -> Boundary:
+            if self._tasks.get(key) is not managed or managed.task.cancelling():
+                raise asyncio.CancelledError
+            assert managed.admission_check
+            managed.admission_check()
+            return Boundary(
+                "plugin_task", managed.owner, key, fingerprint, managed.owner, 1
+            )
+
+        approved = binding()
+
+        with ExitStack() as stack:
+            async with operation.issue(store, "plugin_task") as attempt:
+                if attempt.receipt:
+                    raise RuntimeError("Task already admitted")
+                if self.permits:
+                    stack.enter_context(approved.consume(self.permits, binding()))
+                attempt.started = True
+                attempt.receipt = "admitted"
+            binding()
+            managed.started = True
+            await coro
 
     async def _handle_task_error(
         self,

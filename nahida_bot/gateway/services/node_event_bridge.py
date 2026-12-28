@@ -14,7 +14,10 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from nahida_bot.gateway.node_protocol.schemas import build_event
+from nahida_bot.core.task_runtime.effects import digest
+from nahida_bot.core.task_runtime.permits import Boundary
+from nahida_bot.gateway.coordination import DispatchRejected, GatewayActions
+from nahida_bot.gateway.node_protocol.schemas import NodeEnvelope, build_event
 from nahida_bot.gateway.services.node_registry import NodeRegistry
 
 if TYPE_CHECKING:
@@ -28,7 +31,14 @@ logger = structlog.get_logger(__name__)
 class NodeEventBridge:
     """Translate core events and send them only to eligible node sessions."""
 
-    def __init__(self, app: Application, registry: NodeRegistry) -> None:
+    def __init__(
+        self,
+        app: Application,
+        registry: NodeRegistry,
+        *,
+        actions: GatewayActions | None = None,
+    ) -> None:
+        self._actions = actions
         self._app = app
         self._registry = registry
         self._subscriptions: list[Any] = []
@@ -109,13 +119,52 @@ class NodeEventBridge:
             if session.send is None:
                 continue
             try:
-                await session.send(node_event)
+                if global_event or self._actions is None:
+                    await session.send(node_event)
+                else:
+                    await self._send_event(session, node_event, event.payload)
             except Exception:  # noqa: BLE001 - one dead node must not block others
                 logger.debug(
                     "node_event_bridge.send_failed",
                     node_id=session.node_id,
                     event_name=event_name,
                 )
+
+    async def _send_event(
+        self, node: NodeSession, envelope: NodeEnvelope, source: Any
+    ) -> None:
+        # This protocol has no client ack for events. Record the socket write
+        # only. A new session must not inherit a previous credential's reply.
+        send = node.send
+        assert self._actions and send
+
+        def binding() -> Boundary:
+            credential = getattr(source, "credential_id", "")
+            actor = getattr(source, "actor_account_key", "")
+            if (
+                self._registry.get_online_session(node.node_id) is not node
+                or node.send is not send
+                or (credential and node.credential_id != credential)
+                or (actor and node.actor_account_key != actor)
+            ):
+                raise DispatchRejected("Node reply route expired")
+            return Boundary(
+                "node_event",
+                node.actor_account_key,
+                digest(
+                    node.node_id,
+                    node.session_id,
+                    node.credential_id,
+                    node.conversation_id,
+                ),
+                digest(envelope.event, envelope.payload),
+                "node",
+                1,
+            )
+
+        async with self._actions.dispatch("node_event", binding) as attempt:
+            await send(envelope)
+            attempt.receipt = "socket_write"
 
     def _sessions_for_event(
         self, event: Event[Any], event_payload: dict[str, Any]

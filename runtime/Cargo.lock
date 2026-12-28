@@ -200,8 +200,17 @@ name = "nahida-py-exec-bridge"
 version = "0.1.0"
 dependencies = [
  "nahida-exec-runner",
+ "nahida-session-core",
  "pyo3",
  "pyo3-async-runtimes",
+ "serde_json",
+]
+
+[[package]]
+name = "nahida-session-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "serde_json",
 ]
 

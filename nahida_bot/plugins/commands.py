@@ -14,6 +14,8 @@ from typing import Awaitable, Callable
 
 import structlog
 
+from nahida_bot.core.task_runtime.permits import PermitPool
+
 from nahida_bot_sdk.commands import (  # noqa: F401
     CommandArgument,
     CommandHandlerResult,
@@ -55,6 +57,12 @@ class CommandRegistry:
 
     def __init__(self) -> None:
         self._commands: dict[str, CommandEntry] = {}  # name/alias → entry
+        self.permits: PermitPool | None = None
+        self._epoch = 0
+        self._generations: dict[str, int] = {}
+
+    def generation(self, command: str) -> int:
+        return self._generations.get(command, 0)
 
     def register(self, entry: CommandEntry) -> None:
         """Register a command and its aliases.
@@ -76,6 +84,8 @@ class CommandRegistry:
                     f"Command '{name}' is already registered by plugin "
                     f"'{existing.plugin_id}'"
                 )
+        self._epoch += 1
+        self._generations[entry.name] = self._epoch
         for name in names:
             self._commands[name] = entry
 
@@ -83,6 +93,8 @@ class CommandRegistry:
         """Remove a command by its primary name (also removes aliases)."""
         entry = self._commands.pop(name, None)
         if entry is not None:
+            self._generations.pop(entry.name, None)
+            self._commands.pop(entry.name, None)
             for alias in entry.aliases:
                 self._commands.pop(alias, None)
 

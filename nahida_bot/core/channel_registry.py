@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 import structlog
 
 if TYPE_CHECKING:
+    from nahida_bot.core.task_runtime.permits import PermitPool
+    from nahida_bot.db.repositories.coordination import CoordinationStore
     from nahida_bot.plugins.base import ChannelService
 
 logger = structlog.get_logger(__name__)
@@ -22,10 +24,17 @@ class ChannelRegistry:
 
     def __init__(self) -> None:
         self._channels: dict[str, ChannelService] = {}
+        self.coordination_store: CoordinationStore | None = None
+        self.delivery_permits: PermitPool | None = None
+        self._generations: dict[str, int] = {}
+
+    def generation(self, platform: str) -> int:
+        return self._generations.get(platform, 0)
 
     def register(self, channel: ChannelService) -> None:
         """Register an active channel service."""
         platform = channel.channel_id
+        self._generations[platform] = self.generation(platform) + 1
         self._channels[platform] = channel
         logger.debug("channel_registry.registered", platform=platform)
 

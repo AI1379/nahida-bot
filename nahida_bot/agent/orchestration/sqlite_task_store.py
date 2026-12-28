@@ -59,8 +59,9 @@ def _row_to_task(row: Any) -> BackgroundTask:
 class SQLiteBackgroundTaskStore(BackgroundTaskStore):
     """Background task ledger backed by the shared SQLite engine."""
 
-    def __init__(self, engine: DatabaseEngine) -> None:
+    def __init__(self, engine: DatabaseEngine, *, coordinated: bool = False) -> None:
         self._engine = engine
+        self._coordinated = coordinated
 
     async def create(self, task: BackgroundTask) -> None:
         delivery_json = (
@@ -68,7 +69,7 @@ class SQLiteBackgroundTaskStore(BackgroundTaskStore):
             if task.delivery_target
             else None
         )
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             await self._engine.execute(
                 """
                 INSERT INTO background_tasks (
@@ -100,7 +101,11 @@ class SQLiteBackgroundTaskStore(BackgroundTaskStore):
                     _dt_to_str(task.delivered_at),
                 ),
             )
-            await self._engine.db.commit()
+            if self._coordinated and task.runtime == TaskRuntime.SUBAGENT:
+                await self._engine.execute(
+                    "INSERT INTO coordination_active_children(task_id) VALUES (?)",
+                    (task.task_id,),
+                )
 
     async def get(self, task_id: str) -> BackgroundTask | None:
         row = await self._engine.fetch_one(
@@ -136,7 +141,7 @@ class SQLiteBackgroundTaskStore(BackgroundTaskStore):
     ) -> None:
         now = utc_now()
         ended_at = now if terminal else None
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             await self._engine.execute(
                 """
                 UPDATE background_tasks
@@ -147,7 +152,7 @@ class SQLiteBackgroundTaskStore(BackgroundTaskStore):
                     terminal_reason = CASE WHEN ? != '' THEN ? ELSE terminal_reason END,
                     updated_at = ?,
                     ended_at = CASE WHEN ? IS NOT NULL THEN ? ELSE ended_at END
-                WHERE task_id = ?
+                WHERE task_id = ? AND ended_at IS NULL
                 """,
                 (
                     status.value,
@@ -165,7 +170,12 @@ class SQLiteBackgroundTaskStore(BackgroundTaskStore):
                     task_id,
                 ),
             )
-            await self._engine.db.commit()
+            if self._coordinated and terminal:
+                await self._engine.execute(
+                    "DELETE FROM coordination_active_children WHERE task_id=? AND EXISTS "
+                    "(SELECT 1 FROM background_tasks WHERE task_id=? AND ended_at IS NOT NULL)",
+                    (task_id, task_id),
+                )
 
     async def claim_delivery(
         self,
@@ -177,7 +187,7 @@ class SQLiteBackgroundTaskStore(BackgroundTaskStore):
         """Atomically acquire the right to attempt one completion delivery."""
         claimed = _dt_to_str(claimed_at)
         stale = _dt_to_str(stale_before)
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             cursor = await self._engine.execute(
                 """
                 UPDATE background_tasks
@@ -191,14 +201,13 @@ class SQLiteBackgroundTaskStore(BackgroundTaskStore):
                 """,
                 (claimed, claimed, task_id, stale),
             )
-            await self._engine.db.commit()
             return cursor.rowcount > 0
 
     async def release_delivery_claim(
         self, task_id: str, *, claimed_at: datetime
     ) -> bool:
         """Release only the exact claim held by this delivery attempt."""
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             cursor = await self._engine.execute(
                 """
                 UPDATE background_tasks
@@ -209,7 +218,6 @@ class SQLiteBackgroundTaskStore(BackgroundTaskStore):
                 """,
                 (_dt_to_str(utc_now()), task_id, _dt_to_str(claimed_at)),
             )
-            await self._engine.db.commit()
             return cursor.rowcount > 0
 
     async def mark_delivered(
@@ -220,7 +228,7 @@ class SQLiteBackgroundTaskStore(BackgroundTaskStore):
         delivered_at: datetime,
     ) -> bool:
         """Confirm delivery only for the exact winning claim."""
-        async with self._engine.write_lock:
+        async with self._engine.write_transaction():
             cursor = await self._engine.execute(
                 """
                 UPDATE background_tasks
@@ -236,5 +244,4 @@ class SQLiteBackgroundTaskStore(BackgroundTaskStore):
                     _dt_to_str(claimed_at),
                 ),
             )
-            await self._engine.db.commit()
             return cursor.rowcount > 0

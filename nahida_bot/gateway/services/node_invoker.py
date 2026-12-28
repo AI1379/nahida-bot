@@ -24,6 +24,10 @@ from typing import Any, Protocol
 
 import structlog
 
+from nahida_bot.core.task_runtime.effects import Effect, EffectUnconfirmed, digest
+from nahida_bot.core.task_runtime.permits import Boundary
+from nahida_bot.gateway.coordination import DispatchRejected, GatewayActions
+from nahida_bot.gateway.node_protocol.sessions import NodeSession
 from nahida_bot.gateway.node_protocol.errors import (
     CapabilityDenied,
     CapabilityNotFound,
@@ -33,6 +37,7 @@ from nahida_bot.gateway.node_protocol.errors import (
 from nahida_bot.gateway.node_protocol.schemas import (
     CapabilityInvokePayload,
     NodeErrorObject,
+    NodeEnvelope,
     build_request,
 )
 from nahida_bot.gateway.services.node_registry import NodeRegistry
@@ -105,11 +110,13 @@ class NodeInvoker:
         registry: NodeRegistry,
         *,
         input_sink: NodeInputSink | None = None,
+        actions: GatewayActions | None = None,
         default_timeout: float = DEFAULT_INVOKE_TIMEOUT,
         audit_log: list[InvokeAuditEntry] | None = None,
     ) -> None:
         self._registry = registry
         self._input_sink = input_sink
+        self._actions = actions
         self._default_timeout = default_timeout
         self._audit_log: list[InvokeAuditEntry] = (
             audit_log if audit_log is not None else []
@@ -170,10 +177,16 @@ class NodeInvoker:
         effective_timeout = self._default_timeout if timeout is None else timeout
 
         try:
-            response = await asyncio.wait_for(
-                target.request(request, effective_timeout),
-                timeout=effective_timeout,
-            )
+            async with asyncio.timeout(effective_timeout):
+                response = await self._request(
+                    target, request, effective_timeout, caller, capability
+                )
+        except (DispatchRejected, EffectUnconfirmed) as exc:
+            audit.finished_at = time.time()
+            audit.error_code = "capability_unconfirmed"
+            self._audit_log.append(audit)
+            err = _err_from(CapabilityDenied(str(exc)))
+            return InvokeResult(ok=False, error=err, audit=audit)
         except TimeoutError:
             audit.finished_at = time.time()
             audit.ok = False
@@ -203,6 +216,80 @@ class NodeInvoker:
             error=response.error,
             audit=audit,
         )
+
+    async def _request(
+        self,
+        node: NodeSession,
+        request: NodeEnvelope,
+        timeout: float,
+        caller: str,
+        capability: str,
+    ) -> NodeEnvelope:
+        send = node.request
+        assert send is not None
+        if self._actions is None:
+            return await send(request, timeout)
+        arguments = (request.payload or {})["arguments"]
+
+        def binding() -> Boundary:
+            if (
+                self._registry.get_online_session(node.node_id) is not node
+                or not node.get_capability(capability)
+                or node.request is not send
+                or not self._authorize(caller=caller, capability=capability, node=node)
+            ):
+                raise DispatchRejected("Node session no longer authorized")
+            return Boundary(
+                "node_request",
+                node.actor_account_key or caller,
+                digest(
+                    node.node_id,
+                    node.session_id,
+                    node.credential_id,
+                    node.conversation_id,
+                ),
+                digest(capability, arguments, caller),
+                "node",
+                1,
+            )
+
+        # Desktop deliveries carry a stable outbox identity across reconnects.
+        notification = capability == "desktop.notification.deliver" and arguments.get(
+            "notification_id"
+        )
+        operation = None
+        if notification:
+            operation = Effect(
+                "node_notification",
+                digest(caller, node.actor_account_key, notification),
+                digest(node.node_id, capability, arguments),
+            )
+        try:
+            async with self._actions.dispatch(
+                "node_request", binding, operation
+            ) as attempt:
+                response = await send(request, timeout)
+                if (
+                    response.kind != "response"
+                    or response.id != request.id
+                    or response.ok is None
+                ):
+                    raise EffectUnconfirmed("Mismatched node response")
+                attempt.receipt = "responded" if response.ok else "rejected"
+                if notification and response.ok:
+                    state = (response.payload or {}).get("status")
+                    if state not in ("accepted", "suppressed"):
+                        raise EffectUnconfirmed("No desktop delivery receipt")
+                    attempt.receipt = state
+                return response
+        except DispatchRejected as exc:
+            if notification and exc.receipt in ("accepted", "suppressed"):
+                from nahida_bot.gateway.node_protocol.schemas import build_response
+
+                return build_response(
+                    request.id or "", ok=True, payload={"status": exc.receipt}
+                )
+            raise
 
     def _resolve_target(self, capability: str, node_id: str | None):
         if node_id is not None:

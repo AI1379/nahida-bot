@@ -85,6 +85,12 @@ def verify_embedded_environment(expected_executable: str = "") -> dict[str, Any]
         "sys_executable": sys.executable,
         "builtin_exec_native": True,
         "exec_native_api_version": api_version,
+        "coordination_api_version": getattr(native, "COORDINATION_API_VERSION", None)
+        if all(
+            callable(getattr(native, name, None))
+            for name in ("SessionLane", "TaskGraph", "PermitPool")
+        )
+        else None,
     }
 
 

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from contextlib import nullcontext
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 import structlog
 
 from nahida_bot.core.chat_address import ChatAddress
+from nahida_bot.core.channel_registry import ChannelRegistry
 from nahida_bot.core.context import current_session
 from nahida_bot.core.events import MessagePayload, MessageSending, MessageSent
 from nahida_bot.core.performance.events import timed
+from nahida_bot.core.task_runtime.effects import Effect, digest, fresh_operation
+from nahida_bot.core.task_runtime.permits import Boundary
 from nahida_bot_sdk.messaging import (
     ChatContext,
     InboundMessage,
@@ -120,6 +124,8 @@ async def send_channel_message(
     payload: MessagePayload | None = None,
     source: str = "channel_delivery",
     cleanup: Callable[[OutboundMessage], Awaitable[None]] | None = None,
+    operation: Effect | None = None,
+    admission_check: Callable[[], None] | None = None,
 ) -> str:
     """Send once; only an acknowledged send emits MessageSent or consumes files.
 
@@ -140,14 +146,68 @@ async def send_channel_message(
         if payload is not None
         else outbound_payload(target, channel, message)
     )
-    if event_bus is not None:
-        await event_bus.publish(MessageSending(payload=payload, source=source))
-    with timed("delivery_ms"):
-        message_id = await service.send_message(target, message)
-        if not isinstance(message_id, str) or not message_id.strip():
-            raise DeliveryError(
-                "Channel did not acknowledge delivery; do not blindly retry"
+
+    async def dispatch() -> str:
+        with timed("delivery_ms"):
+            ack = await service.send_message(target, message)
+            if not isinstance(ack, str) or not ack.strip():
+                raise DeliveryError(
+                    "Channel did not acknowledge delivery; do not blindly retry"
+                )
+            return ack
+
+    store = (
+        registry.coordination_store if isinstance(registry, ChannelRegistry) else None
+    )
+    if store is None:
+        if event_bus is not None:
+            await event_bus.publish(MessageSending(payload=payload, source=source))
+        message_id = await dispatch()
+    else:
+        if admission_check:
+            admission_check()
+        generation = registry.generation(channel)
+        bound = digest(channel, target, asdict(message))
+
+        def binding() -> Boundary:
+            ctx = current_session.get()
+            return Boundary(
+                "channel_send",
+                ctx.actor_account_key if ctx else "",
+                digest(channel, target),
+                digest(channel, target, asdict(message)),
+                source,
+                registry.generation(channel),
             )
+
+        pool = registry.delivery_permits
+        approved = binding() if pool else None
+        operation = operation or Effect(
+            digest("outbound", source), fresh_operation(), bound
+        )
+        async with operation.issue(store, "channel_send") as attempt:
+            if attempt.receipt:
+                return attempt.receipt
+            if event_bus is not None:
+                await event_bus.publish(MessageSending(payload=payload, source=source))
+            if (
+                registry.get(channel) is not service
+                or registry.generation(channel) != generation
+            ):
+                raise DeliveryError("Channel changed before dispatch")
+            if digest(channel, target, asdict(message)) != bound:
+                raise DeliveryError("Message changed before dispatch")
+            if admission_check:
+                admission_check()
+            if callable(check):
+                check(target, message)
+            with (
+                approved.consume(pool, binding())
+                if approved and pool
+                else nullcontext()
+            ):
+                attempt.started = True
+                attempt.receipt = message_id = await dispatch()
     if event_bus is not None:
         try:
             address = _delivered_address(channel, target, message, payload)

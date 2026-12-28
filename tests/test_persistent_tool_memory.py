@@ -487,7 +487,7 @@ async def test_schema_31_upgrade_keeps_memories_and_adds_revision_tracking(
 
     migrations = engine_module._SCHEMA_MIGRATIONS
     path = tmp_path / "upgrade.db"
-    monkeypatch.setattr(engine_module, "_SCHEMA_MIGRATIONS", migrations[:-1])
+    monkeypatch.setattr(engine_module, "_SCHEMA_MIGRATIONS", migrations[:31])
     before = DatabaseEngine(path)
     await before.initialize()
     key = await SQLiteMemoryStore(before).append_item(
@@ -508,7 +508,7 @@ async def test_schema_31_upgrade_keeps_memories_and_adds_revision_tracking(
         assert await store.get_memory_revision() == 0
         assert (await after.fetch_one("SELECT version FROM schema_version"))[
             "version"
-        ] == 32
+        ] == len(migrations)
     finally:
         await after.close()
 

@@ -82,6 +82,7 @@ class AgentRun:
     ended_at: datetime | None = None
     summary: str = ""
     error: str = ""
+    stop_requested: bool = False
 
 
 @dataclass(slots=True, frozen=True)

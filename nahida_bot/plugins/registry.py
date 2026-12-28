@@ -42,6 +42,12 @@ class ToolRegistry:
 
     def __init__(self) -> None:
         self._tools: dict[str, ToolEntry] = {}
+        self._generation = 0
+        self._registered: dict[str, int] = {}
+
+    def generation(self, name: str) -> int:
+        """Incarnation of this registration, even if the same object is reused."""
+        return self._registered.get(name, 0)
 
     def register(self, entry: ToolEntry) -> None:
         """Register a tool. Raises KeyError if the name is already taken."""
@@ -52,10 +58,13 @@ class ToolRegistry:
                 f"'{existing.plugin_id}'"
             )
         self._tools[entry.name] = entry
+        self._generation += 1
+        self._registered[entry.name] = self._generation
 
     def unregister(self, name: str) -> None:
         """Remove a tool by name."""
         self._tools.pop(name, None)
+        self._registered.pop(name, None)
 
     def get(self, name: str) -> ToolEntry | None:
         """Look up a tool by name."""
@@ -71,7 +80,7 @@ class ToolRegistry:
             name for name, entry in self._tools.items() if entry.plugin_id == plugin_id
         ]
         for name in to_remove:
-            self._tools.pop(name, None)
+            self.unregister(name)
         return len(to_remove)
 
 

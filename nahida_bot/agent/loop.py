@@ -18,6 +18,7 @@ from nahida_bot.agent.group_reply import UPDATE_WORK, work_selector
 from nahida_bot.core.performance.events import trace_scope
 from nahida_bot.core.task_runtime import deadline_scope
 from nahida_bot.core.task_runtime.attention import Choice
+from nahida_bot.core.task_runtime.permits import dispatch_context, tool_slot
 from nahida_bot.core.task_runtime.slices import (
     Phase,
     SliceDriver,
@@ -587,6 +588,18 @@ class AgentLoop:
                     return None
             if work and work.held and not response.tool_calls:
                 response = ProviderResponse(content="", usage=response.usage)
+            if work:
+                from nahida_bot.core.task_runtime.native_lane import NativeSessionLane
+
+                if isinstance(
+                    work.lane, NativeSessionLane
+                ) and not await work.lane.record_decision(
+                    work, runtime.revision, response
+                ):
+                    if work.stop.is_set() or work.invalidated:
+                        raise _StopRequested
+                    runtime.phase = Phase.READY
+                    return None
             outcome = self._consume_response(runtime, response)
             runtime.phase = (
                 Phase.WAITING_TOOLS if response.tool_calls else Phase.DELIVERING
@@ -702,6 +715,12 @@ class AgentLoop:
             (m.metadata or {}).get("tool_call_id") for m in messages
         ]:
             raise RuntimeError("Tool completion belongs to another batch")
+        work = runtime.request.work
+        if work:
+            from nahida_bot.core.task_runtime.native_lane import NativeSessionLane
+
+            if isinstance(work.lane, NativeSessionLane):
+                work.lane.accept_batch(work, len(messages))
         runtime.pending = None
         runtime.tool_messages.extend(messages)
         runtime.active_turn_messages.extend(messages)
@@ -1859,12 +1878,17 @@ class AgentLoop:
             registered_tool_count=len(definitions),
         )
 
+        positions = iter(range(len(response.tool_calls)))
+
         async def execute_one(tool_call: ToolCall) -> ContextMessage:
             token = current_output_window.set(
                 outputs if tool_call.name == READ_OUTPUT else None
             )
             try:
-                return await dispatch(tool_call)
+                # execute_tool_batch dequeues in source order, before waiting
+                # for review or I/O. Retried attempts retain the same position.
+                with tool_slot(step, next(positions)):
+                    return await dispatch(tool_call)
             finally:
                 current_output_window.reset(token)
 
@@ -1948,6 +1972,16 @@ class AgentLoop:
         # actual run's tool names only while dispatching, never across yields.
         with (
             restrict_delegation(allowlist=frozenset(definitions)),
+            dispatch_context(
+                work,
+                revision,
+                sender_account_key,
+                chat_address,
+                stop_event,
+                response.tool_calls,
+                self.authorization is not None,
+                gate=lambda: self.authorization,
+            ),
             self.tool_executor.batch_scope() if self.tool_executor else nullcontext(),
         ):
             return await execute_tool_batch(

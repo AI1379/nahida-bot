@@ -1,9 +1,14 @@
 """Send message endpoint."""
 
+from typing import Annotated
+
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 
 from nahida_bot.core.chat_address import ChatAddress
+from nahida_bot.core.channel_registry import ChannelRegistry
+from nahida_bot.core.task_runtime.effects import Effect, EffectUnconfirmed, digest
+from nahida_bot.db.repositories.coordination import CoordinationConflict
 from nahida_bot.core.outbound import (
     DeliveryError,
     outbound_payload,
@@ -22,6 +27,7 @@ router = APIRouter()
 async def send_message(
     body: SendMessageRequest,
     app=Depends(get_application),
+    idempotency_key: Annotated[str | None, Header(min_length=1, max_length=256)] = None,
 ) -> SendMessageResponse:
     if app.message_router is None:
         raise HTTPException(
@@ -60,6 +66,20 @@ async def send_message(
 
     delivery_store = getattr(app, "message_delivery_store", None)
     outbound = OutboundMessage(text=body.text, extra={"chat_address": address.chat_key})
+    operation = None
+    if idempotency_key is not None:
+        if not idempotency_key.strip():
+            raise HTTPException(422, "Empty idempotency key")
+        if (
+            not isinstance(app.channel_registry, ChannelRegistry)
+            or app.channel_registry.coordination_store is None
+        ):
+            raise HTTPException(503, "Durable operation storage is unavailable")
+        operation = Effect(
+            "webapi_send",
+            digest(idempotency_key),
+            digest(address.chat_key, session_id, body.text),
+        )
     try:
         message_id = await send_channel_message(
             app.channel_registry,
@@ -68,10 +88,15 @@ async def send_message(
             outbound,
             event_bus=getattr(app, "event_bus", None),
             source="webapi_send",
+            operation=operation,
             payload=outbound_payload(
                 address.target_id, address.channel, outbound, notification=True
             ),
         )
+    except (CoordinationConflict, EffectUnconfirmed) as exc:
+        raise HTTPException(
+            409, "Operation conflict or unconfirmed delivery; do not resend"
+        ) from exc
     except DeliveryError as exc:
         if delivery_store is not None:
             await delivery_store.record(
@@ -95,7 +120,7 @@ async def send_message(
         ) from exc
 
     delivery_id: str | None = None
-    if delivery_store is not None:
+    if delivery_store is not None and not (operation and operation.replayed):
         delivery = await delivery_store.record(
             target_chat_address=address.chat_key,
             platform=address.channel,

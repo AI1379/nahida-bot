@@ -1529,7 +1529,7 @@ requires-dist = [
     { name = "anyio", specifier = ">=4.0.0" },
     { name = "croniter", specifier = ">=6.2.2" },
     { name = "defusedxml", specifier = ">=0.7,<1" },
-    { name = "fastapi", specifier = ">=0.109.0" },
+    { name = "fastapi", specifier = ">=0.121.0" },
     { name = "httpx", specifier = ">=0.25.0" },
     { name = "icalendar", specifier = ">=6.3,<8" },
     { name = "jieba", specifier = ">=0.42.1" },

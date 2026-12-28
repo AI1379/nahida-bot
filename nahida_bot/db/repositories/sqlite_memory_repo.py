@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import aiosqlite
 
 from nahida_bot.db.engine import DatabaseEngine
+from nahida_bot.db.repositories.coordination import CoordinationConflict
 
 
 def _utc_now_iso() -> str:
@@ -240,21 +242,63 @@ class SQLiteMemoryRepository:
         keywords: list[str] | None = None,
     ) -> int:
         """Store a conversation turn and return its auto-generated id."""
-        now_iso = _utc_now_iso()
         metadata_json = json.dumps(metadata, ensure_ascii=False) if metadata else None
 
         async with self._engine.write_transaction():
-            cursor = await self._engine.execute(
-                "INSERT INTO memory_turns "
-                "(session_id, role, content, source, metadata_json, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (session_id, role, content, source, metadata_json, now_iso),
+            return await self._insert_turn(
+                session_id, role, content, source, metadata_json, keywords
             )
-            turn_id: int = cursor.lastrowid  # type: ignore[assignment]
 
-            if keywords:
-                await self._insert_keywords(turn_id, keywords)
-        return turn_id
+    async def _insert_turn(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        source: str,
+        metadata_json: str | None,
+        keywords: list[str] | None,
+    ) -> int:
+        cursor = await self._engine.execute(
+            "INSERT INTO memory_turns "
+            "(session_id, role, content, source, metadata_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (session_id, role, content, source, metadata_json, _utc_now_iso()),
+        )
+        if cursor.rowcount != 1 or cursor.lastrowid is None:
+            raise RuntimeError("Missing turn insert receipt")
+        if keywords:
+            await self._insert_keywords(cursor.lastrowid, keywords)
+        return cursor.lastrowid
+
+    async def commit_turns(
+        self,
+        session_id: str,
+        commit_id: str,
+        rows: list[tuple[str, str, str, str | None, list[str]]],
+    ) -> list[int]:
+        """Append one projection and its replay receipt in a single transaction."""
+        if not commit_id or not rows:
+            raise ValueError("Expected a commit key and at least one turn")
+        fingerprint = hashlib.sha256(
+            json.dumps([session_id, rows], separators=(",", ":")).encode()
+        ).hexdigest()
+        async with self._engine.write_transaction():
+            row = await self._engine.fetch_one(
+                "SELECT fingerprint, turn_ids FROM coordination_turn_commits WHERE commit_id=?",
+                (commit_id,),
+            )
+            if row:
+                if row["fingerprint"] != fingerprint:
+                    raise CoordinationConflict("Rebound turn commit key")
+                return json.loads(row["turn_ids"])
+            turn_ids = [await self._insert_turn(session_id, *values) for values in rows]
+            receipt = await self._engine.execute(
+                "INSERT INTO coordination_turn_commits(commit_id, fingerprint, turn_ids) VALUES(?,?,?)",
+                (commit_id, fingerprint, json.dumps(turn_ids)),
+            )
+            if receipt.rowcount != 1:
+                raise CoordinationConflict("Missing turn commit receipt")
+            return turn_ids
 
     async def get_recent_turns(
         self, session_id: str, *, limit: int = 50

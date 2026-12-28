@@ -120,7 +120,7 @@ class _Agent:
         self.last_kwargs = kwargs
         if self.fail:
             raise RuntimeError("boom")
-        yield LoopEvent(type="done", final_response="done")
+        yield LoopEvent(type="done", final_response="done", terminal_state="completed")
 
     @staticmethod
     async def _collect(stream: Any) -> AgentRunResult:

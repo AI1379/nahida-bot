@@ -202,3 +202,39 @@ def test_external_asr_text_runs_gateway_model_and_configured_tts(client):
         with pytest.raises(WebSocketDisconnect) as error:
             socket.receive_json()
         assert error.value.code == 4400
+
+
+async def test_cancel_during_voice_teardown_still_releases_connection(monkeypatch):
+    import asyncio
+
+    from nahida_bot.gateway.routes.voice import VoiceLabRuntime, voice_lab
+
+    state = SimpleNamespace(auth_token="local", voice_lab_connections=set())
+    socket = SimpleNamespace(
+        app=SimpleNamespace(state=state),
+        accept=AsyncMock(),
+        receive=AsyncMock(
+            return_value={
+                "type": "websocket.receive",
+                "text": json.dumps({"token": "local"}),
+            }
+        ),
+        send_json=AsyncMock(),
+    )
+    closed = MagicMock()
+
+    async def disconnect(runtime):
+        assert {runtime.session_id} == state.voice_lab_connections
+        runtime.core = SimpleNamespace(close=closed)
+        raise WebSocketDisconnect()
+
+    monkeypatch.setattr(VoiceLabRuntime, "receive", disconnect)
+    monkeypatch.setattr(
+        VoiceLabRuntime,
+        "cancel_response",
+        AsyncMock(side_effect=asyncio.CancelledError),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await voice_lab(socket)
+    assert not state.voice_lab_connections
+    closed.assert_called_once_with()

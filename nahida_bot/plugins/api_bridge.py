@@ -228,6 +228,7 @@ class RealBotAPI(PluginServiceAPI):
         self._logger = _PluginLogger(plugin_id)
         self._speech_service = speech_service
         self._registrations_active = False
+        self._generation = 0
         self._decorated_registrations_added = False
         self._registered_commands: dict[str, CommandEntry] = {}
         self._registered_command_names: dict[str, str] = {}
@@ -401,6 +402,23 @@ class RealBotAPI(PluginServiceAPI):
             return {"account_key": account_key, "unlinked": changed}
         raise ValueError(f"unknown identity action: {action}")
 
+    def _admission_check(self) -> Callable[[], None] | None:
+        """An old plugin instance cannot publish or start new work after disable."""
+        from nahida_bot.core.channel_registry import ChannelRegistry
+
+        if (
+            not isinstance(self._channel_registry, ChannelRegistry)
+            or self._channel_registry.coordination_store is None
+        ):
+            return None
+        generation = self._generation
+
+        def check() -> None:
+            if not self._registrations_active or generation != self._generation:
+                raise PermissionError("Plugin registration expired")
+
+        return check
+
     async def send_message(
         self, target: str, message: OutboundMessage, *, channel: str = ""
     ) -> str:
@@ -413,6 +431,7 @@ class RealBotAPI(PluginServiceAPI):
             event_bus=self._event_bus,
             source=f"plugin:{self._plugin_id}",
             cleanup=self._cleanup_message_temp_files,
+            admission_check=self._admission_check(),
         )
 
     async def create_temp_file(
@@ -2305,6 +2324,7 @@ class RealBotAPI(PluginServiceAPI):
 
     def activate_registrations(self) -> None:
         """Activate all remembered registrations for an enabled plugin."""
+        self._generation += 1
         self._registrations_active = True
         if self._service_registry is not None:
             for entry in self._registered_services.values():
@@ -2607,7 +2627,19 @@ class RealBotAPI(PluginServiceAPI):
         if self._task_manager is None:
             coro.close()
             raise RuntimeError("TaskManager is not available")
-        self._task_manager.spawn(name=name, coro=coro, owner=self._plugin_id, kind=kind)
+        check = self._admission_check()
+        if check is None:
+            self._task_manager.spawn(
+                name=name, coro=coro, owner=self._plugin_id, kind=kind
+            )
+            return
+        self._task_manager.spawn(
+            name=name,
+            coro=coro,
+            owner=self._plugin_id,
+            kind=kind,
+            admission_check=check,
+        )
 
     def cancel_task(self, name: str) -> bool:
         """Cancel a task by name within this plugin's scope."""
@@ -2626,10 +2658,21 @@ class RealBotAPI(PluginServiceAPI):
         """Spawn a periodic task owned by this plugin."""
         if self._task_manager is None:
             raise RuntimeError("TaskManager is not available")
+        check = self._admission_check()
+        if check is None:
+            self._task_manager.spawn_interval(
+                name=name,
+                func=func,
+                owner=self._plugin_id,
+                interval_seconds=interval_seconds,
+                initial_delay=initial_delay,
+            )
+            return
         self._task_manager.spawn_interval(
             name=name,
             func=func,
             owner=self._plugin_id,
+            admission_check=check,
             interval_seconds=interval_seconds,
             initial_delay=initial_delay,
         )

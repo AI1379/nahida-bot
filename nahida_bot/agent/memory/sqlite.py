@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -299,6 +300,24 @@ class SQLiteMemoryStore(MemoryStore):
             metadata=turn.metadata,
             keywords=keywords,
         )
+
+    async def commit_turns(
+        self, session_id: str, commit_id: str, turns: list[ConversationTurn]
+    ) -> list[int]:
+        """Prepare keyword projections before taking the single SQLite write lock."""
+        rows = [
+            (
+                turn.role,
+                turn.content,
+                turn.source,
+                json.dumps(turn.metadata, ensure_ascii=False, sort_keys=True)
+                if turn.metadata
+                else None,
+                extract_keywords(turn.content),
+            )
+            for turn in turns
+        ]
+        return await self._repo.commit_turns(session_id, commit_id, rows)
 
     async def search(
         self, session_id: str, query: str, *, limit: int = 10

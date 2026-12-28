@@ -39,6 +39,14 @@ jobs:
       - name: Replay shared supervisor fixtures
         if: runner.os != 'macOS'
         run: cargo test --manifest-path runtime/Cargo.toml --workspace --locked
+      - name: Build M4 offline session replay
+        if: runner.os != 'macOS'
+        run: cargo build --manifest-path runtime/Cargo.toml --locked -p nahida-session-core --example lane_replay
+      - name: Compare Rust grants with the Python session lane
+        if: runner.os != 'macOS'
+        env:
+          NAHIDA_LANE_REPLAY: ${{ github.workspace }}/runtime/target/debug/examples/lane_replay${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: uv run --no-sync python -m pytest runtime/session-core/tests/test_lane_parity.py -o addopts= -q --tb=short
       - name: Round-trip a real Python supervisor exchange through Rust
         if: runner.os != 'macOS'
         run: uv run --locked pytest runtime/exec-supervisor/tests/test_interop.py -o addopts= -q --tb=short
@@ -64,3 +72,15 @@ jobs:
         env:
           NAHIDA_RUNTIME_PATH: ${{ github.workspace }}/runtime/nahida-runtime/target/release/nahida-runtime${{ runner.os == 'Windows' && '.exe' || '' }}
         run: uv run --no-sync pytest tests/test_m3_runtime.py tests/test_m3_launcher.py -o addopts= -q --tb=short
+      - name: Install matching M4 wheel for cutover and recovery tests
+        run: uv run --no-sync python scripts/build_exec_runtime.py --install
+      - name: Verify M4 grants, ledger, rollback and channel receipt loss
+        env:
+          NAHIDA_REQUIRE_M4: '1'
+          NAHIDA_RUNTIME_PATH: ${{ github.workspace }}/runtime/nahida-runtime/target/release/nahida-runtime${{ runner.os == 'Windows' && '.exe' || '' }}
+          NAHIDA_SUPERVISOR_PATH: ${{ github.workspace }}/runtime/target/release/nahida-exec-supervisor${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: >-
+          uv run --no-sync python -m pytest -o addopts= -q -ra --tb=short
+          tests/test_coordination_store.py tests/test_m4_sessions.py tests/test_m4_graph.py
+          tests/test_m4_effects.py tests/test_m4_occurrence.py tests/test_m4_permits.py
+          tests/test_m4_runtime.py

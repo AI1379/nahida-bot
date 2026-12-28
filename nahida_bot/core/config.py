@@ -138,6 +138,11 @@ class AgentRuntimeConfig(BaseModel):
 
     transcript_replay_enabled: bool = False
 
+    # Startup-only. An explicit native choice never falls back mid-session.
+    coordination_backend: Literal["python", "rust"] = "python"
+    max_session_tasks: int = Field(default=256, ge=1, le=4096)
+    max_tool_invocations: int = Field(default=256, ge=1, le=65536)
+
 
 ReasoningPolicyValue = Literal["strip", "append", "budget"]
 

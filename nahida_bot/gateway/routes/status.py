@@ -12,6 +12,22 @@ from nahida_bot.gateway.services.status_service import collect_status
 router = APIRouter()
 
 
+@router.get("/api/coordination")
+async def get_coordination(
+    response: Response, app=Depends(get_application)
+) -> dict[str, int | str | bool]:
+    """Bounded diagnostics only. No task IDs, arguments or replay controls."""
+    response.headers["Cache-Control"] = "no-store"
+    if app.session_runner is None:
+        raise HTTPException(503, "Session runner not initialized")
+    store = app.coordination_store
+    return {
+        **app.session_runner.run_tracker.coordination_status,
+        "durable_effects": store is not None,
+        **(await store.pending_counts() if store else {"dispatching": 0, "unknown": 0}),
+    }
+
+
 @router.get("/api/performance", response_model=Dashboard)
 async def get_performance(
     response: Response,

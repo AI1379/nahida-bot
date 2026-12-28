@@ -87,6 +87,9 @@ async def voice_lab(socket: WebSocket) -> None:
             code=4400, reason="Invalid Voice Lab message or session timeout"
         )
     finally:
-        if runtime is not None:
-            await runtime.close()
-        slots.discard(session_id)
+        try:
+            if runtime is not None:
+                await runtime.close()
+        finally:
+            # Cancellation while joining a response must not consume a slot.
+            slots.discard(session_id)

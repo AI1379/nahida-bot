@@ -191,3 +191,37 @@ uv run --no-sync python scripts/bench_runtime.py --cases A,B,C,D --iterations 3
 ```
 
 新版本的 M3 内建模块和 M2a wheel 均可查询 Tokio 快照。旧版缺少这个可选接口时显示缺测；只更新 Python 源码不能更新已发布的 Rust 模块。前端另需 `pnpm --filter webui build`。
+
+## M4 会话协调与授权（可选后端）
+
+`session-core` 只依赖 Rust 标准库。M2a wheel 和 M3 内建模块通过同一份 PyO3 绑定调用它。`agent_runtime.coordination_backend` 默认仍为 `python`；选择 `rust` 后，时间片由 Rust 选择，Python 仅转交唤醒和驱动事件。切换必须重启，不允许运行中的任务换后端。详见[会话协调、验收与回退](../docs/guide/session-coordination.md)。
+
+### M4.0 独立回放
+
+单独运行这些用例不会监听端口、执行模型工具、发送消息或写业务库：
+
+```sh
+cargo test --manifest-path runtime/Cargo.toml --locked -p nahida-session-core
+cargo build --manifest-path runtime/Cargo.toml --locked -p nahida-session-core --example lane_replay
+uv run --no-sync python -m pytest runtime/session-core/tests/test_lane_parity.py -o addopts= -q -ra
+```
+
+默认按 `CARGO_TARGET_DIR` 或 `runtime/target` 查找程序。CI 显式设置 `NAHIDA_LANE_REPLAY` 为可执行文件的绝对路径；路径失效时测试失败。`lane_replay` 只读合成数字序列，输出授予顺序。差分测试让现有 Python `SessionLane` 实际获得、释放时间片，与 Rust 比对；固定案例另有独立的顺序断言。Rust 集成测试覆盖三工具全部六种回执次序、停止与收尾、同一任务多轮修订、宿主重启和会话代次变化。
+
+关键边界：
+
+- 可信调用方为每次宿主启动提供新 `epoch`，将最终会话、账号和请求映射到不含原文的标识。多个入口解析到同一会话后共用一个 `LaneId`。`Coordinator::advance_to` 接受单调时刻，调用方在处理每次输入前推进；恢复不会重置原期限。
+- 一个任务可关联多个已接受的请求。第一次授予时建立 `RunId`，随后每次授予得到不同的 `Slice`。这些标识不授予工具或发送权限。收取迟到回执不代表旧结果可以并入新修订。
+- 工具等待可以交出时间片；兼容整轮模式不能中途让出。撤销尚在运行的决定要等驱动确认，最后一个工具返回只唤醒一次。`finish` 冻结待提交的终态；完成必要持久化后才调用 `committed`。挂起期间不占模型决策权。
+
+### M4.1–4.5 实际路径
+
+| 阶段 | 已接入的路径 | 验证入口 |
+| --- | --- | --- |
+| M4.1 | SQLite 033 决策版本、历史批次、外部效果与本地子任务恢复 | `tests/test_coordination_store.py`、`tests/test_m4_effects.py` |
+| M4.2 | 根任务、附属与独立后台子任务、取消和等待图 | `tests/test_m4_graph.py` |
+| M4.3 | 工具权限上限、派发前复查、一次性许可、注册代次及资源回收 | `tests/test_m4_permits.py` |
+| M4.4 | Router / Cron / 本地子 Agent 共用 SessionRunner；脚本计划发生去重 | `tests/test_m4_sessions.py`、`tests/test_m4_occurrence.py` |
+| M4.5 | 显式启用、真实进程停止、硬退出、重开同库与 Python 调度回退 | `tests/test_m4_runtime.py` |
+
+网关验收覆盖受保护的 HTTP 写入、Node 请求与单向事件。插件测试覆盖 SDK 后台任务名额、停用期间的派发检查、Milky 视频回执丢失和 MCP 断线。部署时仍需逐项核对启用的扩展及自有传输。回退优先保留本版本，在排空后把调度器切回 Python。

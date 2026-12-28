@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import OrderedDict, deque
-from contextlib import suppress
+from contextlib import aclosing, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
@@ -19,6 +19,13 @@ from nahida_bot.core.chat_address import address_from_inbound as _address_from_i
 from nahida_bot.core.chat_mute import ChatMuteService
 from nahida_bot.core.config import PendingMessagesConfig
 from nahida_bot.core.task_runtime.attention import HandledMessages
+from nahida_bot.core.task_runtime.effects import (
+    Effect,
+    EffectUnconfirmed,
+    digest,
+    fresh_operation,
+)
+from nahida_bot.core.task_runtime.permits import Boundary
 from nahida_bot.core.task_runtime.slices import Phase, WorkItem
 from nahida_bot.core.system_text import format_system_text
 from nahida_bot.core.context import SessionContext, current_session
@@ -768,14 +775,50 @@ class MessageRouter:
         )
         token = current_session.set(session_ctx)
         try:
-            await self._dispatch_message(
-                inbound,
-                session_id,
-                workspace_id,
-                source_tag=source_tag,
-                reply_to_override=reply_to_override,
-                received_tick=received_tick if source_tag == "user_input" else None,
+
+            async def route() -> None:
+                await self._dispatch_message(
+                    inbound,
+                    session_id,
+                    workspace_id,
+                    source_tag=source_tag,
+                    reply_to_override=reply_to_override,
+                    received_tick=received_tick if source_tag == "user_input" else None,
+                )
+
+            store = (
+                self._channels.coordination_store
+                if isinstance(self._channels, ChannelRegistry)
+                else None
             )
+            if store is None or not inbound.message_id:
+                await route()
+                return
+            # Bind platform, credential instance, typed chat and stable source ID.
+            # A /new must not make the original command eligible again.
+            operation = Effect(
+                digest(
+                    "inbound", address.chat_key, session_ctx.credential_id, source_tag
+                ),
+                digest(inbound.message_id),
+                digest(
+                    session_ctx.actor_account_key,
+                    inbound.user_id,
+                    inbound.text,
+                    inbound.reply_to,
+                ),
+            )
+            try:
+                async with operation.issue(store, "route_input") as attempt:
+                    if attempt.receipt:
+                        return
+                    attempt.started = True
+                    await route()
+                    # This acknowledges routing only. A queued input has not yet
+                    # produced a model result or a channel receipt.
+                    attempt.receipt = "routed"
+            except EffectUnconfirmed:
+                logger.warning("router.input_awaiting_reconciliation")
         finally:
             current_session.reset(token)
 
@@ -1134,6 +1177,10 @@ class MessageRouter:
         received_tick: float | None = None,
     ) -> None:
         """Command matching + agent execution (called within session context)."""
+        if pending_batch:
+            # The batch already carries the original receipt time. Do not pass
+            # two independent copies through the deferred-dispatch contract.
+            received_tick = batch_anchor(pending_batch).received_tick
         logger.debug(
             "router.dispatch_start",
             session_id=session_id,
@@ -1421,7 +1468,7 @@ class MessageRouter:
                         )
                 state.cancelled = True
                 return
-            async for event in request.runner.run_stream(
+            stream = request.runner.run_stream(
                 user_message=request.inbound.text,
                 session_id=request.session_id,
                 system_prompt=self._config.system_prompt,
@@ -1439,14 +1486,18 @@ class MessageRouter:
                 stop_event=request.stop_event,
                 inbound_batch=request.inbound_batch,
                 work=request.work,
-            ):
-                self._log_agent_event(request.session_id, event)
-                await self._handle_agent_event(
-                    request,
-                    event,
-                    reasoning_display,
-                    state,
-                )
+            )
+            # Close on the same task if a delivery fails while the generator
+            # is suspended. The session lease must drain before tracker.finish.
+            async with aclosing(stream):
+                async for event in stream:
+                    self._log_agent_event(request.session_id, event)
+                    await self._handle_agent_event(
+                        request,
+                        event,
+                        reasoning_display,
+                        state,
+                    )
         except asyncio.CancelledError:
             state.cancelled = True
             logger.debug("router.agent_cancelled", session_id=request.session_id)
@@ -1782,7 +1833,6 @@ class MessageRouter:
                     attention_episode_id=pending.attention_episode_id,
                     parse_commands=pending.parse_commands,
                     pending_batch=batch,
-                    received_tick=pending.received_tick,
                 )
             finally:
                 current_session.reset(token)
@@ -2014,9 +2064,68 @@ class MessageRouter:
         session_id: str,
     ) -> CommandHandlerResult:
         """Run a command handler with router-level timeout protection."""
+        permits = (
+            self._commands.permits
+            if isinstance(self._commands, CommandRegistry)
+            else None
+        )
+
+        def binding() -> Boundary:
+            ctx = current_session.get()
+            return Boundary(
+                "command:" + entry.name,
+                ctx.actor_account_key if ctx else "",
+                session_id,
+                digest(inbound.platform, inbound.chat_id, inbound.message_id, args),
+                entry.plugin_id,
+                self._commands.generation(entry.name),
+            )
+
+        store = (
+            self._channels.coordination_store
+            if isinstance(self._channels, ChannelRegistry)
+            else None
+        )
+        issued = binding() if permits or store else None
+
+        async def invoke() -> CommandHandlerResult:
+            if issued is None:
+                return await entry.handler(
+                    args=args, inbound=inbound, session_id=session_id
+                )
+            # Stable inbound IDs are fenced by the router. A separate intent
+            # records command entry even on transports without such IDs.
+            operation = Effect(
+                "command",
+                fresh_operation(),
+                digest(
+                    issued.actor,
+                    issued.action,
+                    issued.target,
+                    issued.arguments,
+                    issued.source,
+                ),
+            )
+            async with (
+                operation.issue(store, "command") if store else nullcontext() as attempt
+            ):
+                if attempt and attempt.receipt:
+                    raise EffectUnconfirmed("Command already dispatched")
+                if self._commands.get(entry.name) is not entry or issued != binding():
+                    raise PermissionError("Command registration has expired")
+                with issued.consume(permits, binding()) if permits else nullcontext():
+                    if attempt:
+                        attempt.started = True
+                    result = await entry.handler(
+                        args=args, inbound=inbound, session_id=session_id
+                    )
+                    if attempt:
+                        attempt.receipt = "handler_returned"
+                    return result
+
         try:
             return await asyncio.wait_for(
-                entry.handler(args=args, inbound=inbound, session_id=session_id),
+                invoke(),
                 timeout=self._config.command_timeout_seconds,
             )
         except TimeoutError:

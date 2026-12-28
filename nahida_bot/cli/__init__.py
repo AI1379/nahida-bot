@@ -317,6 +317,19 @@ def doctor(
         )
     )
 
+    native_coordination = (
+        settings is not None and settings.agent_runtime.coordination_backend == "rust"
+    )
+    if runtime == "python" and native_coordination:
+        from nahida_bot.core.task_runtime.native_lane import require_native
+
+        try:
+            require_native()
+        except (RuntimeError, OSError) as exc:
+            rows.append(("M4 coordination", "fail", str(exc)))
+        else:
+            rows.append(("M4 coordination", "pass", "wheel API v1"))
+
     if runtime == "python":
         rows.append(
             _python_runner_check(
@@ -331,7 +344,16 @@ def doctor(
         detail = "not found; set --runtime-path or build with scripts/build_m3_runtime.py --release"
         rows.append(("nahida-runtime (M3)", unavailable, detail))
     else:
-        ok, detail, _ = probe_runtime_binary(runtime_bin)
+        ok, detail, report = probe_runtime_binary(runtime_bin)
+        if runtime == "rust" and native_coordination:
+            ready = ok and report and report.get("coordination_api_version") == 1
+            rows.append(
+                (
+                    "M4 coordination",
+                    "pass" if ready else "fail",
+                    "built-in API v1" if ready else "rebuild M4 host",
+                )
+            )
         rows.append(("nahida-runtime (M3)", "pass" if ok else unavailable, detail))
 
     table = Table(title="Diagnostic Report")

@@ -18,6 +18,7 @@ import structlog
 from nahida_bot.channels.milky._parsing import as_mapping, coerce_int, coerce_str
 from nahida_bot.channels.milky.client import (
     MilkyClient,
+    MilkyAPIError,
     MilkyClientError,
     OutgoingSegmentPayload,
 )
@@ -986,7 +987,11 @@ class MilkyPlugin(Plugin):
             result: dict[str, Any] | None = None
             try:
                 result = await self._send_segments(client, scene, peer_id, segments)
-            except MilkyClientError as exc:
+            except MilkyAPIError as exc:
+                # Only an explicit refusal permits a different payload. A lost
+                # response can mean that the original video already arrived.
+                if not exc.retcode:
+                    raise
                 video_segments, non_video = split_video_segments(segments)
                 if not video_segments:
                     # No video to rescue — keep the legacy text-placeholder

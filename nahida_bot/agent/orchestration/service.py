@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Protocol
@@ -26,8 +28,14 @@ from nahida_bot.agent.orchestration.models import (
 from nahida_bot.agent.orchestration.policy import OrchestrationPolicy
 from nahida_bot.agent.orchestration.registry import AgentRegistry
 from nahida_bot.agent.orchestration.task_store import BackgroundTaskStore
-from nahida_bot.core.context import SessionContext, current_agent_run, current_session
+from nahida_bot.core.context import (
+    AgentRunContext,
+    SessionContext,
+    current_agent_run,
+    current_session,
+)
 from nahida_bot.core.task_runtime import independent_deadline_scope
+from nahida_bot.core.task_runtime.native_lane import TurnVerdict
 from nahida_bot.core.tool_scope import current_tool_scope
 from nahida_bot.core.runtime_settings import (
     RUNTIME_META_KEY,
@@ -112,6 +120,7 @@ class AgentOrchestrator:
         policy: OrchestrationPolicy | None = None,
         config: OrchestrationConfig | None = None,
         completion_deliverer: CompletionDeliverer | None = None,
+        task_graph: Any | None = None,
     ) -> None:
         self._executor = executor
         self._task_store = task_store
@@ -126,8 +135,43 @@ class AgentOrchestrator:
         # Issue #41: optional channel delivery hook. When absent (tests,
         # headless runs), completion only writes to the parent session memory.
         self._deliverer = completion_deliverer
+        # M4.2: Rust builds pass nahida_exec_native.TaskGraph(); the default
+        # Python runtime keeps ``None`` and its original orchestration path.
+        self._task_graph = task_graph
+        self._spawn_lock = asyncio.Lock()
 
-    async def spawn_subagent(self, spec: SubagentSpec) -> BackgroundTask:
+    @asynccontextmanager
+    async def root_run(
+        self, session_id: str, task_id: str, verdict: TurnVerdict
+    ) -> AsyncIterator[AgentRunContext | None]:
+        """Track the real root. Child executors already registered their own run."""
+        graph = self._task_graph
+        if graph is None or current_agent_run.get() is not None:
+            yield None
+            return
+        graph.register(task_id, session_id, session_id)
+        graph.start(task_id)
+        status = "failed"
+        try:
+            yield AgentRunContext(uuid4().hex, session_id, session_id, task_id=task_id)
+            status = verdict.status
+        except (asyncio.CancelledError, GeneratorExit):
+            status = "cancelled"
+            raise
+        finally:
+            _, cancelled = graph.finish(task_id, status)
+            if cancelled:
+                await self._cancel_runs(cancelled)
+
+    async def spawn_subagent(
+        self, spec: SubagentSpec, *, attached: bool = False
+    ) -> BackgroundTask:
+        # Creation awaits SQLite between the limit check and registration. Do
+        # not let two calls spend the same final slot or race the drain snapshot.
+        async with self._spawn_lock:
+            return await self._spawn(spec, attached=attached)
+
+    async def _spawn(self, spec: SubagentSpec, *, attached: bool) -> BackgroundTask:
         if self._closing:
             raise RuntimeError("Agent orchestration is shutting down")
         session_ctx = current_session.get()
@@ -160,6 +204,28 @@ class AgentOrchestrator:
         run_id = f"run_{uuid4().hex[:12]}"
         child_session_id = f"{requester_session_id}:subagent:{task_id}"
         title = spec.label or spec.task.strip().splitlines()[0][:80] or task_id
+        parent_task_id = run_ctx.task_id if run_ctx else None
+
+        # Provenance and lifecycle are separate: attached work follows the
+        # parent task, background work outlives it with its own stop request.
+        if attached and self._task_graph is None:
+            raise RuntimeError("Attached subagents require the Rust task graph.")
+        graph_parent = parent_task_id
+        if (
+            graph_parent is not None
+            and self._task_graph is not None
+            and self._task_graph.get(graph_parent) is None
+        ):
+            # Root runs are not required to be registered in the task graph.
+            graph_parent = None
+        if self._task_graph is not None:
+            self._task_graph.register(
+                task_id,
+                requester_session_id,
+                child_session_id,
+                graph_parent,
+                attached,
+            )
 
         task = BackgroundTask(
             task_id=task_id,
@@ -167,7 +233,7 @@ class AgentOrchestrator:
             status=AgentRunStatus.QUEUED,
             requester_session_id=requester_session_id,
             child_session_id=child_session_id,
-            parent_task_id=run_ctx.task_id if run_ctx else None,
+            parent_task_id=parent_task_id,
             title=title,
             # Issue #41: capture a stable delivery target at spawn time so the
             # completion notification can reach the channel the user actually
@@ -177,7 +243,12 @@ class AgentOrchestrator:
             created_at=utc_now(),
             updated_at=utc_now(),
         )
-        await self._task_store.create(task)
+        try:
+            await self._task_store.create(task)
+        except BaseException:
+            if self._task_graph is not None:
+                self._task_graph.finish(task_id, AgentRunStatus.FAILED.value)
+            raise
 
         run = AgentRun(
             run_id=run_id,
@@ -228,6 +299,8 @@ class AgentOrchestrator:
             run.asyncio_task = asyncio.create_task(
                 self._run_subagent(run, payload, spec)
             )
+        # A task cancelled before its first poll never enters its finally block.
+        run.asyncio_task.add_done_callback(lambda _: self._registry.unregister(run_id))
         logger.info(
             "subagent.spawned",
             task_id=task_id,
@@ -240,7 +313,8 @@ class AgentOrchestrator:
     async def shutdown(self, *, timeout: float = 30.0) -> None:
         """Quiesce background producers before shared memory maintenance is closed."""
         self._closing = True
-        runs = self._registry.all_runs
+        async with self._spawn_lock:
+            runs = self._registry.all_runs
         tasks = [run.asyncio_task for run in runs if run.asyncio_task is not None]
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=timeout)
@@ -250,6 +324,8 @@ class AgentOrchestrator:
         for run in runs:
             # Cancellation while waiting for the semaphore never entered the body.
             if run.status in {AgentRunStatus.QUEUED, AgentRunStatus.RUNNING}:
+                if run.task_id and self._task_graph is not None:
+                    self._task_graph.finish(run.task_id, "cancelled")
                 self._apply_terminal(
                     run,
                     status=AgentRunStatus.CANCELLED,
@@ -273,21 +349,51 @@ class AgentOrchestrator:
     ) -> BackgroundTask | None:
         # TODO(subagent-observability): Expose a non-blocking read/subscribe API
         # for live subagent output instead of only polling the final task ledger.
+        # Keep a reference across the scope check. A finishing child may
+        # already have left the registry by the time SQLite returns.
         run = self._registry.get_by_task(task_id)
-        if run is not None and run.asyncio_task is not None:
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(run.asyncio_task),
-                    timeout=timeout_seconds,
-                )
-            except TimeoutError:
-                return await self._task_store.get(task_id)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # The runner task records failure state in _run_subagent.
-                pass
-        return await self._task_store.get(task_id)
+        observer, requester = self._wait_identity()
+        graph = self._task_graph
+        wait_edge: tuple[str, str] | None = None
+        if requester is not None:
+            stored = await self._task_store.get(task_id)
+            if stored is not None and stored.requester_session_id != requester:
+                raise PermissionError("Task is outside the requester scope.")
+            if graph is not None and graph.get(task_id) is not None:
+                # Permission, same-session deadlock and wait-cycle checks happen
+                # before any await; this edge is only an observation.
+                graph.wait(observer, task_id, requester)
+                if observer is not None:
+                    wait_edge = (observer, task_id)
+        try:
+            if run is not None and run.asyncio_task is not None:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(run.asyncio_task),
+                        timeout=timeout_seconds,
+                    )
+                except TimeoutError:
+                    # Timeout ends this observation only; the task keeps running.
+                    return await self._task_store.get(task_id)
+                except asyncio.CancelledError:
+                    # Shield propagates cancellation of the target too. Do not
+                    # cancel the observer when it only saw a child stop.
+                    current = asyncio.current_task()
+                    if current and current.cancelling():
+                        raise
+                    # The legacy executor also uses CancelledError to notify
+                    # a caller of an unrequested runtime interruption.
+                    if not run.asyncio_task.cancelled() or (
+                        graph is None and not run.stop_requested
+                    ):
+                        raise
+                except Exception:
+                    # The runner task records failure state in _run_subagent.
+                    pass
+            return await self._task_store.get(task_id)
+        finally:
+            if wait_edge is not None and graph is not None:
+                graph.release_wait(*wait_edge)
 
     async def list_tasks(
         self, requester_session_id: str, *, limit: int = 20
@@ -302,136 +408,211 @@ class AgentOrchestrator:
         task = await self._task_store.get(task_id)
         if task is None or task.requester_session_id != requester_session_id:
             return None
-
-        run = self._registry.get_by_task(task_id)
-        if (
-            run is not None
-            and run.asyncio_task is not None
-            and not run.asyncio_task.done()
-        ):
-            run.asyncio_task.cancel()
-        await self._task_store.update_status(
-            task_id,
-            AgentRunStatus.CANCELLED,
-            error="Cancelled by requester.",
-            terminal=True,
-        )
-        if run is not None:
-            self._registry.set_status(
-                run.run_id,
-                AgentRunStatus.CANCELLED,
-                error="Cancelled by requester.",
-            )
+        if task.status not in {AgentRunStatus.QUEUED, AgentRunStatus.RUNNING}:
+            # A terminal outcome is final: a late stop never rewrites it.
+            return task
+        cancelled = [task_id]
+        if self._task_graph is not None:
+            if self._task_graph.get(task_id) is None:
+                return task
+            _, cancelled = self._task_graph.stop(task_id, requester_session_id)
+        if not cancelled:
+            # The graph already settled the task; report that state, not a cancel.
+            return await self._task_store.get(task_id)
+        await self._cancel_runs(cancelled)
         return await self._task_store.get(task_id)
+
+    @staticmethod
+    def _wait_identity() -> tuple[str | None, str | None]:
+        """Resolve (observer task id, requester session) from the run context."""
+        run_ctx = current_agent_run.get()
+        if run_ctx is not None:
+            return run_ctx.task_id, run_ctx.requester_session_id
+        session_ctx = current_session.get()
+        if session_ctx is not None:
+            return None, session_ctx.session_id
+        return None, None
+
+    async def _cancel_runs(self, task_ids: list[str]) -> None:
+        """Cancel graph-selected runs and persist their cancelled terminal state."""
+        error = "Cancelled by requester."
+        queued: list[asyncio.Task[Any]] = []
+        for task_id in task_ids:
+            run = self._registry.get_by_task(task_id)
+            if run is not None:
+                run.stop_requested = True
+                was_queued = run.status == AgentRunStatus.QUEUED
+                if run.asyncio_task is not None and not run.asyncio_task.done():
+                    run.asyncio_task.cancel()
+                    if was_queued:
+                        # A queued run never entered the executor: wait until it
+                        # releases registry/semaphore state before returning.
+                        queued.append(run.asyncio_task)
+                self._registry.set_status(
+                    run.run_id, AgentRunStatus.CANCELLED, error=error
+                )
+        # Signal all descendants before yielding to a potentially slow write.
+        for task_id in task_ids:
+            await self._task_store.update_status(
+                task_id,
+                AgentRunStatus.CANCELLED,
+                error=error,
+                terminal=True,
+                terminal_state="cancelled",
+                terminal_reason="cancelled",
+            )
+        if queued:
+            await asyncio.gather(*queued, return_exceptions=True)
+
+    async def _claim_terminal(
+        self,
+        run: AgentRun,
+        status: AgentRunStatus,
+        *,
+        terminal_state: str,
+        terminal_reason: str,
+        summary: str,
+        error: str,
+    ) -> tuple[AgentRunStatus, str, str, str, str]:
+        """Settle in the graph first; the first terminal state wins.
+
+        A finishing parent closes attached children (never background ones):
+        those children are cancelled and persisted before this run settles.
+        """
+        if self._task_graph is None:
+            return status, terminal_state, terminal_reason, summary, error
+        actual, cancelled = self._task_graph.finish(run.task_id or "", status.value)
+        if cancelled:
+            await self._cancel_runs(cancelled)
+        if actual == status.value:
+            return status, terminal_state, terminal_reason, summary, error
+        if actual == AgentRunStatus.CANCELLED.value:
+            return (
+                AgentRunStatus.CANCELLED,
+                "cancelled",
+                "cancelled",
+                "",
+                run.error or "Cancelled.",
+            )
+        return AgentRunStatus(actual), "failed", actual, "", error
 
     async def _run_subagent(
         self, run: AgentRun, payload: AgentRunPayload, spec: SubagentSpec
     ) -> object:
-        async with self._subagent_sem:
-            run.status = AgentRunStatus.RUNNING
-            run.started_at = utc_now()
-            await self._task_store.update_status(
-                run.task_id or "", AgentRunStatus.RUNNING
-            )
-            try:
-                await self._prepare_child_session(run, payload, spec)
-                # TODO(subagent-observability): Route executor stream events into
-                # the task event stream so WebUI/API callers can inspect live
-                # subagent reasoning/output/tool progress while the task is running.
-                result = await self._executor.run(run, payload)
-                status, summary, error = self._map_run_result_to_task(result)
-                self._apply_terminal(
-                    run,
-                    status=status,
-                    summary=summary,
-                    error=error,
-                    terminal_state=result.terminal_state,
-                    terminal_reason=result.terminal_reason,
-                )
+        try:
+            async with self._subagent_sem:
+                # Cancelled while queued: the graph already holds the terminal
+                # state and the caller persisted it; never start the executor.
+                if self._task_graph is not None and not self._task_graph.start(
+                    run.task_id or ""
+                ):
+                    return None
+                run.status = AgentRunStatus.RUNNING
+                run.started_at = utc_now()
                 await self._task_store.update_status(
-                    run.task_id or "",
-                    status,
-                    summary=summary,
-                    error=error,
-                    terminal=True,
-                    terminal_state=result.terminal_state,
-                    terminal_reason=result.terminal_reason,
+                    run.task_id or "", AgentRunStatus.RUNNING
                 )
-                if spec.notify_policy != "silent":
-                    await self._deliver_completion(run, status, summary, error)
-                return result
-            except asyncio.CancelledError:
-                error = "Cancelled."
-                self._apply_terminal(
-                    run,
-                    status=AgentRunStatus.CANCELLED,
-                    summary="",
-                    error=error,
-                    terminal_state="cancelled",
-                    terminal_reason="cancelled",
-                )
-                await self._task_store.update_status(
-                    run.task_id or "",
-                    AgentRunStatus.CANCELLED,
-                    error=error,
-                    terminal=True,
-                    terminal_state="cancelled",
-                    terminal_reason="cancelled",
-                )
-                if spec.notify_policy != "silent":
-                    await self._deliver_completion(
-                        run, AgentRunStatus.CANCELLED, "", error
+                try:
+                    await self._prepare_child_session(run, payload, spec)
+                    # TODO(subagent-observability): Route executor stream events into
+                    # the task event stream so WebUI/API callers can inspect live
+                    # subagent reasoning/output/tool progress while the task is running.
+                    result = await self._executor.run(run, payload)
+                    status, summary, error = self._map_run_result_to_task(result)
+                    await self._settle(
+                        run,
+                        status,
+                        terminal_state=result.terminal_state,
+                        terminal_reason=result.terminal_reason,
+                        summary=summary,
+                        error=error,
+                        notify=spec.notify_policy != "silent",
                     )
-                raise
-            except TimeoutError:
-                error = "Subagent timed out."
-                self._apply_terminal(
-                    run,
-                    status=AgentRunStatus.TIMED_OUT,
-                    summary="",
-                    error=error,
-                    terminal_state="failed",
-                    terminal_reason="timeout",
-                )
-                await self._task_store.update_status(
-                    run.task_id or "",
-                    AgentRunStatus.TIMED_OUT,
-                    error=error,
-                    terminal=True,
-                    terminal_state="failed",
-                    terminal_reason="timeout",
-                )
-                if spec.notify_policy != "silent":
-                    await self._deliver_completion(
-                        run, AgentRunStatus.TIMED_OUT, "", error
+                    return result
+                except asyncio.CancelledError:
+                    await self._settle(
+                        run,
+                        AgentRunStatus.CANCELLED,
+                        terminal_state="cancelled",
+                        terminal_reason="cancelled",
+                        summary="",
+                        error="Cancelled.",
+                        notify=spec.notify_policy != "silent",
                     )
-                return None
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-                self._apply_terminal(
-                    run,
-                    status=AgentRunStatus.FAILED,
-                    summary="",
-                    error=error,
-                    terminal_state="failed",
-                    terminal_reason=type(exc).__name__,
-                )
-                await self._task_store.update_status(
-                    run.task_id or "",
-                    AgentRunStatus.FAILED,
-                    error=error,
-                    terminal=True,
-                    terminal_state="failed",
-                    terminal_reason=type(exc).__name__,
-                )
-                if spec.notify_policy != "silent":
-                    await self._deliver_completion(
-                        run, AgentRunStatus.FAILED, "", error
+                    raise
+                except TimeoutError:
+                    await self._settle(
+                        run,
+                        AgentRunStatus.TIMED_OUT,
+                        terminal_state="failed",
+                        terminal_reason="timeout",
+                        summary="",
+                        error="Subagent timed out.",
+                        notify=spec.notify_policy != "silent",
                     )
-                logger.exception("subagent.failed", task_id=run.task_id)
-                return None
-            finally:
-                self._registry.unregister(run.run_id)
+                    return None
+                except Exception as exc:
+                    await self._settle(
+                        run,
+                        AgentRunStatus.FAILED,
+                        terminal_state="failed",
+                        terminal_reason=type(exc).__name__,
+                        summary="",
+                        error=f"{type(exc).__name__}: {exc}",
+                        notify=spec.notify_policy != "silent",
+                    )
+                    logger.exception("subagent.failed", task_id=run.task_id)
+                    return None
+        finally:
+            # Also runs for a task cancelled while queued on the semaphore: no
+            # ghost registry entry and no leaked child slot.
+            self._registry.unregister(run.run_id)
+
+    async def _settle(
+        self,
+        run: AgentRun,
+        status: AgentRunStatus,
+        *,
+        terminal_state: str,
+        terminal_reason: str,
+        summary: str,
+        error: str,
+        notify: bool,
+    ) -> None:
+        """Persist the winning terminal state (graph first, then ledger + delivery)."""
+        (
+            status,
+            terminal_state,
+            terminal_reason,
+            summary,
+            error,
+        ) = await self._claim_terminal(
+            run,
+            status,
+            terminal_state=terminal_state,
+            terminal_reason=terminal_reason,
+            summary=summary,
+            error=error,
+        )
+        self._apply_terminal(
+            run,
+            status=status,
+            summary=summary,
+            error=error,
+            terminal_state=terminal_state,
+            terminal_reason=terminal_reason,
+        )
+        await self._task_store.update_status(
+            run.task_id or "",
+            status,
+            summary=summary,
+            error=error,
+            terminal=True,
+            terminal_state=terminal_state,
+            terminal_reason=terminal_reason,
+        )
+        if notify:
+            await self._deliver_completion(run, status, summary, error)
 
     @staticmethod
     def _map_run_result_to_task(

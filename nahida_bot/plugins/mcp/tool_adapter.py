@@ -118,42 +118,37 @@ def create_tool_handler(
     """
 
     async def handler(**kwargs: Any) -> str:
+        from nahida_bot.plugins.tooling import ToolFailure
+
+        if connection.is_connected is False and not await connection.reconnect():
+            return ToolFailure(
+                "mcp_unavailable", "[MCP Error] Server unavailable before dispatch."
+            )
         try:
             result = await asyncio.wait_for(
                 connection.call_tool(tool_name, kwargs),
                 timeout=timeout,
             )
             return serialize_mcp_result(result)
-        except asyncio.TimeoutError:
-            return (
-                f"[MCP Error] Tool '{tool_name}' timed out "
-                f"after {timeout}s on server '{connection.server_key}'"
-            )
+        except TimeoutError:
+            detail = f"timed out after {timeout}s"
         except Exception as exc:
             logger.warning(
                 "mcp.tool_call_failed",
                 tool=tool_name,
                 server=connection.server_key,
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
-            reconnected = await connection.reconnect()
-            if reconnected:
-                try:
-                    result = await asyncio.wait_for(
-                        connection.call_tool(tool_name, kwargs),
-                        timeout=timeout,
-                    )
-                    return serialize_mcp_result(result)
-                except Exception as retry_exc:
-                    return (
-                        f"[MCP Error] Tool '{tool_name}' failed after "
-                        f"reconnect on server '{connection.server_key}': "
-                        f"{retry_exc}"
-                    )
-            return (
-                f"[MCP Error] Tool '{tool_name}' failed on server "
-                f"'{connection.server_key}' and reconnect failed: {exc}"
+            # A reconnect can serve future calls. It cannot prove the peer
+            # never executed the request that lost its response.
+            detail = (
+                "reconnected" if await connection.reconnect() else "reconnect failed"
             )
+        return ToolFailure(
+            "effect_unconfirmed",
+            f"[MCP Error] Tool '{tool_name}' result unknown, do not retry. "
+            f"Server '{connection.server_key}' {detail}.",
+        )
 
     return handler
 

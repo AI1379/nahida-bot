@@ -127,6 +127,8 @@ class WorkItem:
             return False
         if len(self.changes) >= 8 or len(text) > 2000:
             return False
+        if not self.lane.accept_revision(self):
+            return False
         self.changes.append(text)
         self.changed_at = received if received is not None else perf_counter()
         self.revision += 1
@@ -159,6 +161,9 @@ class SessionLane:
         self.version = 0
         self.attention = GroupAttention()
         self.side_effects = asyncio.Lock()
+
+    def accept_revision(self, item: WorkItem) -> bool:
+        return True
 
     @property
     def queued(self) -> int:

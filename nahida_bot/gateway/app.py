@@ -19,6 +19,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 
 from nahida_bot.core.performance.events import capture, observe
 from nahida_bot.gateway.auth import require_token
+from nahida_bot.gateway.coordination import GatewayActions, coordinate_write
 from nahida_bot.gateway.errors import register_error_handlers
 from nahida_bot.gateway.services.webui_auth import WebUIAuthService
 
@@ -88,6 +89,7 @@ class WebAPIApp:
         self._node_event_bridge: NodeEventBridge | None = None
         self.desktop_surface_service: DesktopSurfaceService | None = None
         self.plugin_runtime_service: PluginRuntimeService | None = None
+        self._node_actions = GatewayActions.for_app(application)
         self._init_node_services(application)
         self._fastapi = self._build_fastapi(cors_origins or ["*"])
 
@@ -140,6 +142,7 @@ class WebAPIApp:
             NodeInvoker(
                 self.node_registry,  # type: ignore[arg-type]
                 input_sink=ApplicationNodeInputSink(application),
+                actions=self._node_actions,
             )
             if cfg.enabled
             else None
@@ -208,6 +211,7 @@ class WebAPIApp:
         )
 
         app.state.application = self._application
+        app.state.write_actions = GatewayActions.for_app(self._application)
         app.state.auth_token = self._auth_token
         app.state.voice_lab_connections = set()
         app.state.webui_auth = WebUIAuthService(self._application.settings.webui.auth)
@@ -305,35 +309,38 @@ class WebAPIApp:
                 headers=webhook_response.headers,
             )
 
+        # Authentication must run before any durable intent is written.
+        protected = [
+            Depends(require_token),
+            Depends(coordinate_write, scope="function"),
+        ]
         # Authenticated routes
-        app.include_router(webui_system_router, dependencies=[Depends(require_token)])
-        app.include_router(status_router, dependencies=[Depends(require_token)])
-        app.include_router(config_router, dependencies=[Depends(require_token)])
-        app.include_router(sessions_router, dependencies=[Depends(require_token)])
-        app.include_router(messages_router, dependencies=[Depends(require_token)])
-        app.include_router(cron_router, dependencies=[Depends(require_token)])
-        app.include_router(files_router, dependencies=[Depends(require_token)])
-        app.include_router(logs_router, dependencies=[Depends(require_token)])
-        app.include_router(events_router, dependencies=[Depends(require_token)])
-        app.include_router(tokens_router, dependencies=[Depends(require_token)])
-        app.include_router(memory_router, dependencies=[Depends(require_token)])
-        app.include_router(
-            memory_inspection_router, dependencies=[Depends(require_token)]
-        )
-        app.include_router(plugins_router, dependencies=[Depends(require_token)])
-        app.include_router(processes_router, dependencies=[Depends(require_token)])
-        app.include_router(skills_router, dependencies=[Depends(require_token)])
-        app.include_router(kb_router, dependencies=[Depends(require_token)])
-        app.include_router(identity_router, dependencies=[Depends(require_token)])
+        app.include_router(webui_system_router, dependencies=protected)
+        app.include_router(status_router, dependencies=protected)
+        app.include_router(config_router, dependencies=protected)
+        app.include_router(sessions_router, dependencies=protected)
+        app.include_router(messages_router, dependencies=protected)
+        app.include_router(cron_router, dependencies=protected)
+        app.include_router(files_router, dependencies=protected)
+        app.include_router(logs_router, dependencies=protected)
+        app.include_router(events_router, dependencies=protected)
+        app.include_router(tokens_router, dependencies=protected)
+        app.include_router(memory_router, dependencies=protected)
+        app.include_router(memory_inspection_router, dependencies=protected)
+        app.include_router(plugins_router, dependencies=protected)
+        app.include_router(processes_router, dependencies=protected)
+        app.include_router(skills_router, dependencies=protected)
+        app.include_router(kb_router, dependencies=protected)
+        app.include_router(identity_router, dependencies=protected)
 
         # Speech synthesis + cached media download (Desktop TTS Part B).
         # Admin-gated; Desktop reuses the admin bearer used for pairing.
         # Routes are always mounted so misconfigured clients see a clear 503
         # from _get_services instead of a generic 404/405.
-        app.include_router(speech_router, dependencies=[Depends(require_token)])
+        app.include_router(speech_router, dependencies=protected)
         app.include_router(voice_router)
-        app.include_router(speech_media_router, dependencies=[Depends(require_token)])
-        app.include_router(generate_router, dependencies=[Depends(require_token)])
+        app.include_router(speech_media_router, dependencies=protected)
+        app.include_router(generate_router, dependencies=protected)
 
         if self.node_registry is not None:
             from nahida_bot.gateway.routes.nodes import (
@@ -342,7 +349,7 @@ class WebAPIApp:
             )
 
             # Admin-gated node management routes.
-            app.include_router(nodes_router, dependencies=[Depends(require_token)])
+            app.include_router(nodes_router, dependencies=protected)
             # Public pairing completion: the pairing token itself is the
             # credential, so admin auth is intentionally not required here.
             app.include_router(nodes_public_router)
@@ -463,7 +470,7 @@ class WebAPIApp:
             from nahida_bot.gateway.services.node_event_bridge import NodeEventBridge
 
             self._node_event_bridge = NodeEventBridge(
-                self._application, self.node_registry
+                self._application, self.node_registry, actions=self._node_actions
             )
             await self._node_event_bridge.start()
 

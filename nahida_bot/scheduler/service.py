@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
+from contextlib import nullcontext
+from dataclasses import dataclass
 from time import monotonic
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -20,6 +24,7 @@ from nahida_bot.core.exec_runner import ExecOutcome, ExecRunner
 from nahida_bot.core.exec_state import ExecProof
 from nahida_bot.scheduler.fire import Action, FireContext, Stop, decide_script
 from nahida_bot.core.task_runtime import deadline_scope
+from nahida_bot.core.task_runtime.permits import Boundary, PermitPool, policy_watch
 from nahida_bot.core.tool_scope import restrict_delegation
 from nahida_bot.core.outbound import (
     ChannelAccessDenied,
@@ -29,6 +34,7 @@ from nahida_bot.core.outbound import (
 )
 from nahida_bot.core.sentinel import normalize_reply_text
 from nahida_bot.core.response_policy import is_failed_response, should_notify_error
+from nahida_bot.db.repositories.coordination import CoordinationConflict
 from nahida_bot.plugins.base import MessageContext, OutboundMessage
 from nahida_bot.scheduler.models import CronJob, SchedulerConfig
 from nahida_bot.scheduler.repository import CronRepository
@@ -43,6 +49,7 @@ if TYPE_CHECKING:
     from nahida_bot.core.events import EventBus
     from nahida_bot.core.router import MessageRouter
     from nahida_bot.core.session_runner import SessionRunner
+    from nahida_bot.db.repositories.coordination import CoordinationStore
     from nahida_bot.db.repositories.sqlite_message_delivery_repo import (
         SQLiteMessageDeliveryStore,
     )
@@ -54,6 +61,94 @@ _CRON_TOOL_NAMES = frozenset(
     {"cron_create", "cron_update", "cron_list", "cron_cancel", "cron_delete"}
 )
 _DEFAULT_SCRIPT_TIMEOUT_SECONDS = 30
+_CRON_SCOPE_PREFIX = "cron:"
+_CRON_SCRIPT_KIND = "cron_script"
+_CRON_AGENT_KIND = "cron_agent"
+_RECEIPT_SCRIPT_OK = "script_ok"
+_RECEIPT_FALLBACK_OK = "fallback_ok"
+_RECEIPT_AGENT_OK = "agent_ok"
+
+
+def _canonical_digest(payload: dict[str, Any]) -> str:
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def cron_occurrence_id(job: CronJob) -> str:
+    """Return the stable key of one Cron occurrence.
+
+    The key binds the job incarnation and schedule version to the original
+    UTC due time. Claim timestamps and mutable dispatch parameters stay out of
+    it: the same due occurrence reclaimed after a deferral or restart keeps
+    this key, while editing the script or prompt at the same due time changes
+    only the fingerprint and is rejected as a conflicting request.
+    """
+    payload = {
+        "v": 1,
+        "job_id": job.job_id,
+        "created_at": job.created_at,
+        "mode": job.mode,
+        "fire_at": job.fire_at,
+        "interval_seconds": job.interval_seconds,
+        "cron_expression": job.cron_expression,
+        "max_runs": job.max_runs,
+        "scheduled_at": job.next_fire_at,
+    }
+    return _canonical_digest(payload)
+
+
+def cron_occurrence_fingerprint(job: CronJob, *, kind: str) -> str:
+    """Digest every request parameter of one Cron effect, never logging it."""
+    payload = {
+        "v": 1,
+        "kind": kind,
+        "operation_id": cron_occurrence_id(job),
+        "job_id": job.job_id,
+        "executor_type": job.executor_type,
+        "platform": job.platform,
+        "chat_id": job.chat_id,
+        "session_key": job.session_key,
+        "chat_type": job.chat_type,
+        "workspace_id": job.workspace_id,
+        "session_mode": job.session_mode,
+        "session_name": job.session_name,
+        "created_by_user_id": job.created_by_user_id,
+        "created_from_session_id": job.created_from_session_id,
+        "created_from_chat_address": job.created_from_chat_address,
+        "sender_account_key": job.sender_account_key,
+        "prompt": job.prompt,
+        "timeout_seconds": job.timeout_seconds,
+        "script_command": job.script_command,
+        "script_working_dir": job.script_working_dir,
+        "script_timeout_seconds": job.script_timeout_seconds,
+    }
+    return _canonical_digest(payload)
+
+
+@dataclass(slots=True)
+class _CronEffectSlot:
+    """In-memory handle for one fresh occurrence attempt owned by this fire."""
+
+    job_id: str
+    kind: str
+    scope: str
+    operation_id: str
+    fingerprint: str
+    attempt_id: str
+    fresh: bool
+    state: str = ""
+    receipt: str | None = None
+    entered: bool = False
+    resolved: bool = False
+    release_failed: bool = False
+    unknown: bool = False
+
+
+@dataclass(slots=True)
+class _CoordinatedFire(FireContext):
+    effect: _CronEffectSlot | None = None
 
 
 class _Unchanged(Enum):
@@ -90,6 +185,8 @@ class SchedulerService:
         enable_silent_reply: bool = True,
         authorization: AuthorizationGate | None = None,
         exec_runner: ExecRunner | None = None,
+        coordination_store: CoordinationStore | None = None,
+        script_permits: PermitPool | None = None,
     ) -> None:
         self._repo = repo
         self._runner = runner
@@ -103,6 +200,12 @@ class SchedulerService:
         self._enable_silent_reply = enable_silent_reply
         self._authorization = authorization
         self._exec_runner = exec_runner or ExecRunner()
+        # Optional durable occurrence/effect owner. None preserves the legacy
+        # claim-only behaviour exactly; when supplied, script and optional
+        # Agent fallback share one occurrence effect so a reclaim after an
+        # unconfirmed dispatch can never run the script or fallback again.
+        self._coordination_store = coordination_store
+        self._script_permits = script_permits
         self._admission_retries: dict[str, float] = {}
         # Optional callback: on_job_event("fired" | "failed", job_id, **kwargs)
         # Set by EventBroadcaster to push SSE events when jobs fire/fail.
@@ -134,6 +237,13 @@ class SchedulerService:
         """Start the scheduler poll loop."""
         if self._running:
             return
+
+        # Resolve known outcomes while the old claims are still intact. In
+        # particular a confirmed script must not be paused as an orphan.
+        if self._coordination_store:
+            for claimed in await self._repo.get_all_active_jobs():
+                if claimed.claimed_at:
+                    await self._settle_recovered(claimed)
 
         # Release orphaned claims from previous crash
         released = await self._repo.release_stale_claims()
@@ -798,7 +908,7 @@ class SchedulerService:
             if job.timeout_seconds is not None
             else self._config.job_timeout_seconds
         )
-        fire = FireContext()
+        fire = _CoordinatedFire()
         if await self._skip_if_stale(job):
             return
         action, reason = Action.COMPLETE, ""
@@ -808,7 +918,8 @@ class SchedulerService:
             with deadline_scope(timeout):
                 operation = (
                     self._execute_fire(job, fire)
-                    if job.executor_type == "script_then_agent"
+                    if self._coordination_store is not None
+                    or job.executor_type == "script_then_agent"
                     else self._execute_fire(job)
                 )
                 await asyncio.wait_for(operation, timeout=timeout)
@@ -839,6 +950,22 @@ class SchedulerService:
                     Action.FAIL_BEFORE_START,
                     f"{type(exc).__name__}: {exc}",
                 )
+
+        # Resolve this occurrence's effect before the job itself is settled.
+        # A fresh attempt that could not be confirmed must never look like a
+        # retryable non-start: release only a proven unstarted attempt, and
+        # otherwise freeze the job for reconciliation instead of re-running it.
+        slot = fire.effect
+        if slot is not None:
+            if not slot.resolved:
+                await self._mark_cron_effect_unknown(job, slot)
+            if action is not Action.COMPLETE:
+                if slot.release_failed:
+                    action, reason = Action.BLOCK, "occurrence_release_unconfirmed"
+                elif action not in (Action.REVIEW, Action.BLOCK) and (
+                    slot.unknown or not slot.resolved
+                ):
+                    action, reason = Action.REVIEW, "occurrence_effect_unconfirmed"
 
         # No code here restarts the operation. Only the short database task
         # survives cancellation, never a fallback, notification or delivery.
@@ -941,6 +1068,203 @@ class SchedulerService:
         if task.cancelled() or task.exception() is not None:
             logger.error("scheduler.settlement_failed", task=task.get_name())
 
+    # ── Durable occurrence effects ────────────────────────
+
+    async def _claim_cron_effect(
+        self, job: CronJob, *, kind: str
+    ) -> _CronEffectSlot | None:
+        """Ask the optional coordination store whether this occurrence may run.
+
+        Only a fresh record authorizes dispatch. Any failure to obtain a
+        definitive fresh result is a block, never a fallback to the legacy
+        claim-only path.
+        """
+        store = self._coordination_store
+        if store is None:
+            return None
+        scope = f"{_CRON_SCOPE_PREFIX}{job.job_id}"
+        operation_id = cron_occurrence_id(job)
+        fingerprint = cron_occurrence_fingerprint(job, kind=kind)
+        try:
+            record = await store.begin_effect(
+                scope=scope,
+                operation_id=operation_id,
+                kind=kind,
+                fingerprint=fingerprint,
+            )
+        except Exception as exc:
+            conflict = isinstance(exc, CoordinationConflict)
+            logger.error(
+                "scheduler.cron_effect_begin_failed",
+                job_id=job.job_id,
+                operation_id=operation_id,
+                kind=kind,
+                error_type=type(exc).__name__,
+            )
+            raise _ExecutionBlocked(
+                "occurrence_effect_conflict"
+                if conflict
+                else "occurrence_effect_unavailable"
+            ) from exc
+        slot = _CronEffectSlot(
+            job_id=job.job_id,
+            kind=kind,
+            scope=scope,
+            operation_id=operation_id,
+            fingerprint=fingerprint,
+            attempt_id=record.attempt_id or "",
+            fresh=record.fresh,
+            state=record.state,
+            receipt=record.receipt,
+        )
+        if slot.fresh and (not slot.attempt_id or slot.state != "dispatching"):
+            raise _ExecutionBlocked("occurrence_effect_unavailable")
+        return slot
+
+    def _recover_existing_effect(self, job: CronJob, slot: _CronEffectSlot) -> bool:
+        """Return True only when a confirmed occurrence can be finalized."""
+        if slot.state == "confirmed":
+            logger.info(
+                "scheduler.cron_effect_already_confirmed",
+                job_id=job.job_id,
+                operation_id=slot.operation_id,
+                kind=slot.kind,
+                receipt=slot.receipt,
+            )
+            return True
+        logger.warning(
+            "scheduler.cron_effect_reclaim_blocked",
+            job_id=job.job_id,
+            operation_id=slot.operation_id,
+            kind=slot.kind,
+            state=slot.state or "unknown",
+        )
+        raise _ExecutionBlocked(f"occurrence_effect_{slot.state or 'unknown'}")
+
+    async def _confirm_cron_effect(
+        self, job: CronJob, slot: _CronEffectSlot, receipt: str
+    ) -> None:
+        store = self._coordination_store
+        assert store is not None
+        try:
+            await store.confirm_effect(
+                scope=slot.scope,
+                operation_id=slot.operation_id,
+                fingerprint=slot.fingerprint,
+                receipt=receipt,
+                attempt_id=slot.attempt_id,
+            )
+        except Exception as exc:
+            logger.error(
+                "scheduler.cron_effect_confirm_failed",
+                job_id=job.job_id,
+                operation_id=slot.operation_id,
+                kind=slot.kind,
+                receipt=receipt,
+                error_type=type(exc).__name__,
+            )
+            raise
+        slot.resolved = True
+        slot.unknown = False
+        slot.state = "confirmed"
+        slot.receipt = receipt
+
+    async def _mark_cron_effect_unknown(
+        self, job: CronJob, slot: _CronEffectSlot
+    ) -> None:
+        store = self._coordination_store
+        if store is None or slot.resolved:
+            return
+        try:
+            await store.unknown_effect(
+                scope=slot.scope,
+                operation_id=slot.operation_id,
+                fingerprint=slot.fingerprint,
+                attempt_id=slot.attempt_id,
+            )
+        except Exception as exc:
+            logger.error(
+                "scheduler.cron_effect_unknown_failed",
+                job_id=job.job_id,
+                operation_id=slot.operation_id,
+                kind=slot.kind,
+                error_type=type(exc).__name__,
+            )
+            return
+        slot.resolved = True
+        slot.unknown = True
+        slot.state = "unknown"
+
+    async def _abort_cron_effect(self, job: CronJob, slot: _CronEffectSlot) -> bool:
+        """Release this exact attempt only when the action provably never ran."""
+        store = self._coordination_store
+        if store is None:
+            return True
+        try:
+            released = await store.abort_unstarted(
+                scope=slot.scope,
+                operation_id=slot.operation_id,
+                fingerprint=slot.fingerprint,
+                attempt_id=slot.attempt_id,
+            )
+        except Exception as exc:
+            logger.error(
+                "scheduler.cron_effect_abort_failed",
+                job_id=job.job_id,
+                operation_id=slot.operation_id,
+                kind=slot.kind,
+                error_type=type(exc).__name__,
+            )
+            return False
+        if not released:
+            logger.warning(
+                "scheduler.cron_effect_abort_rejected",
+                job_id=job.job_id,
+                operation_id=slot.operation_id,
+                kind=slot.kind,
+            )
+            return False
+        slot.resolved = True
+        slot.unknown = False
+        slot.state = "unstarted"
+        return True
+
+    async def _resolve_effect_failure(
+        self,
+        job: CronJob,
+        fire: FireContext,
+        slot: _CronEffectSlot,
+        exc: BaseException,
+    ) -> None:
+        """Release only proven non-starts; everything else stays frozen."""
+        if slot.kind == _CRON_AGENT_KIND:
+            if slot.entered:
+                await self._mark_cron_effect_unknown(job, slot)
+                return
+            if not await self._abort_cron_effect(job, slot):
+                slot.release_failed = True
+                slot.resolved = True
+            return
+        try:
+            snapshot = fire.attempt.snapshot()
+            may_have_run = snapshot.may_have_run or fire.fallback
+        except Exception:
+            may_have_run = True
+        if isinstance(exc, _ExecutionDeferred):
+            if not await self._abort_cron_effect(job, slot):
+                slot.release_failed = True
+                slot.resolved = True
+                raise _ExecutionBlocked("occurrence_release_unconfirmed") from exc
+            return
+        if not may_have_run:
+            # Existing cancel/timeout/rejection disposition stays in charge;
+            # only the proven-unstarted effect record is released.
+            if not await self._abort_cron_effect(job, slot):
+                slot.release_failed = True
+                slot.resolved = True
+            return
+        await self._mark_cron_effect_unknown(job, slot)
+
     async def _skip_if_stale(self, job: CronJob) -> bool:
         """Skip a claimed occurrence that came due too long ago.
 
@@ -963,6 +1287,10 @@ class SchedulerService:
         if lateness <= threshold:
             return False
 
+        # The outage may have started *after* dispatch. Do not overwrite a
+        # known success with a skip or re-arm an uncertain occurrence.
+        if self._coordination_store and await self._settle_recovered(job):
+            return True
         rearm_at = self._compute_stale_rearm(job, now)
         await self._repo.skip_stale_fire(
             job,
@@ -986,6 +1314,42 @@ class SchedulerService:
                 lateness_seconds=round(lateness),
                 retired=rearm_at is None,
             )
+        return True
+
+    async def _settle_recovered(self, job: CronJob) -> bool:
+        """Read evidence only. Never issue an attempt for a stale job."""
+        store = self._coordination_store
+        assert store is not None
+        kind = (
+            _CRON_SCRIPT_KIND
+            if job.executor_type == "script_then_agent"
+            else _CRON_AGENT_KIND
+        )
+        action = Action.BLOCK
+        try:
+            record = await store.get_effect(
+                scope=f"{_CRON_SCOPE_PREFIX}{job.job_id}",
+                operation_id=cron_occurrence_id(job),
+                fingerprint=cron_occurrence_fingerprint(job, kind=kind),
+            )
+        except CoordinationConflict:
+            reason = "occurrence_effect_conflict"
+        except Exception:
+            reason = "occurrence_effect_unavailable"
+        else:
+            if record is None:
+                return False
+            if record.state == "confirmed":
+                action, reason = Action.COMPLETE, ""
+            else:
+                reason = f"occurrence_effect_{record.state}"
+        if await self._settle_fire(job, action, reason) and self.on_job_event:
+            if action is Action.COMPLETE:
+                await self.on_job_event("fired", job.job_id, success=True)
+            else:
+                await self.on_job_event(
+                    "blocked", job.job_id, success=False, error=reason
+                )
         return True
 
     @staticmethod
@@ -1103,68 +1467,142 @@ class SchedulerService:
             )
         script_result: ScriptExecutionResult | None = None
         fire = fire or FireContext()
-        if job.executor_type == "script_then_agent":
-            if self._authorization is not None:
-                # Re-evaluate current policy on every fire, including revocations.
-                # A denial blocks this job without an alternate execution route.
-                await self._authorization.authorize_call(
-                    "exec",
-                    job.sender_account_key,
-                    {
-                        "command": job.script_command,
-                        "working_dir": job.script_working_dir,
-                    },
-                    chat_address=job.session_key,
-                    user_request=job.prompt,
-                    tool_description="Execute this scheduled host shell command.",
+        effect: _CronEffectSlot | None = None
+        try:
+            if job.executor_type == "script_then_agent":
+
+                def script_binding() -> Boundary:
+                    return Boundary(
+                        "cron_script",
+                        job.sender_account_key,
+                        job.session_key,
+                        cron_occurrence_fingerprint(job, kind=_CRON_SCRIPT_KIND),
+                        "scheduler",
+                        1,
+                        requires_identity=True,
+                    )
+
+                pool = self._script_permits
+                if pool is not None and (
+                    not job.sender_account_key or self._authorization is None
+                ):
+                    raise _ExecutionBlocked("missing_script_authority")
+                approved = script_binding() if pool is not None else None
+                authorized = (
+                    policy_watch(
+                        lambda: self._authorization,
+                        job.sender_account_key,
+                        job.session_key,
+                    )
+                    if pool
+                    else None
                 )
-            script_result = await execute_script(
-                job, exec_runner=self._exec_runner, attempt=fire.attempt
-            )
-            snapshot = fire.attempt.snapshot()
-            proof = snapshot.proof
-            if snapshot.result is None:
-                # Legacy in-process implementations may only return a result.
-                proof = {
-                    ExecOutcome.SUCCEEDED: ExecProof.SUCCEEDED,
-                    ExecOutcome.FAILED: ExecProof.FAILED,
-                    ExecOutcome.INDETERMINATE: ExecProof.DISPATCHED,
-                }.get(script_result.outcome, ExecProof.LOCAL)
-            decision = decide_script(
-                proof,
-                cleanup_confirmed=script_result.cleanup_succeeded is not False,
-                refusal=script_result.outcome,
-                stop=Stop.NONE,
-                fallback_allowed=True,  # explicit script_then_agent mode
-            )
-            if decision is Action.DEFER:
-                raise _ExecutionDeferred(script_result.termination_reason)
-            if decision is Action.COMPLETE:
-                logger.info(
-                    "scheduler.script_succeeded",
+                if self._authorization is not None:
+                    # Re-evaluate current policy on every fire, including revocations.
+                    # A denial blocks this job without an alternate execution route.
+                    await self._authorization.authorize_call(
+                        "exec",
+                        job.sender_account_key,
+                        {
+                            "command": job.script_command,
+                            "working_dir": job.script_working_dir,
+                        },
+                        chat_address=job.session_key,
+                        user_request=job.prompt,
+                        tool_description="Execute this scheduled host shell command.",
+                    )
+                effect = await self._claim_cron_effect(job, kind=_CRON_SCRIPT_KIND)
+                if effect is not None and not effect.fresh:
+                    if self._recover_existing_effect(job, effect):
+                        return
+                if isinstance(fire, _CoordinatedFire):
+                    fire.effect = effect
+                if pool is not None:
+                    # Claiming the operation may have yielded to a channel reload.
+                    check_channel_access(self._channels, address)
+                    if job.created_from_chat_address:
+                        check_channel_access(
+                            self._channels,
+                            ChatAddress.parse(job.created_from_chat_address),
+                        )
+                if authorized and not authorized():
+                    raise _ExecutionBlocked("script_authority_changed")
+                with (
+                    approved.consume(pool, script_binding())
+                    if approved and pool
+                    else nullcontext()
+                ):
+                    script_result = await execute_script(
+                        job, exec_runner=self._exec_runner, attempt=fire.attempt
+                    )
+                snapshot = fire.attempt.snapshot()
+                proof = snapshot.proof
+                if snapshot.result is None:
+                    # Legacy in-process implementations may only return a result.
+                    proof = {
+                        ExecOutcome.SUCCEEDED: ExecProof.SUCCEEDED,
+                        ExecOutcome.FAILED: ExecProof.FAILED,
+                        ExecOutcome.INDETERMINATE: ExecProof.DISPATCHED,
+                    }.get(script_result.outcome, ExecProof.LOCAL)
+                decision = decide_script(
+                    proof,
+                    cleanup_confirmed=script_result.cleanup_succeeded is not False,
+                    refusal=script_result.outcome,
+                    stop=Stop.NONE,
+                    fallback_allowed=True,  # explicit script_then_agent mode
+                )
+                if decision is Action.DEFER:
+                    raise _ExecutionDeferred(script_result.termination_reason)
+                if decision is Action.COMPLETE:
+                    if effect is not None:
+                        await self._confirm_cron_effect(job, effect, _RECEIPT_SCRIPT_OK)
+                    logger.info(
+                        "scheduler.script_succeeded",
+                        job_id=job.job_id,
+                        return_code=script_result.return_code,
+                        duration_seconds=round(script_result.duration_seconds, 3),
+                    )
+                    return
+                if decision is not Action.FALLBACK_ONCE:
+                    raise _ExecutionBlocked(
+                        f"script_{script_result.outcome.value}: "
+                        f"{script_result.termination_reason}"
+                    )
+                fire.fallback = True
+                logger.warning(
+                    "scheduler.script_fallback",
                     job_id=job.job_id,
+                    termination_reason=script_result.termination_reason,
                     return_code=script_result.return_code,
+                    timed_out=script_result.timed_out,
+                    spawn_failed=bool(script_result.spawn_error),
                     duration_seconds=round(script_result.duration_seconds, 3),
                 )
-                return
-            if decision is not Action.FALLBACK_ONCE:
-                raise _ExecutionBlocked(
-                    f"script_{script_result.outcome.value}: {script_result.termination_reason}"
-                )
-            fire.fallback = True
-            logger.warning(
-                "scheduler.script_fallback",
-                job_id=job.job_id,
-                termination_reason=script_result.termination_reason,
-                return_code=script_result.return_code,
-                timed_out=script_result.timed_out,
-                spawn_failed=bool(script_result.spawn_error),
-                duration_seconds=round(script_result.duration_seconds, 3),
-            )
-        elif job.executor_type != "agent":
-            raise ValueError(f"Invalid cron executor_type: {job.executor_type}")
+            elif job.executor_type == "agent":
+                effect = await self._claim_cron_effect(job, kind=_CRON_AGENT_KIND)
+                if effect is not None and not effect.fresh:
+                    if self._recover_existing_effect(job, effect):
+                        return
+                if isinstance(fire, _CoordinatedFire):
+                    fire.effect = effect
+            else:
+                raise ValueError(f"Invalid cron executor_type: {job.executor_type}")
 
-        await self._execute_agent_fire(job, script_result=script_result)
+            if effect is not None:
+                effect.entered = True
+            await self._execute_agent_fire(job, script_result=script_result)
+            if effect is not None:
+                await self._confirm_cron_effect(
+                    job,
+                    effect,
+                    _RECEIPT_FALLBACK_OK
+                    if script_result is not None
+                    else _RECEIPT_AGENT_OK,
+                )
+        except BaseException as exc:
+            if effect is not None and effect.fresh:
+                await self._resolve_effect_failure(job, fire, effect, exc)
+            raise
 
     async def _execute_agent_fire(
         self,
@@ -1267,6 +1705,8 @@ class SchedulerService:
             )
 
         # Send response via channel
+        if self._coordination_store and result.terminal_state != "completed":
+            raise _ExecutionBlocked("occurrence_effect_unconfirmed")
         if is_failed_response(result.terminal_state, result.error):
             raise RuntimeError(
                 f"Agent run {result.terminal_state or 'failed'}: "

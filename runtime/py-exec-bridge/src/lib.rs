@@ -1,7 +1,11 @@
-//! Shared PyO3 bindings for the application-owned Rust execution pool.
+//! Shared PyO3 bindings for the application-owned Rust execution and session cores.
 //!
 //! Used by both the M2a disk extension (`runtime/python`) and the M3 embedded
 //! host (`runtime/nahida-runtime`) so both expose the exact same contract.
+
+mod graph;
+mod permits;
+mod session;
 
 use std::sync::Arc;
 
@@ -112,6 +116,10 @@ fn runtime_metrics() -> (usize, usize, usize) {
 pub fn register_exec_native_module(module: &Bound<'_, PyModule>, embedded: bool) -> PyResult<()> {
     module.add("API_VERSION", API_VERSION)?;
     module.add("BUILTIN_EMBEDDED", embedded)?;
+    module.add("COORDINATION_API_VERSION", 1)?;
+    session::register(module)?;
+    graph::register(module)?;
+    permits::register(module)?;
     module.add_function(wrap_pyfunction!(runtime_metrics, module)?)?;
     module.add_class::<ExecRunner>()?;
     Ok(())
