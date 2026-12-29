@@ -4,7 +4,7 @@ use nahida_session_core::{
     Batch, Coordinator, Error, Input, Lane, LaneId, Mode, Outcome, OwnerId, Phase, Receipt,
     RequestId, SessionId, Slice, TaskKey,
 };
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyBlockingIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 fn rejected(reason: Error) -> PyErr {
@@ -85,7 +85,10 @@ impl SessionLane {
                 deadline,
             })
             .map(SessionTask)
-            .map_err(rejected)
+            .map_err(|reason| match reason {
+                Error::Capacity => PyBlockingIOError::new_err("Session task capacity reached"),
+                other => rejected(other),
+            })
     }
 
     fn advance(&mut self, now: u64) -> PyResult<()> {

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import inspect
+from collections import deque
 from collections.abc import Callable, Coroutine, Sequence
 from functools import wraps
 from typing import Any
@@ -65,14 +66,9 @@ def capabilities(manifest: PluginManifest, extensions: frozenset[str]) -> list[s
     allowed = set(SDK_MEMBERS | extensions)
     p = manifest.permissions
     for enabled, names in (
-        (
-            p.plugin_data.read,
-            "plugin_data_get plugin_data_list plugin_data_compare_and_set",
-        ),
-        (
-            p.plugin_data.write,
-            "plugin_data_set plugin_data_delete plugin_data_compare_and_set",
-        ),
+        (p.plugin_data.read, "plugin_data_get plugin_data_list"),
+        (p.plugin_data.write, "plugin_data_set plugin_data_delete"),
+        (p.plugin_data.read and p.plugin_data.write, "plugin_data_compare_and_set"),
         (p.plugin_secrets.read, "plugin_secret_get"),
         (p.plugin_secrets.write, "plugin_secret_set plugin_secret_delete"),
         (
@@ -82,7 +78,7 @@ def capabilities(manifest: PluginManifest, extensions: frozenset[str]) -> list[s
         (p.memory.write, "identity_claim memory_store memory_update memory_archive"),
         (
             "message_router" in extensions,
-            "clear_session start_new_session set_session_model update_runtime_settings identity_manage record_session_event record_message_delivery query_provider_quota search_chat_history search_chats get_chat_names read_chat_history recall_cross_chat",
+            "clear_session start_new_session set_session_model update_runtime_settings identity_manage record_session_event record_message_delivery query_provider_quota search_chat_history search_chats get_chat_names recall_cross_chat",
         ),
         (p.memory.read or "message_router" in extensions, "get_session_info"),
         (
@@ -92,7 +88,11 @@ def capabilities(manifest: PluginManifest, extensions: frozenset[str]) -> list[s
         (p.network.inbound or "message_router" in extensions, "get_media_store"),
         (p.network.inbound, "register_channel register_webhook_endpoint"),
         (bool(p.network.outbound), "send_message"),
-        (p.llm_access, "llm_chat run_subagent get_document_store_manager"),
+        (p.llm_access, "llm_chat run_subagent"),
+        (
+            p.llm_access and "get_document_store_manager" in extensions,
+            "get_document_store_manager",
+        ),
         ("workspace" in p.filesystem.read, "workspace_read resolve_workspace_path"),
         ("workspace" in p.filesystem.write, "workspace_write"),
         ("temp" in p.filesystem.read, "resolve_current_attachment"),
@@ -170,7 +170,7 @@ class NativeBotAPI:
         self._routes = CatalogRoutes(bridge, calls)
         self._extensions = extensions
         self._ready = asyncio.Event()
-        self._deferred: list[Callable[[], None]] = []
+        self._deferred: deque[Callable[[], None]] = deque()
         self._waiting: dict[
             str, tuple[Callable[[], None], Coroutine[Any, Any, Any] | None]
         ] = {}
@@ -187,7 +187,7 @@ class NativeBotAPI:
             from nahida_bot.plugins.m5_ports import PORTS
 
             if plugin_id == "builtin-commands":
-                return frozenset(PORTS)
+                return PORTS - {"get_document_store_manager"}
             if plugin_id == "knowledge_base":
                 return frozenset({"get_model_router", "get_document_store_manager"})
             return frozenset({"desktop_control_service"})
@@ -230,12 +230,13 @@ class NativeBotAPI:
         self._routes.publish()
         # No await between catalog publication, task creation and opening
         # the barrier. A loop failure rolls back before a consumer can run.
-        for start, _ in list(self._waiting.values()):
+        # Transfer ownership one item at a time. Rollback must only close
+        # coroutines which have not been handed to TaskManager.
+        for name in tuple(self._waiting):
+            start, _ = self._waiting.pop(name)
             start()
-        self._waiting.clear()
-        for activate in self._deferred:
-            contextvars.Context().run(activate)
-        self._deferred.clear()
+        while self._deferred:
+            contextvars.Context().run(self._deferred.popleft())
         self._ready.set()
 
     def _retire(self) -> None:
@@ -259,27 +260,9 @@ class NativeBotAPI:
         self, coro: Coroutine[Any, Any, Any], *, name: str | None = None
     ) -> asyncio.Task[Any]:
         """Separate owner work from the triggering credentials and deadline."""
-        started = False
-
-        async def run() -> Any:
-            nonlocal started
-            await self._ready.wait()
-            self._calls.check("spawn_task")
-            started = True
-            return await coro
-
-        try:
-            self._calls.check("spawn_task")
-            task = asyncio.create_task(run(), name=name, context=contextvars.Context())
-        except BaseException:
-            coro.close()
-            raise
-
-        def cleanup(_: asyncio.Task[Any]) -> None:
-            if not started:
-                coro.close()
-
-        task.add_done_callback(cleanup, context=contextvars.Context())
+        task = self._host._start_background(
+            coro, name, lambda: self._calls.check("spawn_task"), self._ready
+        )
         self._calls.track(task)
         return task
 
@@ -294,6 +277,8 @@ class NativeBotAPI:
 
         if self._calls.preparing:
             if name in self._waiting:
+                if coro is not None:
+                    coro.close()
                 raise ValueError("Duplicate plugin background task")
             self._waiting[name] = (isolated, coro)
         else:
@@ -304,10 +289,11 @@ class NativeBotAPI:
     ) -> None:
         try:
             self._calls.check("spawn_task")
-            self._task(name, lambda: self._host.spawn_task(name, coro, kind=kind), coro)
         except BaseException:
             coro.close()
             raise
+        # The host accepts ownership even if TaskManager rejects the name.
+        self._task(name, lambda: self._host.spawn_task(name, coro, kind=kind), coro)
 
     def spawn_interval_task(
         self,
@@ -515,8 +501,13 @@ class NativeBotAPI:
             @bound_operation
             async def token(provider_id: str) -> Any:
                 self._require(name)
-                provider = self._host.get_provider_manager().get(provider_id).provider
-                result = await provider._resolve_token()
+                from nahida_bot.plugins.image_generation.plugin import (
+                    resolve_codex_token,
+                )
+
+                result = await resolve_codex_token(
+                    self._host.get_provider_manager(), provider_id
+                )
                 self._require(name)
                 return result
 
@@ -601,18 +592,19 @@ class NativeBotAPI:
         self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> None:
         session = current_session.get()
-        if name == "get_active_session_id":
+        # The bundled observer coalesces messages on its own timer. After
+        # /new it must resolve the active session before reading run status.
+        if session is None and "observe_session_status" in self._extensions:
+            self._calls.check("observe_session_status")
+        elif name == "get_active_session_id":
             address = args[0] if args else kwargs.get("address")
             if session is None or address is None or address != session.chat_address:
                 raise PermissionError("Caller does not own this chat")
-            return
-        target = args[0] if args else kwargs.get("session_id")
-        # The bundled group observer also coalesces messages on its own timer.
-        if session is None and "observe_session_status" in self._extensions:
-            self._calls.check("observe_session_status")
-        elif session is None or target != session.session_id:
-            raise PermissionError("Caller does not own this session")
-        if self._host.message_router is None:
+        else:
+            target = args[0] if args else kwargs.get("session_id")
+            if session is None or target != session.session_id:
+                raise PermissionError("Caller does not own this session")
+        if name == "get_session_run_status" and self._host.message_router is None:
             raise RuntimeError("Session state unavailable")
 
 

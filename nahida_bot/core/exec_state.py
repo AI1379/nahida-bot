@@ -59,9 +59,18 @@ def classify_execution(
 class ExecCommandError(RuntimeError):
     """A command failure the tool adapter must not classify as success."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self, code: str, message: str, *, result: ExecResult | None = None
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.proven_unstarted = bool(
+            result is not None
+            and result.started is False
+            and result.returncode is None
+            and result.cleanup_succeeded is not False
+            and result.outcome in (ExecOutcome.DEFERRED, ExecOutcome.REJECTED)
+        )
 
 
 @dataclass(frozen=True)

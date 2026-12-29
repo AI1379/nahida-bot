@@ -6,12 +6,13 @@ import asyncio
 import time
 from collections import OrderedDict, deque
 from contextlib import aclosing, contextmanager, nullcontext, suppress
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from nahida_bot.core.task_runtime.dispatch import dispatch_guarded
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import structlog
 
@@ -165,6 +166,21 @@ class PendingMessage:
     received_tick: float | None = None
 
 
+class _RetiredReply(Exception):
+    """The turn was superseded before dispatch."""
+
+
+class _ReplyDeliveryFailed(Exception):
+    """Channel failure. Do not append a second, contradictory Agent notice."""
+
+
+def _retired(session_id: str) -> bool:
+    ctx = current_session.get()
+    return bool(
+        ctx and ctx.session_id == session_id and ctx.retired and ctx.retired.is_set()
+    )
+
+
 class MessageRouter:
     """Bridges MessageReceived events to command handlers and the AgentLoop.
 
@@ -209,6 +225,9 @@ class MessageRouter:
         # TODO(capacity): bound or page restored active-session overrides if
         # untrusted traffic can create many distinct chat keys.
         self._active_sessions: dict[str, str] = {}
+        self._retirements: WeakValueDictionary[str, asyncio.Event] = (
+            WeakValueDictionary()
+        )
         # Per-session queues for messages arriving while agent is busy
         self._pending: dict[str, deque[PendingMessage]] = {}
         self._handled: OrderedDict[str, HandledMessages] = OrderedDict()
@@ -232,6 +251,7 @@ class MessageRouter:
         Person fields remain optional; action authorization always receives the
         platform-authenticated account independently of identity resolution.
         """
+        retired = self._retirements.setdefault(session_id, asyncio.Event())
         sender_account_key = ""
         from nahida_bot.identity.models import AccountKey
         from nahida_bot.identity.resolver import account_key_from_inbound
@@ -265,6 +285,7 @@ class MessageRouter:
         await self._observe_chat_name(inbound, address)
         return SessionContext(
             inbound_message=inbound,
+            retired=retired,
             platform=inbound.platform,
             chat_id=inbound.chat_id,
             session_id=session_id,
@@ -695,7 +716,7 @@ class MessageRouter:
         if not address.is_typed:
             raise ValueError("Cannot set an active session for an untyped address")
         key = address.chat_key
-        old = self._active_sessions.get(key, self.make_session_id(address))
+        old = self.get_active_session_id(address)
 
         # /new switches the chat to a fresh session. If a run is still in
         # flight on the previous session, stop it so its (now-stale) answer
@@ -704,11 +725,7 @@ class MessageRouter:
         # between them. request_stop only signals — the loop's interruptible
         # provider call does the actual abort and still persists the partial
         # turn (#28).
-        if (
-            old != session_id
-            and self._runner is not None
-            and self._runner.run_tracker.is_active(old)
-        ):
+        if old != session_id:
             self.invalidate_session(old)
 
         self._active_sessions[key] = session_id
@@ -722,6 +739,9 @@ class MessageRouter:
 
     def invalidate_session(self, session_id: str) -> None:
         """Retire in-flight inputs and queued deliveries on reset or session switch."""
+        retired = self._retirements.pop(session_id, None)
+        if retired is not None:
+            retired.set()
         self._pending.pop(session_id, None)
         if self._runner:
             self._runner.run_tracker.request_stop(session_id, invalidate=True)
@@ -796,12 +816,11 @@ class MessageRouter:
             if store is None or not inbound.message_id:
                 await route()
                 return
-            # Bind platform, credential instance, typed chat and stable source ID.
-            # A /new must not make the original command eligible again.
+            # Only a transport-provided credential is stable across identity
+            # configuration changes. Sender identity belongs in the fingerprint.
+            credential = event.payload.credential_id
             operation = Effect(
-                digest(
-                    "inbound", address.chat_key, session_ctx.credential_id, source_tag
-                ),
+                digest("inbound", address.chat_key, credential, source_tag),
                 digest(inbound.message_id),
                 digest(
                     session_ctx.actor_account_key,
@@ -811,8 +830,27 @@ class MessageRouter:
                 ),
             )
             try:
+                if not credential and session_ctx.actor_account_key:
+                    # M4 initially used the resolved sender as a fallback. These
+                    # historical keys are read-only. New arrivals race only on
+                    # the canonical key in begin_effect's transaction.
+                    previous = await store.get_effect(
+                        scope=digest(
+                            "inbound",
+                            address.chat_key,
+                            session_ctx.actor_account_key,
+                            source_tag,
+                        ),
+                        operation_id=operation.operation_id,
+                        fingerprint=operation.fingerprint,
+                    )
+                    if previous is not None:
+                        return
                 async with operation.issue(store, "route_input") as attempt:
                     if attempt.receipt:
+                        return
+                    if _retired(session_id):
+                        attempt.receipt = "superseded"
                         return
                     attempt.started = True
                     await route()
@@ -1189,7 +1227,11 @@ class MessageRouter:
             workspace_id=workspace_id or "",
             **_inbound_log_fields(inbound),
         )
+        if _retired(session_id):
+            return
         muted = await self._check_chat_mute(inbound, session_id)
+        if _retired(session_id):
+            return
         # Step 1: Command matching. Proactive joins are not user command invocations.
         match = self._matcher.match(inbound.text, prefix=inbound.command_prefix)
         if parse_commands and source_tag == "user_input" and match.matched:
@@ -1324,6 +1366,8 @@ class MessageRouter:
                 or inbound.message_id in self._handled_messages(session_id).ids()
             ):
                 raise RuntimeError(f"stale_join:{session_id}")
+        if _retired(session_id):
+            return
         if tracker.is_active(session_id) and (
             not sliced or not self._can_admit_group(session_id, owner)
         ):
@@ -1500,6 +1544,14 @@ class MessageRouter:
                         reasoning_display,
                         state,
                     )
+        except _RetiredReply:
+            state.cancelled = True
+        except _ReplyDeliveryFailed:
+            state.crashed = True
+            state.done_error = "delivery_unconfirmed"
+            logger.warning(
+                "router.reply_delivery_unconfirmed", session_id=request.session_id
+            )
         except asyncio.CancelledError:
             state.cancelled = True
             logger.debug("router.agent_cancelled", session_id=request.session_id)
@@ -1512,7 +1564,9 @@ class MessageRouter:
                 session_id=request.session_id,
             )
             try:
-                if request.work and (request.work.held or request.work.silent_stop):
+                if _retired(request.session_id) or (
+                    request.work and (request.work.held or request.work.silent_stop)
+                ):
                     return
                 if not await self._should_notify_error(request):
                     return
@@ -1525,6 +1579,7 @@ class MessageRouter:
                         body="An error occurred during agent execution.",
                     ),
                     reply_to_override=request.reply_to_override,
+                    request=request,
                 )
             except Exception:
                 logger.debug(
@@ -1581,7 +1636,9 @@ class MessageRouter:
         state: _AgentDeliveryState,
     ) -> None:
         """Route one loop event to its delivery behavior."""
-        if request.work and (request.work.invalidated or request.work.silent_stop):
+        if _retired(request.session_id) or (
+            request.work and (request.work.invalidated or request.work.silent_stop)
+        ):
             state.cancelled = True
             return
         if request.work and request.work.held:
@@ -1624,6 +1681,7 @@ class MessageRouter:
                 send_text,
                 reasoning=reasoning,
                 reply_to_override=request.reply_to_override,
+                request=request,
             )
             state.record_reply(request, ack)
             state.last_sent = send_text
@@ -1634,6 +1692,7 @@ class MessageRouter:
                 "",
                 reasoning=reasoning,
                 reply_to_override=request.reply_to_override,
+                request=request,
             )
 
     async def _handle_agent_done(
@@ -1666,6 +1725,8 @@ class MessageRouter:
                     else format_system_text("Agent", "Stopped")
                 ),
                 reply_to_override=request.reply_to_override,
+                request=request,
+                stop_notice=True,
             )
             return
 
@@ -1680,6 +1741,7 @@ class MessageRouter:
             final,
             reasoning=reasoning,
             reply_to_override=request.reply_to_override,
+            request=request,
         )
         if not is_failed_response(state.terminal_state, event.error):
             state.record_reply(request, ack)
@@ -1887,6 +1949,8 @@ class MessageRouter:
         *,
         reasoning: str = "",
         reply_to_override: str | None = None,
+        request: _AgentDispatchRequest | None = None,
+        stop_notice: bool = False,
     ) -> str | None:
         """Send response through the originating channel."""
         if await self._check_chat_mute(inbound, session_id):
@@ -1913,15 +1977,33 @@ class MessageRouter:
             default_reply_to=reply_to,
             **_inbound_log_fields(inbound),
         )
-        return await self._send_outbound(
-            inbound,
-            session_id,
-            OutboundMessage(
-                text=text,
-                reply_to=reply_to,
-                reasoning=reasoning,
-            ),
-        )
+
+        def check() -> None:
+            work = request.work if request else None
+            if request and not stop_notice and request.stop_event.is_set():
+                raise _RetiredReply
+            if _retired(session_id) or (
+                work and (work.invalidated or work.silent_stop or work.held)
+            ):
+                raise _RetiredReply
+
+        try:
+            return await self._send_outbound(
+                inbound,
+                session_id,
+                OutboundMessage(
+                    text=text,
+                    reply_to=reply_to,
+                    reasoning=reasoning,
+                ),
+                admission_check=check,
+            )
+        except _RetiredReply:
+            raise
+        except Exception as exc:
+            if request is None:
+                raise
+            raise _ReplyDeliveryFailed from exc
 
     def _default_reply_to(self, inbound: InboundMessage) -> str:
         """Return the inbound message id when reply-by-default is enabled."""
@@ -1940,7 +2022,12 @@ class MessageRouter:
         return self._config.reply_to_inbound
 
     async def _send_outbound(
-        self, inbound: InboundMessage, session_id: str, outbound: OutboundMessage
+        self,
+        inbound: InboundMessage,
+        session_id: str,
+        outbound: OutboundMessage,
+        *,
+        admission_check: Callable[[], None] | None = None,
     ) -> str | None:
         """Send an outbound message through the originating channel."""
         if not outbound.text and not outbound.attachments:
@@ -1999,6 +2086,8 @@ class MessageRouter:
                         session_id=session_id,
                         exc_info=True,
                     )
+            if admission_check:
+                admission_check()
             sent_result = await self._event_bus.publish(
                 MessageSent(payload=payload, source="message_router")
             )
@@ -2024,6 +2113,7 @@ class MessageRouter:
             event_bus=self._event_bus,
             payload=payload,
             source="message_router",
+            admission_check=admission_check,
             cleanup=partial(self._cleanup_message_temp_files, session_id=session_id),
         )
         logger.debug(
@@ -2091,6 +2181,8 @@ class MessageRouter:
         issued = binding() if permits or store else None
 
         async def invoke() -> CommandHandlerResult:
+            if _retired(session_id):
+                return None
             if issued is None:
                 return await entry.handler(
                     args=args, inbound=inbound, session_id=session_id
@@ -2116,6 +2208,8 @@ class MessageRouter:
 
                 @contextmanager
                 def admit() -> Iterator[None]:
+                    if _retired(session_id):
+                        raise _RetiredReply
                     if (
                         issued is None
                         or self._commands.get(entry.name) is not entry
@@ -2145,6 +2239,8 @@ class MessageRouter:
                 invoke(),
                 timeout=self._config.command_timeout_seconds,
             )
+        except _RetiredReply:
+            return None
         except TimeoutError:
             logger.warning(
                 "message_router.command_timeout",

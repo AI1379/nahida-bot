@@ -40,12 +40,14 @@ class RegistryToolExecutor(ToolExecutor):
         exec_runner: ExecRunner | None = None,
         timeout_overrides: dict[str, float] | None = None,
         permit_pool: PermitPool | None = None,
+        wait_permit_pool: PermitPool | None = None,
         coordination_store: CoordinationStore | None = None,
     ) -> None:
         self._registry = registry
         self._exec_runner = exec_runner
         self._timeout_overrides = dict(timeout_overrides or {})
         self._permit_pool = permit_pool
+        self._wait_pool = wait_permit_pool
         self._store = coordination_store
         self._permits: ContextVar[PermitBatch | None] = ContextVar(
             "tool_batch_permits", default=None
@@ -103,6 +105,18 @@ class RegistryToolExecutor(ToolExecutor):
             )
 
         pool = self._permit_pool
+        if (
+            pool is not None
+            and entry.plugin_id == "builtin-commands"
+            and entry.name == "agent_wait"
+        ):
+            # Waiting on a child must never consume its last execution slot.
+            # Keep the same generation, authority and effect checks.
+            if self._wait_pool is None:
+                from nahida_bot.core.task_runtime.native_lane import require_native
+
+                self._wait_pool = require_native().PermitPool(1)
+            pool = self._wait_pool
         batch = self._permits.get() or (
             PermitBatch(self._registry, {entry.name: entry}) if pool else None
         )
@@ -119,8 +133,11 @@ class RegistryToolExecutor(ToolExecutor):
                 if attempt and attempt.receipt:
                     raise EffectUnconfirmed("Already dispatched")
 
+                entered = False
+
                 @contextmanager
                 def admit() -> Iterator[None]:
+                    nonlocal entered
                     invocation = nullcontext()
                     if pool is not None and batch is not None:
                         # Storage can yield. Bind and consume *after* it, without
@@ -130,10 +147,7 @@ class RegistryToolExecutor(ToolExecutor):
                                 pool, self._registry, entry, tool_call
                             )
                             invocation = batch.invoking(pool, permit)
-                        except BlockingIOError as exc:
-                            raise _InvocationBusy from exc
                         except (
-                            PermissionError,
                             ValueError,
                             TypeError,
                             OverflowError,
@@ -141,13 +155,29 @@ class RegistryToolExecutor(ToolExecutor):
                         ) as exc:
                             raise _InvocationDenied from exc
                     with invocation:
+                        entered = True
                         if attempt:
                             attempt.started = True
                         yield
 
-                result = await dispatch_guarded(
-                    entry.handler, admit, **tool_call.arguments
-                )
+                try:
+                    result = await dispatch_guarded(
+                        entry.handler, admit, **tool_call.arguments
+                    )
+                except ExecCommandError as exc:
+                    if not exc.proven_unstarted:
+                        raise
+                    # The handler returned a definitive refusal. Record that
+                    # failure without claiming the command succeeded or replaying it.
+                    result = ToolFailure(exc.code, str(exc))
+                except (BlockingIOError, PermissionError) as exc:
+                    # Both the plugin catalog and the permit pool can refuse
+                    # entry. A handler failure is not evidence of a non-start.
+                    if entered:
+                        raise
+                    if isinstance(exc, BlockingIOError):
+                        raise _InvocationBusy from exc
+                    raise _InvocationDenied from exc
                 if attempt:
                     if (
                         isinstance(result, ToolFailure)

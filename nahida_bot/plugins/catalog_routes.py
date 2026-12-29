@@ -6,6 +6,7 @@ provider factories retain Python trampolines, never unguarded plugin handlers.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Callable, Iterator
 from copy import copy, deepcopy
@@ -168,11 +169,22 @@ class ChannelProxy:
 class ProviderProxy:
     """A cached provider cannot make requests on a retired plugin's behalf."""
 
-    def __init__(self, calls: PluginCalls, route: Route, value: Any) -> None:
+    def __init__(
+        self,
+        calls: PluginCalls,
+        route: Route,
+        value: Any,
+        release: Callable[[ProviderProxy, bool], None],
+    ) -> None:
         self._calls = calls
         self._route = route
         self._value = value
-        self._closed = False
+        self._release = release
+        self._closing: asyncio.Event | None = None
+
+    @property
+    def plugin_owner(self) -> str:
+        return self._calls.lease.owner
 
     @property
     def usage_recorder(self) -> Any:
@@ -180,35 +192,61 @@ class ProviderProxy:
 
     @usage_recorder.setter
     def usage_recorder(self, value: Any) -> None:
-        if self._closed or not self._calls.catalog.core.active(self._calls.lease):
+        if self._closing is not None or not self._calls.catalog.core.active(
+            self._calls.lease
+        ):
             raise PermissionError("Provider retired")
         self._value.usage_recorder = value
+
+    def _ensure_open(self) -> None:
+        if self._closing is not None:
+            raise PermissionError("Provider retired")
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(name)
-        if self._closed:
-            raise PermissionError("Provider retired")
+        self._ensure_open()
         value = getattr(self._value, name)
+        if not callable(value):
+            return value
+
+        # The plugin can remain active after this provider was closed.
+        # Recheck saved methods inside the scheduled callback as well.
+        def invoke(*args: Any, **kwargs: Any) -> Any:
+            self._ensure_open()
+            return value(*args, **kwargs)
+
         if inspect.iscoroutinefunction(value) or name in (
             "chat",
             "query_quota",
             "embed_texts",
         ):
-            return self._calls.wrap(self._route, value)
-        if callable(value):
-            return self._calls.wrap_sync(self._route, value)
-        return value
+            return self._calls.wrap(self._route, invoke)
+        return self._calls.wrap_sync(self._route, invoke)
+
+    async def _drain(self) -> None:
+        # Only the lifecycle's bounded drain waits for an in-progress close.
+        # Application.stop can revisit cached handles after that deadline.
+        if self._closing is None:
+            await self.close()
+        else:
+            await self._closing.wait()
 
     async def close(self) -> None:
-        if self._closed:
+        if self._closing is not None:
             return
-        self._closed = True
-        close = getattr(self._value, "close", None)
-        if close is not None:
-            result = close()
-            if inspect.isawaitable(result):
-                await result
+        self._closing = asyncio.Event()
+        clean = False
+        try:
+            close = getattr(self._value, "close", None)
+            if close is not None:
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+            clean = True
+        finally:
+            self._release(self, clean)
+            self._closing.set()
 
 
 class CatalogRoutes:
@@ -220,13 +258,25 @@ class CatalogRoutes:
         vars(self.declared).update(_capture(bridge))
         self._routes: dict[tuple[str, str], Route] = {}
         self._undo: dict[int, Callable[[], Any]] = {}
-        self._providers: list[ProviderProxy] = []
+        self._providers: set[ProviderProxy] = set()
+        self._provider_close_failed = False
         self.kb_instance: Any = None
 
+    def _release_provider(self, provider: ProviderProxy, clean: bool) -> None:
+        self._providers.discard(provider)
+        if not clean:
+            self._provider_close_failed = True
+
     async def close_providers(self) -> None:
-        for provider in self._providers:
-            await provider.close()
-        self._providers.clear()
+        # Start every close before the common lifecycle deadline expires.
+        results = await asyncio.gather(
+            *(provider._drain() for provider in self._providers), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        if self._provider_close_failed:
+            raise RuntimeError("A provider did not close cleanly")
 
     def change(self, change: Callable[[], Any], *, expected: int | None = None) -> Any:
         """Confirm a dynamic registration synchronously in the owning loop."""
@@ -264,15 +314,14 @@ class CatalogRoutes:
 
     def validate_replacement(self) -> None:
         """Reject a broken candidate before interrupting the live package."""
-        names: set[tuple[str, str]] = set()
-        for route in self._collect().values():
-            for kind, name, _, _ in route.declarations():
-                if (kind, name) in names:
-                    raise KeyError("Duplicate plugin declaration")
-                names.add((kind, name))
-                previous = self.catalog.core.lookup(kind, name)
-                if previous and previous[0] != self.calls.lease.owner:
-                    raise KeyError("Plugin declaration conflicts with another owner")
+        self.catalog.core.validate_replacement(
+            self.calls.lease,
+            [
+                item
+                for route in self._collect().values()
+                for item in route.declarations()
+            ],
+        )
 
     def publish(self, expected: int | None = None) -> int:
         core = self.catalog.core
@@ -376,8 +425,24 @@ class CatalogRoutes:
         if r.kind == "page":
             page = r.name.split(":", 1)[1]
             handler = wrap(r, value)
+            current = api._page_handlers.get(page)
+            if (
+                current is not None
+                and self.catalog.resolve(r.kind, r.name) is not current
+            ):
+                raise KeyError("Page handler already registered")
+
+            def undo_page() -> None:
+                if api._page_handlers.get(page) is not handler:
+                    return
+                # On publication failure Rust still selects the previous ref.
+                if self.catalog.reference(r.kind, r.name):
+                    api._page_handlers[page] = self.catalog.resolve(r.kind, r.name)
+                else:
+                    del api._page_handlers[page]
+
             api._page_handlers[page] = handler
-            self._undo[r.ref] = lambda: api._page_handlers.pop(page, None)
+            self._undo[r.ref] = undo_page
             return handler
         if r.kind == "event":
             event = _EventRegistration(value.event_type, wrap(r, value.handler))
@@ -400,8 +465,10 @@ class CatalogRoutes:
             factory, schema, description = value
 
             def create(config: dict[str, Any]) -> Any:
-                provider = ProviderProxy(self.calls, r, factory(config))
-                self._providers.append(provider)
+                provider = ProviderProxy(
+                    self.calls, r, factory(config), self._release_provider
+                )
+                self._providers.add(provider)
                 return provider
 
             bound = self.calls.wrap_sync(r, create)
@@ -413,7 +480,7 @@ class CatalogRoutes:
                 owner_plugin_id=api._plugin_id,
             )
             self._undo[r.ref] = lambda: unregister_runtime_provider(
-                r.name, owner_plugin_id=api._plugin_id
+                r.name, owner_plugin_id=api._plugin_id, expected_factory=bound
             )
             return bound
         raise ValueError("Unsupported plugin declaration")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import mimetypes
 import time
@@ -51,6 +52,33 @@ class SavedGeneratedImage:
 
 
 ImageQuotaReservation = QuotaReservation
+
+
+async def resolve_codex_token(manager: Any, provider_id: str) -> Any:
+    """Keep lookup diagnostics identical for the SDK and the native adapter."""
+    if manager is None:
+        raise ImageGenerationError(
+            "image_generation_not_configured",
+            "Provider manager is not available; cannot resolve Codex token.",
+        )
+    slot = manager.get(provider_id)
+    if slot is None:
+        raise ImageGenerationError(
+            "image_generation_not_configured",
+            f"Codex provider '{provider_id}' is not configured. "
+            "Add a 'type: codex' provider entry and run "
+            f"`nahida-bot auth login {provider_id}`.",
+        )
+    provider = getattr(slot, "provider", None)
+    resolve_token = getattr(provider, "_resolve_token", None)
+    pending = resolve_token() if callable(resolve_token) else None
+    if not inspect.isawaitable(pending):
+        raise ImageGenerationError(
+            "image_generation_not_configured",
+            f"Provider '{provider_id}' is not a Codex provider "
+            "(missing OAuth token resolver).",
+        )
+    return await pending
 
 
 class ImageGenerationPlugin(Plugin):
@@ -532,28 +560,7 @@ class ImageGenerationPlugin(Plugin):
                 )
             get_manager = getattr(self.api, "get_provider_manager", None)
             manager: Any = get_manager() if callable(get_manager) else None
-            if manager is None:
-                raise ImageGenerationError(
-                    "image_generation_not_configured",
-                    "Provider manager is not available; cannot resolve Codex token.",
-                )
-            slot = manager.get(backend.provider_id)  # type: ignore[union-attr]
-            if slot is None:
-                raise ImageGenerationError(
-                    "image_generation_not_configured",
-                    f"Codex provider '{backend.provider_id}' is not configured. "
-                    "Add a 'type: codex' provider entry and run "
-                    f"`nahida-bot auth login {backend.provider_id}`.",
-                )
-            provider = slot.provider
-            resolve_token = getattr(provider, "_resolve_token", None)
-            if not callable(resolve_token):
-                raise ImageGenerationError(
-                    "image_generation_not_configured",
-                    f"Provider '{backend.provider_id}' is not a Codex provider "
-                    "(missing OAuth token resolver).",
-                )
-            return await resolve_token()  # type: ignore[no-any-return]
+            return await resolve_codex_token(manager, backend.provider_id)
 
         return resolver
 

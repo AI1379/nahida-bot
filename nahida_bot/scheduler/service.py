@@ -24,6 +24,7 @@ from nahida_bot.core.exec_runner import ExecOutcome, ExecRunner
 from nahida_bot.core.exec_state import ExecProof
 from nahida_bot.scheduler.fire import Action, FireContext, Stop, decide_script
 from nahida_bot.core.task_runtime import deadline_scope
+from nahida_bot.core.task_runtime.native_lane import SessionCapacityError
 from nahida_bot.core.task_runtime.permits import Boundary, PermitPool, policy_watch
 from nahida_bot.core.tool_scope import restrict_delegation
 from nahida_bot.core.outbound import (
@@ -243,7 +244,7 @@ class SchedulerService:
         if self._coordination_store:
             for claimed in await self._repo.get_all_active_jobs():
                 if claimed.claimed_at:
-                    await self._settle_recovered(claimed)
+                    await self._settle_recovered(claimed, startup=True)
 
         # Release orphaned claims from previous crash
         released = await self._repo.release_stale_claims()
@@ -1316,7 +1317,7 @@ class SchedulerService:
             )
         return True
 
-    async def _settle_recovered(self, job: CronJob) -> bool:
+    async def _settle_recovered(self, job: CronJob, *, startup: bool = False) -> bool:
         """Read evidence only. Never issue an attempt for a stale job."""
         store = self._coordination_store
         assert store is not None
@@ -1331,6 +1332,7 @@ class SchedulerService:
                 scope=f"{_CRON_SCOPE_PREFIX}{job.job_id}",
                 operation_id=cron_occurrence_id(job),
                 fingerprint=cron_occurrence_fingerprint(job, kind=kind),
+                include_unstarted=startup,
             )
         except CoordinationConflict:
             reason = "occurrence_effect_conflict"
@@ -1339,6 +1341,11 @@ class SchedulerService:
         else:
             if record is None:
                 return False
+            if record.state == "unstarted":
+                # Crash between abort_unstarted and release_claim. Preserve the
+                # original due time. An orphan without this proof stays fenced.
+                await self._settle_fire(job, Action.DEFER, "unstarted")
+                return True
             if record.state == "confirmed":
                 action, reason = Action.COMPLETE, ""
             else:
@@ -1590,7 +1597,15 @@ class SchedulerService:
 
             if effect is not None:
                 effect.entered = True
-            await self._execute_agent_fire(job, script_result=script_result)
+            try:
+                await self._execute_agent_fire(job, script_result=script_result)
+            except SessionCapacityError as exc:
+                # A script may already have run before its Agent fallback.
+                if script_result is not None:
+                    raise
+                if effect is not None:
+                    effect.entered = False
+                raise _ExecutionDeferred("session_capacity") from exc
             if effect is not None:
                 await self._confirm_cron_effect(
                     job,

@@ -65,6 +65,15 @@ class ProviderManager:
         """Look up a provider slot by id."""
         return self._slots.get(provider_id)
 
+    def rebind(
+        self, provider_id: str, provider: ChatProvider, builder: ContextBuilder
+    ) -> None:
+        """Retain slot references held by routing, replace generation-bound objects."""
+        slot = self._slots[provider_id]
+        slot.provider = provider
+        slot.context_builder = builder
+        self._quota_cache.pop(provider_id, None)
+
     def resolve_model_selection(
         self, model_name: str
     ) -> tuple[ProviderSlot, str] | None:
@@ -191,7 +200,8 @@ class ProviderManager:
                     cached=True,
                 )
             try:
-                snapshot = await slot.provider.query_quota(provider_id=provider_id)
+                provider = slot.provider
+                snapshot = await provider.query_quota(provider_id=provider_id)
             except QuotaQueryError as exc:
                 error_kind = cast(QuotaErrorKind, exc.kind)
                 report = QuotaReport(
@@ -216,5 +226,6 @@ class ProviderManager:
                 )
             else:
                 report = QuotaReport(provider_id=provider_id, snapshot=snapshot)
-                self._quota_cache[provider_id] = (monotonic(), report)
+                if slot.provider is provider:
+                    self._quota_cache[provider_id] = (monotonic(), report)
             return report

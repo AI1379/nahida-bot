@@ -25,6 +25,10 @@ if TYPE_CHECKING:
     from nahida_bot.agent.providers import ProviderResponse
 
 
+class SessionCapacityError(RuntimeError):
+    """The lane rejected a new turn before a decision or action could start."""
+
+
 def require_native() -> ModuleType:
     """An explicitly selected backend is mandatory, including after a restart."""
     try:
@@ -137,12 +141,20 @@ class NativeSessionLane(SessionLane):
             if remaining is not None:
                 deadline = min(deadline, now + max(1, int(remaining * 1e9)))
             requests = [_number(item.owner, mid) for mid in item.message_ids if mid]
-            driver.ticket = self._core.submit(
-                _number(item.owner),
-                requests or [_number(driver.task_id)],
-                item.proactive,
-                deadline,
-            )
+            try:
+                driver.ticket = self._core.submit(
+                    _number(item.owner),
+                    requests or [_number(driver.task_id)],
+                    item.proactive,
+                    deadline,
+                )
+            except (BlockingIOError, RuntimeError) as exc:
+                # Earlier M4 v1 bindings used RuntimeError for every transition.
+                if not isinstance(exc, BlockingIOError) and exc.args != (
+                    "session transition rejected: Capacity",
+                ):
+                    raise
+                raise SessionCapacityError("Session capacity reached") from exc
             # Corrections may arrive while context preparation is still running.
             for revision in range(item.revision):
                 self._core.amend(driver.ticket, revision)

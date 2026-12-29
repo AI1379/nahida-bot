@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from contextlib import ExitStack
+from collections.abc import AsyncIterator
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Awaitable, Callable, Coroutine, Literal
@@ -368,11 +369,9 @@ class TaskManager:
         """Wrap a coroutine with error handling and status tracking."""
         token = current_agent_run.set(None)
         try:
-            if self.coordination_store and managed.admission_check:
-                await self._run_plugin_task(coro, managed, self.coordination_store)
+            if managed.admission_check:
+                await self._run_plugin_task(coro, managed)
             else:
-                if managed.admission_check:
-                    managed.admission_check()
                 managed.started = True
                 await coro
         except asyncio.CancelledError:
@@ -389,42 +388,59 @@ class TaskManager:
 
         finally:
             current_agent_run.reset(token)
-            if not managed.started:
-                coro.close()
 
     async def _run_plugin_task(
         self,
         coro: Coroutine[Any, Any, Any],
         managed: _ManagedTask,
-        store: CoordinationStore,
     ) -> None:
-        """Admit a task once. Its sends and other actions have separate receipts."""
         key = self._key(managed.owner, managed.name)
-        fingerprint = digest(key, managed.kind, managed.created_at.isoformat())
-        operation = Effect("plugin_task", fresh_operation(), fingerprint)
 
-        def binding() -> Boundary:
+        def check() -> None:
             if self._tasks.get(key) is not managed or managed.task.cancelling():
                 raise asyncio.CancelledError
             assert managed.admission_check
             managed.admission_check()
-            return Boundary(
-                "plugin_task", managed.owner, key, fingerprint, managed.owner, 1
-            )
 
-        approved = binding()
-
-        with ExitStack() as stack:
-            async with operation.issue(store, "plugin_task") as attempt:
-                if attempt.receipt:
-                    raise RuntimeError("Task already admitted")
-                if self.permits:
-                    stack.enter_context(approved.consume(self.permits, binding()))
-                attempt.started = True
-                attempt.receipt = "admitted"
-            binding()
+        async with self.plugin_admission(
+            managed.owner, managed.name, check, managed.kind
+        ):
             managed.started = True
             await coro
+
+    @asynccontextmanager
+    async def plugin_admission(
+        self, owner: str, name: str, check: Callable[[], None], kind: str = "oneshot"
+    ) -> AsyncIterator[None]:
+        """Hold one lease until owned work exits, including SDK tasks with a result."""
+        if self.coordination_store is None and self.permits is None:
+            check()
+            yield
+            return
+        key = self._key(owner, name)
+        fingerprint = digest(key, kind, fresh_operation())
+        operation = Effect("plugin_task", fresh_operation(), fingerprint)
+
+        def binding() -> Boundary:
+            check()
+            return Boundary("plugin_task", owner, key, fingerprint, owner, 1)
+
+        approved = binding()
+        store = self.coordination_store
+        with ExitStack() as stack:
+            if store is None:
+                if self.permits:
+                    stack.enter_context(approved.consume(self.permits, binding()))
+            else:
+                async with operation.issue(store, "plugin_task") as attempt:
+                    if attempt.receipt:
+                        raise RuntimeError("Task already admitted")
+                    if self.permits:
+                        stack.enter_context(approved.consume(self.permits, binding()))
+                    attempt.started = True
+                    attempt.receipt = "admitted"
+            check()
+            yield
 
     async def _handle_task_error(
         self,
@@ -468,9 +484,11 @@ class TaskManager:
 
         if not task.done():
             return
+        # One owner for every pre-start exit, including cancellation while
+        # waiting for admission and cancellation before the wrapper ran.
+        if not managed.started:
+            managed.source_coro.close()
         if task.cancelled():
-            if not managed.started:
-                managed.source_coro.close()
             managed.status = "cancelled"
         else:
             exc = task.exception()

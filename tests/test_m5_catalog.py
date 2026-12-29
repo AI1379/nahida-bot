@@ -829,3 +829,32 @@ async def test_tool_failures_and_invalid_values_have_bounded_diagnostics(
     with pytest.raises(PluginCallbackError):
         await host.tool_registry.get("bad").handler(why="type")
     assert not host.catalog_status["calls"]
+
+
+def test_python_catalog_view_preserves_native_registration_order():
+    from nahida_bot.plugins.catalog import NativeCatalog
+
+    require_m5()
+    catalog = NativeCatalog()
+    first = catalog.core.prepare("first", "1", [])
+    second = catalog.core.prepare("second", "1", [])
+    # Preparation and publication may complete in different orders.
+    catalog.core.publish(second, 0, [("command", "second", 17, bytes(32))])
+    catalog.core.publish(first, 1, [("command", "first", 4, bytes(32))])
+    assert [row[0] for row in catalog.core.entries("command")] == ["second", "first"]
+    assert list(catalog.view("command")) == ["second", "first"]
+
+
+def test_python_capability_conversion_precedes_native_mutable_borrow():
+    core = require_m5().PluginCatalog()
+    observed = []
+
+    class Capabilities(list):
+        def __iter__(self):
+            observed.append(core.version)
+            return super().__iter__()
+
+    lease = core.prepare("observe", "1", Capabilities(["read"]))
+    assert observed == [0]
+    core.check_preparing(lease, "read")
+    assert core.revoke(lease)

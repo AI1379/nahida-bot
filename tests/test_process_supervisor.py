@@ -382,22 +382,39 @@ class TestLogs:
 
 
 class TestManualControl:
-    async def test_stop_marks_stopped_and_no_restart(self) -> None:
+    async def test_stop_marks_stopped_and_no_restart(self, tmp_path) -> None:
+        # An immediately failing worker can exit between two status polls.
+        # Force one real restart, then stop an observable, running replacement.
+        worker = tmp_path / "restart_once.py"
+        worker.write_text(
+            "import time\n"
+            "from pathlib import Path\n"
+            "marker = Path(__file__).with_suffix('.started')\n"
+            "if not marker.exists():\n"
+            "    marker.touch()\n"
+            "    raise SystemExit(3)\n"
+            "print('replacement-ready', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
         bus = _make_event_bus()
         rec = _EventRecorder(bus)
         cfg = _config(
-            {"p": _spec(_FAIL_CMD, restart_policy="always")},
+            {"p": _spec_exec([sys.executable, str(worker)], restart_policy="always")},
             backoff_initial_seconds=0.1,
         )
         sup = ProcessSupervisor(cfg, bus)
         await sup.start()
         try:
-            await _until(lambda: sup.get_process("p").status == "running")
+            await _until(lambda: "replacement-ready" in sup.get_logs("p").stdout)
+            assert sup.get_process("p").status == "running"
             await sup.stop("p")
             await _until(lambda: sup.get_process("p").status == "stopped")
+            assert sup.get_process("p").restart_count == 1
         finally:
             await sup.shutdown()
             await bus.shutdown()
+        assert rec.events.count(("ProcessStarted", "p")) == 2
         assert ("ProcessStopped", "p") in rec.events
 
     async def test_restart_kills_and_respawns(self) -> None:

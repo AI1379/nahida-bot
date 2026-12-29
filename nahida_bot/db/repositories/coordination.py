@@ -109,11 +109,16 @@ class CoordinationStore:
         return row
 
     async def get_effect(
-        self, *, scope: str, operation_id: str, fingerprint: str
+        self,
+        *,
+        scope: str,
+        operation_id: str,
+        fingerprint: str,
+        include_unstarted: bool = False,
     ) -> EffectRecord | None:
         """Read evidence without creating a dispatch or granting a retry."""
         row = await self._effect(scope, operation_id, fingerprint)
-        if not row or row["state"] == "unstarted":
+        if not row or (row["state"] == "unstarted" and not include_unstarted):
             return None
         return EffectRecord(False, row["state"], row["receipt"])
 

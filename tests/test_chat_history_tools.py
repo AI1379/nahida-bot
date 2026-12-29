@@ -414,12 +414,25 @@ async def test_group_history_tool_displays_platform_order_and_keeps_ingestion_cu
     anchor = await store.find_turn_by_message_id("41", chat_address=address.chat_key)
     assert anchor is not None and anchor.turn.source == "group_delivery"
     api, _, _, _ = _api(tmp_path, memory_store=store)
-    rows = await api.read_chat_history(chat_address=address.chat_key)
+    from nahida_bot.core.context import SessionContext, current_session
+
+    token = current_session.set(
+        SessionContext(
+            "milky",
+            "1",
+            address.chat_key,
+            chat_address=address,
+        )
+    )
+    try:
+        rows = await api.read_chat_history(chat_address=address.chat_key)
+        history = await HistoryTools(api).read(chat_address=address.chat_key)
+    finally:
+        current_session.reset(token)
     assert [row["message_id"] for row in rows] == ["40", "41", "42"]
     assert rows[1]["role"] == "assistant"
     assert rows[1]["event_at"] == rows[2]["event_at"] == second.isoformat()
     assert rows[0]["older_page_before_turn_id"] == cursor
-    history = await HistoryTools(api).read(chat_address=address.chat_key)
     assert "echo of the bot message" not in history
     assert f"before_turn_id={cursor}" in history
     assert history.index("older group message") < history.index(

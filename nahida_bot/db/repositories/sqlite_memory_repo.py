@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -112,9 +114,10 @@ class SQLiteMemoryRepository:
         session_id: str = "",
         expected_turn_id: int | None = None,
         last_turn_id: int = 0,
+        guard: Callable[[], None] | None = None,
     ) -> int:
         """Commit a prepared batch and its checkpoint together; -1 is stale."""
-        async with self._engine.write_transaction():
+        async with self._engine.write_transaction(guard=guard):
             metadata = (
                 await self.get_session_metadata(session_id)
                 if expected_turn_id is not None
@@ -133,6 +136,8 @@ class SQLiteMemoryRepository:
                 )
                 if active is None:
                     return -1
+            if guard is not None:
+                guard()
             for item in items:
                 await self._insert_prepared_item(item)
             for candidate in candidates:
@@ -217,19 +222,39 @@ class SQLiteMemoryRepository:
             ),
         )
 
+    def _session_write(
+        self, guard: Callable[[], None] | None
+    ) -> AbstractAsyncContextManager[object]:
+        # Preserve the host's implicit transaction and explicit commit points.
+        # A revocable call needs rollback and a final check before committing.
+        if guard is None:
+            return self._engine.write_lock
+        return self._engine.write_transaction(guard=guard)
+
     async def ensure_session(
-        self, session_id: str, workspace_id: str | None = None
+        self,
+        session_id: str,
+        workspace_id: str | None = None,
+        *,
+        guard: Callable[[], None] | None = None,
     ) -> None:
         """Insert a session row if it does not exist, refresh last_active_at."""
+        async with self._session_write(guard):
+            await self._ensure_session(session_id, workspace_id)
+            if guard is None:
+                await self._engine.db.commit()
+
+    async def _ensure_session(
+        self, session_id: str, workspace_id: str | None = None
+    ) -> None:
+        """Join the caller's transaction so a rejected edit leaves no new session."""
         now_iso = _utc_now_iso()
-        async with self._engine.write_lock:
-            await self._engine.execute(
-                "INSERT INTO sessions (session_id, workspace_id, created_at, last_active_at) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(session_id) DO UPDATE SET last_active_at = excluded.last_active_at",
-                (session_id, workspace_id, now_iso, now_iso),
-            )
-            await self._engine.db.commit()
+        await self._engine.execute(
+            "INSERT INTO sessions (session_id, workspace_id, created_at, last_active_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET last_active_at = excluded.last_active_at",
+            (session_id, workspace_id, now_iso, now_iso),
+        )
 
     async def append_turn(
         self,
@@ -535,9 +560,12 @@ class SQLiteMemoryRepository:
         if session_id:
             return ["session_id = ?"], [session_id]
         if chat_address:
-            return ["(session_id = ? OR session_id LIKE ? ESCAPE '\\')"], [
+            # LIKE folds ASCII case even when the chat identifier is case-sensitive.
+            prefix = chat_address + ":"
+            return ["(session_id = ? OR substr(session_id, 1, length(?)) = ?)"], [
                 chat_address,
-                _like_prefix(chat_address + ":"),
+                prefix,
+                prefix,
             ]
         return [], []
 
@@ -558,9 +586,11 @@ class SQLiteMemoryRepository:
             )
         return cursor.rowcount
 
-    async def clear_session_turns(self, session_id: str) -> int:
+    async def clear_session_turns(
+        self, session_id: str, *, guard: Callable[[], None] | None = None
+    ) -> int:
         """Delete all turns and keywords for a session. Returns deleted turn count."""
-        async with self._engine.write_transaction():
+        async with self._engine.write_transaction(guard=guard):
             await self._engine.execute(
                 "DELETE FROM memory_keywords WHERE turn_id IN ("
                 "SELECT id FROM memory_turns WHERE session_id = ?"
@@ -572,6 +602,8 @@ class SQLiteMemoryRepository:
                 (session_id,),
             )
             metadata = await self.get_session_metadata(session_id)
+            if guard is not None:
+                guard()
             metadata.pop("context_compaction", None)
             metadata["history_reset_at"] = _utc_now_iso()
             await self._engine.execute(
@@ -620,18 +652,28 @@ class SQLiteMemoryRepository:
         return {}
 
     async def update_session_metadata(
-        self, session_id: str, updates: dict[str, Any]
+        self,
+        session_id: str,
+        updates: dict[str, Any],
+        *,
+        ensure: bool = False,
+        guard: Callable[[], None] | None = None,
     ) -> None:
         """Merge updates into session metadata_json (upsert)."""
-        async with self._engine.write_lock:
+        async with self._session_write(guard):
+            if ensure:
+                await self._ensure_session(session_id)
             existing = await self.get_session_metadata(session_id)
+            if guard is not None:
+                guard()
             merged = {**existing, **updates}
             merged_json = json.dumps(merged, ensure_ascii=False)
             await self._engine.execute(
                 "UPDATE sessions SET metadata_json = ? WHERE session_id = ?",
                 (merged_json, session_id),
             )
-            await self._engine.db.commit()
+            if guard is None:
+                await self._engine.db.commit()
 
     async def set_error_notifications(self, session_id: str, mode: str) -> bool:
         """Patch one runtime field atomically, preserving concurrent session edits."""
@@ -643,10 +685,19 @@ class SQLiteMemoryRepository:
         )
 
     async def patch_runtime_settings(
-        self, session_id: str, updates: dict[str, Any]
+        self,
+        session_id: str,
+        updates: dict[str, Any],
+        *,
+        ensure: bool = False,
+        guard: Callable[[], None] | None = None,
     ) -> dict[str, Any] | None:
         """Merge a runtime patch under the same lock as other metadata writes."""
-        async with self._engine.write_lock:
+        async with self._session_write(guard):
+            if ensure:
+                await self._ensure_session(session_id)
+                if guard is not None:
+                    guard()
             cursor = await self._engine.execute(
                 "UPDATE sessions SET metadata_json = json_patch("
                 "CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, "
@@ -654,7 +705,8 @@ class SQLiteMemoryRepository:
                 "WHERE session_id = ?",
                 (json.dumps(updates, ensure_ascii=False), session_id),
             )
-            await self._engine.db.commit()
+            if guard is None:
+                await self._engine.db.commit()
             if not cursor.rowcount:
                 return None
             meta = await self.get_session_metadata(session_id)

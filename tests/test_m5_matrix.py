@@ -245,10 +245,16 @@ async def test_one_permit_todo_cas_and_desktop_isolation(host, monkeypatch):
     assert (await _desktop(host, "todo:tasks.v1", "list"))["items"] == [done["task"]]
 
 
-async def test_brief_and_outbox_share_versioned_services_after_reenable(host):
+async def test_brief_and_outbox_share_versioned_services_after_reenable(
+    host, monkeypatch
+):
     for owner in ("todo", "notification-router", "daily-brief"):
         await _enable(host, owner)
     now = datetime(2026, 10, 30, 0, 5, tzinfo=UTC)
+    monkeypatch.setattr(
+        "nahida_bot.plugins.scheduled_services.datetime",
+        SimpleNamespace(now=now.astimezone),
+    )
     await _desktop(
         host,
         "todo:tasks.v1",
@@ -667,7 +673,8 @@ def _provider(host, handler):
     )
 
 
-async def test_joiner_real_context_projection_and_observation_trigger(host):
+@pytest.mark.parametrize("session", ["test:group:g1", "test:group:g1:abc12345"])
+async def test_joiner_real_context_projection_and_observation_trigger(host, session):
     from dataclasses import replace
 
     from nahida_bot_sdk.messaging import AgentContextRequest
@@ -693,6 +700,7 @@ async def test_joiner_real_context_projection_and_observation_trigger(host):
     host.bus.subscribe(
         AgentResponseRequested, lambda event, ctx: requests.append(event.payload)
     )
+    host.bus.context.app.message_router.get_active_session_id = lambda address: session
     observed = _event("share some cake")
     with _identity(OWNER):
         published = await host.bus.publish(observed)
@@ -703,11 +711,12 @@ async def test_joiner_real_context_projection_and_observation_trigger(host):
     assert (
         len(requests) == 1 and requests[0].requester_plugin_id == "conversation_joiner"
     )
-    assert requests[0].session_id == "test:group:g1"
+    assert requests[0].session_id == session
+    assert plugin._social_turn("test:group:g1", "", [], "m1").session_id == session
     assert requests[0].attention_frame.anchor_message_id == "m1"
     assert chat.await_count == 1
     request = AgentContextRequest(
-        "test:group:g1",
+        session,
         "proactive_join",
         "share some cake",
         context_from_inbound(observed.payload.message),
@@ -990,3 +999,145 @@ async def test_mcp_uncertain_cleanup_prevents_another_owner(host, monkeypatch):
         candidate.disconnect.assert_awaited_once()
     finally:
         await manager.shutdown_all()
+
+
+@pytest.mark.parametrize("switched", [False, True])
+async def test_joiner_monitor_discards_old_batch_after_session_switch(host, switched):
+    import time
+    from dataclasses import replace
+    from nahida_bot.plugins.conversation_joiner.plugin import _PendingRequest
+    from tests.test_conversation_joiner_plugin import _event
+
+    plugin = await _enable(host, "conversation_joiner", engagement={"enabled": True})
+    chat = "test:group:g1"
+    session = chat + ":abc12345"
+    router = host.bus.context.app.message_router
+    router.get_active_session_id = lambda address: (
+        chat + ":fed12345" if switched else session
+    )
+    router.get_session_run_status = lambda _: {"updated_message_ids": ["m1"]}
+    state = plugin._sm.get_state(chat)
+    state.state = "engaged"
+    first = _event().payload.message
+    now = time.monotonic()
+    plugin._pending_requests[chat] = _PendingRequest(
+        now,
+        session,
+        "m1",
+        (first, replace(first, message_id="m2")),
+        now,
+        state.episode_id,
+    )
+    plugin._reschedule_flush = Mock()
+    await plugin._monitor_agent_run(chat, session, 0, 0)
+    assert chat not in plugin._pending_requests
+    if switched:
+        plugin._reschedule_flush.assert_not_called()
+        assert plugin._sm.get_batch(chat) is None
+    else:
+        plugin._reschedule_flush.assert_called_once()
+        assert [m.message_id for m in plugin._sm.get_batch(chat).messages] == ["m2"]
+
+
+@pytest.mark.parametrize("host", ["rust"], indirect=True)
+@pytest.mark.parametrize("concurrent", ["plugin", "second-server"])
+async def test_mcp_list_publishes_after_unrelated_catalog_change(
+    host, monkeypatch, concurrent
+):
+    from nahida_bot.plugins.mcp.config import MCPServerConfig
+    from tests.test_mcp_plugin import _make_mcp_tool
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def listing():
+        entered.set()
+        await release.wait()
+        return [_make_mcp_tool("first")]
+
+    connections = {
+        key: SimpleNamespace(
+            server_key=key,
+            is_connected=True,
+            connect=AsyncMock(),
+            disconnect=AsyncMock(),
+            list_tools=listing
+            if key == "slow"
+            else AsyncMock(return_value=[_make_mcp_tool("second")]),
+        )
+        for key in ("slow", "fast")
+    }
+    monkeypatch.setattr(
+        "nahida_bot.plugins.mcp.plugin.MCPServerConnection",
+        lambda key, _: connections[key],
+    )
+    plugin = await _enable(
+        host, "mcp", allowed_dynamic_url_prefixes=["https://mock.invalid/"]
+    )
+    config = MCPServerConfig(transport="sse", url="https://mock.invalid/demo")
+    installing = asyncio.create_task(plugin.add_server("slow", config))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        before = plugin.api.catalog_version
+        if concurrent == "plugin":
+            await _enable(host, "todo")
+        else:
+            assert (await plugin.add_server("fast", config))["status"] == "connected"
+        assert plugin.api.catalog_version > before
+    finally:
+        release.set()
+        result = await installing
+    assert result["status"] == "connected"
+    assert host.manager.tool_registry.get("slow__first")
+    assert host.manager.tool_registry.get(
+        "todo_list" if concurrent == "plugin" else "fast__second"
+    )
+    connections["slow"].connect.assert_awaited_once()
+    connections["slow"].disconnect.assert_not_called()
+    await host.manager.disable("mcp")
+    connections["slow"].disconnect.assert_awaited_once()
+
+
+async def test_mcp_drain_waits_for_each_close_even_after_observer_cancellation(
+    host, monkeypatch
+):
+    plugin = await _enable(host, "mcp")
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+
+    old_task = None
+
+    async def disconnect():
+        nonlocal old_task
+        old_task = asyncio.current_task()
+        waiting.set()
+        await release.wait()
+
+    prior = SimpleNamespace(disconnect=disconnect)
+    next_connection = SimpleNamespace(disconnect=AsyncMock())
+    plugin._connections["same"] = prior
+    retiring = asyncio.create_task(plugin._disconnect_and_unregister("same"))
+    await asyncio.wait_for(waiting.wait(), 2)
+    retiring.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await retiring
+    # Exercise overlapping retirement of two distinct connections for one key.
+    plugin._pending["same"] = next_connection
+    waiting_for = []
+    shield = asyncio.shield
+
+    def observe(task):
+        waiting_for.append(task)
+        return shield(task)
+
+    monkeypatch.setattr(asyncio, "shield", observe)
+    draining = asyncio.create_task(plugin.on_unload())
+    try:
+        async with asyncio.timeout(2):
+            while not next_connection.disconnect.await_count:
+                await asyncio.sleep(0)
+        assert old_task is not None and old_task in waiting_for
+        assert not draining.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(draining, 2)
+    assert not plugin._closing

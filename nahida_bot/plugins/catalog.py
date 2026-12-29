@@ -36,6 +36,7 @@ def require_plugin_native() -> ModuleType:
         "check_call",
         "check_context",
         "check_preparing",
+        "validate_replacement",
         "cancel_call",
         "close_call",
     )
@@ -178,9 +179,8 @@ class CatalogView(MutableMapping[str, Any]):
         self.catalog.change_host(self.kind, name, None)
 
     def __iter__(self) -> Iterator[str]:
-        # Stable registration order is observable in tool definitions.
-        rows = sorted(self.catalog.core.entries(self.kind), key=lambda row: row[3])
-        return iter(row[0] for row in rows)
+        # Only the catalog knows publication order. Refs may be allocated earlier.
+        return (row[0] for row in self.catalog.core.entries(self.kind))
 
     def __len__(self) -> int:
         return len(self.catalog.core.entries(self.kind))

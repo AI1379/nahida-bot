@@ -186,7 +186,6 @@ def _models(bridge: RealBotAPI, check: Check, active: Check) -> Any:
         method = "embed_texts" if knowledge else "chat"
         operation = getattr(slot.provider, method, None)
 
-        @bound_operation
         async def invoke(*args: Any, model: str, **kwargs: Any) -> Any:
             if operation is None or model != model_name:
                 raise PermissionError("Routed model changed")

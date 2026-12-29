@@ -122,6 +122,10 @@ class RoutedEmbeddingProvider:
         self.dimensions = dimensions
         self.batch_size = batch_size
 
+    def rebind(self, provider: Any) -> None:
+        """Follow the replacement for the same configured provider ID."""
+        self._provider = provider
+
     async def embed_texts(self, texts: list[str]) -> list[EmbeddingResult]:
         embed = getattr(self._provider, "embed_texts", None)
         if not callable(embed):

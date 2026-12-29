@@ -86,4 +86,7 @@ jobs:
           tests/test_m4_effects.py tests/test_m4_occurrence.py tests/test_m4_permits.py
           tests/test_m4_runtime.py tests/test_m5_catalog.py tests/test_m5_ports.py
           tests/test_m5_matrix.py tests/test_m5_edges.py tests/test_m5_authority.py
-          tests/test_m5_storage.py tests/test_m5_runtime.py
+          tests/test_m5_storage.py tests/test_m5_runtime.py tests/test_m5_sdk.py
+          tests/test_m5_dispatch.py tests/test_m5_retirement.py tests/test_m5_memory_guards.py
+          tests/test_m5_history_scope.py tests/test_m4_recovery_boundaries.py
+          tests/test_m5_plugin_lifecycle.py

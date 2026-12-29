@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -284,10 +285,14 @@ class SQLiteMemoryStore(MemoryStore):
             return str(row["person_id"]), keys
 
     async def ensure_session(
-        self, session_id: str, workspace_id: str | None = None
+        self,
+        session_id: str,
+        workspace_id: str | None = None,
+        *,
+        guard: Callable[[], None] | None = None,
     ) -> None:
         """Ensure a session exists before storing turns."""
-        await self._repo.ensure_session(session_id, workspace_id)
+        await self._repo.ensure_session(session_id, workspace_id, guard=guard)
 
     async def append_turn(self, session_id: str, turn: ConversationTurn) -> int:
         """Store a conversation turn with auto-extracted keywords."""
@@ -442,9 +447,11 @@ class SQLiteMemoryStore(MemoryStore):
         """Delete turns older than cutoff datetime."""
         return await self._repo.delete_turns_before(cutoff)
 
-    async def clear_session(self, session_id: str) -> int:
+    async def clear_session(
+        self, session_id: str, *, guard: Callable[[], None] | None = None
+    ) -> int:
         """Delete all turns and keywords for a session."""
-        return await self._repo.clear_session_turns(session_id)
+        return await self._repo.clear_session_turns(session_id, guard=guard)
 
     async def list_sessions(self, *, limit: int = 50) -> list[SessionSummary]:
         """List sessions with turn counts."""
@@ -466,18 +473,32 @@ class SQLiteMemoryStore(MemoryStore):
         return await self._repo.get_session_metadata(session_id)
 
     async def update_session_meta(
-        self, session_id: str, updates: dict[str, Any]
+        self,
+        session_id: str,
+        updates: dict[str, Any],
+        *,
+        ensure: bool = False,
+        guard: Callable[[], None] | None = None,
     ) -> None:
         """Merge updates into session metadata."""
-        await self._repo.update_session_metadata(session_id, updates)
+        await self._repo.update_session_metadata(
+            session_id, updates, ensure=ensure, guard=guard
+        )
 
     async def set_error_notifications(self, session_id: str, mode: str) -> bool:
         return await self._repo.set_error_notifications(session_id, mode)
 
     async def patch_runtime_settings(
-        self, session_id: str, updates: dict[str, Any]
+        self,
+        session_id: str,
+        updates: dict[str, Any],
+        *,
+        ensure: bool = False,
+        guard: Callable[[], None] | None = None,
     ) -> dict[str, Any] | None:
-        return await self._repo.patch_runtime_settings(session_id, updates)
+        return await self._repo.patch_runtime_settings(
+            session_id, updates, ensure=ensure, guard=guard
+        )
 
     async def persist_active_session(self, chat_key: str, session_id: str) -> None:
         """Persist the active session override for a chat key."""
@@ -560,6 +581,7 @@ class SQLiteMemoryStore(MemoryStore):
         session_id: str = "",
         expected_turn_id: int | None = None,
         last_turn_id: int = 0,
+        guard: Callable[[], None] | None = None,
     ) -> int:
         from dataclasses import asdict
         import json
@@ -587,6 +609,7 @@ class SQLiteMemoryStore(MemoryStore):
             session_id=session_id,
             expected_turn_id=expected_turn_id,
             last_turn_id=last_turn_id,
+            guard=guard,
         )
 
     async def search_items(

@@ -100,7 +100,7 @@ impl PluginCatalog {
     }
 
     fn prepare(
-        &mut self,
+        slf: &Bound<'_, Self>,
         owner: &str,
         version: &str,
         capabilities: &Bound<'_, PyList>,
@@ -108,14 +108,17 @@ impl PluginCatalog {
         if capabilities.len() > MAX_CAPABILITIES {
             return Err(error(Error::Capacity));
         }
-        self.0
-            .prepare(owner, version, capabilities.extract()?)
+        // Python conversion may run user code, including catalog reads.
+        let capabilities = capabilities.extract()?;
+        slf.try_borrow_mut()?
+            .0
+            .prepare(owner, version, capabilities)
             .map(PluginLease)
             .map_err(error)
     }
 
     fn publish(
-        &mut self,
+        slf: &Bound<'_, Self>,
         lease: &PluginLease,
         expected_version: u64,
         entries: &Bound<'_, PyList>,
@@ -124,8 +127,24 @@ impl PluginCatalog {
             return Err(error(Error::Capacity));
         }
         let batch = entries.iter().map(declaration).collect::<PyResult<_>>()?;
-        self.0
+        slf.try_borrow_mut()?
+            .0
             .publish(&lease.0, expected_version, batch)
+            .map_err(error)
+    }
+
+    fn validate_replacement(
+        slf: &Bound<'_, Self>,
+        lease: &PluginLease,
+        entries: &Bound<'_, PyList>,
+    ) -> PyResult<()> {
+        if entries.len() > MAX_BATCH {
+            return Err(error(Error::Capacity));
+        }
+        let batch = entries.iter().map(declaration).collect::<PyResult<_>>()?;
+        slf.try_borrow()?
+            .0
+            .validate_replacement(&lease.0, batch)
             .map_err(error)
     }
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from asyncio import Event
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
@@ -45,6 +46,8 @@ class SessionContext:
     # Trusted runtime origin such as ``cron_trigger``. Tool arguments cannot
     # override this field.
     origin: str = ""
+    # Shared with queued inputs. A reset invalidates even a turn still resolving identity.
+    retired: Event | None = field(default=None, compare=False, repr=False)
     # Routing provenance is not part of identity equality used by pending batches.
     inbound_message: InboundMessage | None = field(
         default=None, compare=False, repr=False

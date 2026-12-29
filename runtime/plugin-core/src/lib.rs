@@ -213,6 +213,19 @@ impl Catalog {
         self.live(&lease.0).is_some()
     }
 
+    /// Check a staged generation while the incumbent still serves requests.
+    /// Publish repeats the checks after the incumbent has drained.
+    pub fn validate_replacement(
+        &self,
+        lease: &Lease,
+        entries: Vec<Declaration>,
+    ) -> Result<(), Error> {
+        self.staged(lease).ok_or(Error::Stale)?;
+        let previous = self.active.get(lease.owner()).ok_or(Error::Stale)?;
+        let batch = Batch::validate(entries, None)?;
+        self.validate_routes(lease, Some(previous), &batch)
+    }
+
     /// Validate a full owner snapshot before touching the routing table.
     /// Rejected updates leave existing handlers and their calls untouched.
     pub fn publish(
@@ -284,6 +297,7 @@ impl Catalog {
         current: Option<&Package>,
         batch: &Batch,
     ) -> Result<(), Error> {
+        let replacing = current.is_some_and(|p| !Arc::ptr_eq(&p.identity, &lease.0));
         let old_count = current.map_or(0, |p| p.handlers.values().map(|h| h.names.len()).sum());
         let mut occupied = self.snapshot().entries - old_count + batch.routes.len();
         if batch.handlers.keys().any(|id| {
@@ -296,6 +310,7 @@ impl Catalog {
         for (kind, name, _) in &batch.routes {
             if let Some(route) = self.routes.get(kind).and_then(|routes| routes.get(name))
                 && !Arc::ptr_eq(&route.identity, &lease.0)
+                && !(replacing && route.identity.owner == lease.0.owner)
             {
                 return Err(Error::Conflict);
             }
@@ -306,6 +321,9 @@ impl Catalog {
         for call in self.calls.values() {
             let mine = Arc::ptr_eq(&lease.0, &call.identity);
             if !mine && call.identity.owner == lease.0.owner {
+                if replacing {
+                    continue; // Preflight only. Actual publication requires a full drain.
+                }
                 return Err(Error::Draining);
             }
             if !seen.insert((call.identity.generation, call.handler_ref)) {

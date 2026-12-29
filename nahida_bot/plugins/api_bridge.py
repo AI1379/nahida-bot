@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from uuid import uuid4
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, TypeGuard, cast
 
 import structlog
 from nahida_bot_sdk.commands import CommandArgument, CompletionChoice, CompletionQuery
@@ -231,6 +233,7 @@ class RealBotAPI(PluginServiceAPI):
         self._speech_service = speech_service
         self._registrations_active = False
         self._generation = 0
+        self._background: set[asyncio.Task[Any]] = set()
         self._decorated_registrations_added = False
         self._registered_commands: dict[str, CommandEntry] = {}
         self._registered_command_names: dict[str, str] = {}
@@ -1082,14 +1085,27 @@ class RealBotAPI(PluginServiceAPI):
         return self._memory_service_cache
 
     @asynccontextmanager
-    async def _memory_mutation_scope(self) -> AsyncIterator[None]:
+    async def _memory_mutation_scope(
+        self, capability: str
+    ) -> AsyncIterator[dict[str, Callable[[], None]]]:
         app = self._event_bus.context.app
         maintenance = getattr(app, "memory_postprocessor", None)
-        if isinstance(maintenance, PostprocessQueue):
-            async with maintenance.mutation():
-                yield
-        else:
-            yield
+        async with (
+            maintenance.mutation()
+            if isinstance(maintenance, PostprocessQueue)
+            else nullcontext()
+        ):
+            if self._native_check is not None:
+                self._native_check(capability)
+            yield self._write_guard(capability)
+
+    def _guarded_sqlite(self, memory: object) -> TypeGuard[SQLiteMemoryStore]:
+        """Preserve legacy backends' method signatures and operator writes."""
+        if self._native_check is None:
+            return False
+        from nahida_bot.agent.memory.sqlite import SQLiteMemoryStore
+
+        return isinstance(memory, SQLiteMemoryStore)
 
     async def memory_browse(
         self,
@@ -1463,6 +1479,41 @@ class RealBotAPI(PluginServiceAPI):
             )
         return payload
 
+    def _history_target(self, chat: str, session_id: str) -> tuple[str, str]:
+        """Resolve and authorize the same target for every history query."""
+        from nahida_bot.core.chat_address import chat_key_from_session_id
+        from nahida_bot.core.context import current_session
+
+        ctx = current_session.get()
+        if ctx is None:
+            raise PermissionError("History requires a bound session")
+        address = ctx.chat_address
+        origin = address.chat_key if address and address.is_typed else ""
+        if not origin:
+            # Opaque sessions can be read by exact ID only.
+            if (
+                not ctx.session_id
+                or chat
+                or (session_id and session_id != ctx.session_id)
+            ):
+                raise PermissionError("History requires a bound chat or session")
+            return "", ctx.session_id
+        target = chat_key_from_session_id(session_id) if session_id else chat or origin
+        if chat and chat != target:
+            raise PermissionError("Inconsistent history selection")
+        if target != origin:
+            if self._plugin_id != "builtin-commands":
+                raise PermissionError("History outside the current chat")
+            if self._native_check is not None:
+                self._native_check("message_router")
+            gate = getattr(self._event_bus.context.app, "_authorization_gate", None)
+            if not gate or not (
+                gate.is_admin(ctx.actor_account_key)
+                or target in gate.allowed_chats_for(origin)
+            ):
+                raise PermissionError("History outside the current chat domain")
+        return ("", session_id) if session_id else (target, "")
+
     async def read_chat_history(
         self,
         *,
@@ -1480,19 +1531,10 @@ class RealBotAPI(PluginServiceAPI):
     ) -> list[dict[str, Any]]:
         """Read a structured chronological chat slice for agent recall."""
         self._permissions.check_memory_read()
+        chat_address, session_id = self._history_target(chat_address, session_id)
         service = self._memory_service()
         if service is None:
             return []
-
-        from nahida_bot.core.context import current_session
-
-        session_ctx = current_session.get()
-        if not chat_address and not session_id and session_ctx is not None:
-            address = getattr(session_ctx, "chat_address", None)
-            if address is not None and getattr(address, "is_typed", False):
-                chat_address = address.chat_key
-            else:
-                session_id = session_ctx.session_id
 
         records: list[Any]
         if mode == "around_message":
@@ -1632,13 +1674,14 @@ class RealBotAPI(PluginServiceAPI):
 
         session_ctx = current_session.get()
         session_id = getattr(session_ctx, "session_id", "") if session_ctx else ""
-        async with self._memory_mutation_scope():
+        async with self._memory_mutation_scope("memory_store") as auth:
             item_id = await service.store_item(
                 key,
                 content,
                 ctx=session_ctx,
                 session_id=session_id,
                 metadata=metadata,
+                **auth,
             )
         self._logger.debug(
             "memory_store_called", key=key, item_id=item_id, backend="items"
@@ -1661,7 +1704,7 @@ class RealBotAPI(PluginServiceAPI):
 
         session_ctx = current_session.get()
         session_id = getattr(session_ctx, "session_id", "") if session_ctx else ""
-        async with self._memory_mutation_scope():
+        async with self._memory_mutation_scope("memory_update") as auth:
             replacement_id = await service.update_item_for_context(
                 item_id,
                 content,
@@ -1669,6 +1712,7 @@ class RealBotAPI(PluginServiceAPI):
                 ctx=session_ctx,
                 session_id=session_id,
                 metadata=metadata,
+                **auth,
             )
         self._logger.debug(
             "memory_update_called",
@@ -1860,6 +1904,10 @@ class RealBotAPI(PluginServiceAPI):
         """Delete all turns for a session. Returns deleted count."""
         if self._memory is None:
             return 0
+        if self._guarded_sqlite(self._memory):
+            return await self._memory.clear_session(
+                session_id, guard=self._admission_check("clear_session")
+            )
         return await self._memory.clear_session(session_id)
 
     async def start_new_session(self, address: ChatAddress) -> str | None:
@@ -1887,9 +1935,23 @@ class RealBotAPI(PluginServiceAPI):
 
         old_id = router.get_active_session_id(address)
         new_id = MessageRouter.make_new_session_id(address)
+
+        def check_switch() -> None:
+            if self._native_check is not None:
+                self._native_check("start_new_session")
+            if router.get_active_session_id(address) != old_id:
+                raise PermissionError("Active session changed during switch")
+
+        # Publish the override only when its row exists. A newer /new must
+        # not be overwritten by a call that was waiting for the write lock.
+        memory = router.memory
+        if memory is not None:
+            if self._guarded_sqlite(memory):
+                await memory.ensure_session(new_id, guard=check_switch)
+            else:
+                await memory.ensure_session(new_id)
+            check_switch()
         router.set_active_session(address, new_id)
-        if router.memory is not None:
-            await router.memory.ensure_session(new_id)
         self._logger.debug(
             "session_new_created",
             platform=address.channel,
@@ -1952,10 +2014,19 @@ class RealBotAPI(PluginServiceAPI):
             )
             return None
         slot, bare_name = resolved
-        await self._memory.ensure_session(session_id)
-        await self._memory.update_session_meta(
-            session_id, {"provider_id": slot.id, "model": bare_name}
-        )
+        metadata = {"provider_id": slot.id, "model": bare_name}
+        if self._guarded_sqlite(self._memory):
+            await self._memory.update_session_meta(
+                session_id,
+                metadata,
+                ensure=True,
+                guard=self._admission_check("set_session_model"),
+            )
+        else:
+            await self._memory.ensure_session(session_id)
+            if self._native_check is not None:
+                self._native_check("set_session_model")
+            await self._memory.update_session_meta(session_id, metadata)
         self._logger.debug(
             "session_model_set",
             session_id=session_id,
@@ -2001,25 +2072,44 @@ class RealBotAPI(PluginServiceAPI):
                 reason="missing_memory",
             )
             return {}
-        await self._memory.ensure_session(session_id)
-        patcher = cast(
-            Callable[..., Awaitable[dict[str, Any] | None]] | None,
-            getattr(self._memory, "patch_runtime_settings", None),
-        )
-        if callable(patcher):
-            merged = await patcher(session_id, updates) or {}
-        else:
-            meta = await self._memory.get_session_meta(session_id)
-            runtime = runtime_meta_from_session_meta(meta)
-            merged = merge_runtime_meta(runtime, updates)
-            await self._memory.update_session_meta(
-                session_id, {RUNTIME_META_KEY: merged}
+        if self._guarded_sqlite(self._memory):
+            merged = (
+                await self._memory.patch_runtime_settings(
+                    session_id,
+                    updates,
+                    ensure=True,
+                    guard=self._admission_check("update_runtime_settings"),
+                )
+                or {}
             )
+        else:
+            merged = await self._patch_runtime_settings(session_id, updates)
         self._logger.debug(
             "runtime_settings_updated",
             session_id=session_id,
             keys=sorted(merged.keys()),
         )
+        return merged
+
+    async def _patch_runtime_settings(
+        self, session_id: str, updates: dict[str, Any]
+    ) -> dict[str, Any]:
+        assert self._memory is not None
+        await self._memory.ensure_session(session_id)
+        if self._native_check is not None:
+            self._native_check("update_runtime_settings")
+        patcher = cast(
+            Callable[..., Awaitable[dict[str, Any] | None]] | None,
+            getattr(self._memory, "patch_runtime_settings", None),
+        )
+        if callable(patcher):
+            return await patcher(session_id, updates) or {}
+        meta = await self._memory.get_session_meta(session_id)
+        runtime = runtime_meta_from_session_meta(meta)
+        merged = merge_runtime_meta(runtime, updates)
+        if self._native_check is not None:
+            self._native_check("update_runtime_settings")
+        await self._memory.update_session_meta(session_id, {RUNTIME_META_KEY: merged})
         return merged
 
     # ── LLM Access ──────────────────────────────────────
@@ -2364,6 +2454,9 @@ class RealBotAPI(PluginServiceAPI):
 
     def deactivate_registrations(self) -> None:
         """Deactivate all active registrations without forgetting them."""
+        for task in tuple(self._background):
+            if task is not asyncio.current_task():
+                task.cancel()
         if self._service_registry is not None:
             self._service_registry.unregister_owner(self._plugin_id)
         for name in list(self._active_commands):
@@ -2630,6 +2723,77 @@ class RealBotAPI(PluginServiceAPI):
 
     # ── Task Management ──────────────────────────────
 
+    def create_background_task(
+        self, coro: Coroutine[Any, Any, Any], *, name: str | None = None
+    ) -> asyncio.Task[Any]:
+        generation = self._generation
+
+        def check() -> None:
+            if not self._registrations_active or generation != self._generation:
+                raise PermissionError("Plugin registration expired")
+
+        task = self._start_background(coro, name, check)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard, context=contextvars.Context())
+        return task
+
+    async def drain_background(self, timeout: float) -> bool:
+        running = {t for t in self._background if not t.done()}
+        if not running:
+            return True
+        _, pending = await asyncio.wait(running, timeout=timeout)
+        return not pending
+
+    def _start_background(
+        self,
+        coro: Coroutine[Any, Any, Any],
+        name: str | None,
+        check: Callable[[], None],
+        ready: asyncio.Event | None = None,
+    ) -> asyncio.Task[Any]:
+        """Keep return values and close an unstarted coroutine exactly once."""
+        started = False
+
+        async def run() -> Any:
+            nonlocal started
+            if ready is not None:
+                await ready.wait()
+            check()
+            manager = self._task_manager
+            async with (
+                manager.plugin_admission(self._plugin_id, name or "sdk", check)
+                if manager is not None
+                else nullcontext()
+            ):
+                started = True
+                return await coro
+
+        def cleanup(done: asyncio.Task[Any]) -> None:
+            if not started:
+                coro.close()
+            if not done.cancelled() and (exc := done.exception()) is not None:
+                if not self._registrations_active and isinstance(exc, PermissionError):
+                    return
+                self._logger.warning(
+                    "plugin.background_task_failed",
+                    plugin_id=self._plugin_id,
+                    generation=self._generation,
+                    error_type=type(exc).__name__,
+                )
+
+        wrapper = run()
+        try:
+            check()
+            task = asyncio.create_task(
+                wrapper, name=name, context=contextvars.Context()
+            )
+        except BaseException:
+            wrapper.close()
+            coro.close()
+            raise
+        task.add_done_callback(cleanup, context=contextvars.Context())
+        return task
+
     def spawn_task(
         self,
         name: str,
@@ -2641,13 +2805,21 @@ class RealBotAPI(PluginServiceAPI):
         if self._task_manager is None:
             coro.close()
             raise RuntimeError("TaskManager is not available")
+        if self._generation and not self._registrations_active:
+            coro.close()
+            raise PermissionError("Plugin registration expired")
         check = self._admission_check("spawn_task")
         if check is None:
-            self._task_manager.spawn(
-                name=name, coro=coro, owner=self._plugin_id, kind=kind
+            contextvars.Context().run(
+                self._task_manager.spawn,
+                name=name,
+                coro=coro,
+                owner=self._plugin_id,
+                kind=kind,
             )
             return
-        self._task_manager.spawn(
+        contextvars.Context().run(
+            self._task_manager.spawn,
             name=name,
             coro=coro,
             owner=self._plugin_id,
@@ -2672,9 +2844,12 @@ class RealBotAPI(PluginServiceAPI):
         """Spawn a periodic task owned by this plugin."""
         if self._task_manager is None:
             raise RuntimeError("TaskManager is not available")
+        if self._generation and not self._registrations_active:
+            raise PermissionError("Plugin registration expired")
         check = self._admission_check("spawn_interval_task")
         if check is None:
-            self._task_manager.spawn_interval(
+            contextvars.Context().run(
+                self._task_manager.spawn_interval,
                 name=name,
                 func=func,
                 owner=self._plugin_id,
@@ -2682,7 +2857,8 @@ class RealBotAPI(PluginServiceAPI):
                 initial_delay=initial_delay,
             )
             return
-        self._task_manager.spawn_interval(
+        contextvars.Context().run(
+            self._task_manager.spawn_interval,
             name=name,
             func=func,
             owner=self._plugin_id,

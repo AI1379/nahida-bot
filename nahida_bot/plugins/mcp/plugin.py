@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import json
 from typing import Any
+from weakref import WeakValueDictionary
 
 import structlog
 
@@ -44,9 +45,11 @@ class MCPPlugin(Plugin):
         super().__init__(api, manifest)
         self._connections: dict[str, MCPServerConnection] = {}
         self._pending: dict[str, MCPServerConnection] = {}
-        self._closing: dict[str, asyncio.Task[None]] = {}
+        # Overlapping retirements may share a key but never a task.
+        self._closing: dict[asyncio.Task[None], str] = {}
         self._failed_closes: set[str] = set()
         self._stopping = False
+        self._changes: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._tool_names_by_server: dict[str, list[str]] = {}
         self._static_server_keys: set[str] = set()
 
@@ -103,7 +106,7 @@ class MCPPlugin(Plugin):
         self._static_server_keys.clear()
         if self._closing:
             await asyncio.gather(
-                *(asyncio.shield(t) for t in tuple(self._closing.values())),
+                *(asyncio.shield(t) for t in tuple(self._closing)),
                 return_exceptions=True,
             )
         if (
@@ -123,8 +126,7 @@ class MCPPlugin(Plugin):
             if task.cancelled() or task.exception() is not None:
                 self._failed_closes.add(key)
                 logger.warning("mcp.disconnect_error", server=key)
-            if self._closing.get(key) is task:
-                self._closing.pop(key)
+            self._closing.pop(task, None)
 
         retire = getattr(type(connection), "retire", None)
         if retire is not None:
@@ -134,18 +136,26 @@ class MCPPlugin(Plugin):
             name=f"mcp-close:{key}",
             context=contextvars.Context(),
         )
-        self._closing[key] = task
+        self._closing[task] = key
         task.add_done_callback(done, context=contextvars.Context())
         return task
 
     async def _wait_for_close(self, key: str) -> None:
-        closing = self._closing.get(key)
-        if closing is not None:
-            await asyncio.shield(closing)
+        while closing := [
+            task for task, server in self._closing.items() if server == key
+        ]:
+            await asyncio.gather(
+                *(asyncio.shield(task) for task in closing), return_exceptions=True
+            )
         if self._stopping or key in self._failed_closes:
             raise RuntimeError("MCP connection is stopping or requires a host restart")
 
     # ── Dynamic Server Management ─────────────────────
+
+    def _change_lock(self, key: str) -> asyncio.Lock:
+        # Serialize persistence with retirement, not network discovery. Removal
+        # must still be able to retire a connection blocked in list_tools().
+        return self._changes.setdefault(key, asyncio.Lock())
 
     async def add_server(
         self, server_key: str, config: MCPServerConfig
@@ -167,26 +177,27 @@ class MCPPlugin(Plugin):
                 "message": reason,
             }
 
-        # Persist.
-        await self.api.plugin_data_set(
-            f"{_DATA_PREFIX}{server_key}", server_config_to_dict(config)
-        )
+        async with self._change_lock(server_key):
+            # Persist.
+            await self.api.plugin_data_set(
+                f"{_DATA_PREFIX}{server_key}", server_config_to_dict(config)
+            )
 
-        if server_key in self._static_server_keys:
-            return {
-                "status": "shadowed",
-                "server_key": server_key,
-                "message": "A static server with this key already exists in config.yaml; the dynamic entry is saved but not connected.",
-            }
+            if server_key in self._static_server_keys:
+                return {
+                    "status": "shadowed",
+                    "server_key": server_key,
+                    "message": "A static server with this key already exists in config.yaml; the dynamic entry is saved but not connected.",
+                }
 
-        await self._disconnect_and_unregister(server_key)
+            await self._disconnect_and_unregister(server_key)
 
-        if not config.enabled:
-            return {
-                "status": "disabled",
-                "server_key": server_key,
-                "message": "Server saved but not connected (enabled=false).",
-            }
+            if not config.enabled:
+                return {
+                    "status": "disabled",
+                    "server_key": server_key,
+                    "message": "Server saved but not connected (enabled=false).",
+                }
 
         await self._connect_and_register(server_key, config)
         connected = server_key in self._connections
@@ -204,10 +215,11 @@ class MCPPlugin(Plugin):
                 "message": f"Cannot remove static server '{server_key}'. Remove it from config.yaml instead.",
             }
 
-        tool_count = len(self._tool_names_by_server.get(server_key, []))
-        had_connection = server_key in self._connections
-        await self._disconnect_and_unregister(server_key)
-        deleted = await self.api.plugin_data_delete(f"{_DATA_PREFIX}{server_key}")
+        async with self._change_lock(server_key):
+            tool_count = len(self._tool_names_by_server.get(server_key, []))
+            had_connection = server_key in self._connections
+            await self._disconnect_and_unregister(server_key)
+            deleted = await self.api.plugin_data_delete(f"{_DATA_PREFIX}{server_key}")
 
         return {
             "status": "removed"
@@ -261,57 +273,58 @@ class MCPPlugin(Plugin):
 
     async def reload_server(self, server_key: str) -> dict[str, Any]:
         """Reconnect a specific server."""
-        if (
-            server_key not in self._connections
-            and server_key not in self._tool_names_by_server
-        ):
-            config = await self._resolve_server_config(server_key)
+        async with self._change_lock(server_key):
+            if (
+                server_key not in self._connections
+                and server_key not in self._tool_names_by_server
+            ):
+                config = await self._resolve_server_config(server_key)
+                if config is None:
+                    return {
+                        "status": "not_found",
+                        "server_key": server_key,
+                        "message": "Server configuration was not found.",
+                    }
+            else:
+                config = None
+
+            if (
+                server_key in self._connections
+                or server_key in self._tool_names_by_server
+                or server_key in self._pending
+            ):
+                # Disconnect and unregister existing tools.
+                await self._disconnect_and_unregister(server_key)
+
+            # Re-resolve config (static or dynamic).
+            config = config or await self._resolve_server_config(server_key)
             if config is None:
                 return {
-                    "status": "not_found",
+                    "status": "config_not_found",
                     "server_key": server_key,
-                    "message": "Server configuration was not found.",
+                    "message": "Could not find server configuration.",
                 }
-        else:
-            config = None
 
-        if (
-            server_key in self._connections
-            or server_key in self._tool_names_by_server
-            or server_key in self._pending
-        ):
-            # Disconnect and unregister existing tools.
-            await self._disconnect_and_unregister(server_key)
+            if server_key not in self._static_server_keys:
+                mcp_config = parse_mcp_config(self.manifest.config)
+                allowed, reason = self._validate_dynamic_server_config(
+                    server_key,
+                    config,
+                    mcp_config,
+                )
+                if not allowed:
+                    return {
+                        "status": "policy_denied",
+                        "server_key": server_key,
+                        "message": reason,
+                    }
 
-        # Re-resolve config (static or dynamic).
-        config = config or await self._resolve_server_config(server_key)
-        if config is None:
-            return {
-                "status": "config_not_found",
-                "server_key": server_key,
-                "message": "Could not find server configuration.",
-            }
-
-        if server_key not in self._static_server_keys:
-            mcp_config = parse_mcp_config(self.manifest.config)
-            allowed, reason = self._validate_dynamic_server_config(
-                server_key,
-                config,
-                mcp_config,
-            )
-            if not allowed:
+            if not config.enabled:
                 return {
-                    "status": "policy_denied",
+                    "status": "disabled",
                     "server_key": server_key,
-                    "message": reason,
+                    "message": "Server is disabled; skipped reconnection.",
                 }
-
-        if not config.enabled:
-            return {
-                "status": "disabled",
-                "server_key": server_key,
-                "message": "Server is disabled; skipped reconnection.",
-            }
 
         await self._connect_and_register(server_key, config)
         connected = server_key in self._connections
@@ -432,7 +445,6 @@ class MCPPlugin(Plugin):
         connection = MCPServerConnection(server_key, server_config)
         self._pending[server_key] = connection
         try:
-            version = getattr(self.api, "catalog_version", None)
             stage = "connect"
             try:
                 await connection.connect()
@@ -449,7 +461,7 @@ class MCPPlugin(Plugin):
             if self._pending.get(server_key) is not connection or self._stopping:
                 raise RuntimeError("MCP connection replaced before registration")
             registered = await self._publish_tools(
-                connection, server_key, server_config, tools, version
+                connection, server_key, server_config, tools
             )
             del self._pending[server_key]
             self._connections[server_key] = connection
@@ -468,7 +480,6 @@ class MCPPlugin(Plugin):
         server_key: str,
         server_config: MCPServerConfig,
         tools: list[Any],
-        version: int | None,
     ) -> list[str]:
         namespace = server_config.namespace or server_key
         existing = {
@@ -487,7 +498,12 @@ class MCPPlugin(Plugin):
         update = getattr(type(self.api), "update_tools", None)
         if update is not None:
             if entries:
-                await update(self.api, version, [], entries)
+                # Discovery can span unrelated publications. We checked the
+                # server's connection identity after its last I/O. Take the
+                # global version only for this synchronous catalog mutation.
+                await update(
+                    self.api, getattr(self.api, "catalog_version"), [], entries
+                )
             return [entry[0] for entry in entries]
 
         registered = []

@@ -87,17 +87,23 @@ def register_runtime_provider(
 
 
 def unregister_runtime_provider(
-    provider_type: str, *, owner_plugin_id: str = ""
+    provider_type: str,
+    *,
+    owner_plugin_id: str = "",
+    expected_factory: ProviderFactory | None = None,
 ) -> bool:
     """Unregister a runtime provider factory.
 
     If ``owner_plugin_id`` is provided, only the owning plugin may unregister it.
+    Pass the original factory to protect later registrations by the same owner.
     Returns True when a runtime provider was removed.
     """
     descriptor = _RUNTIME_REGISTRY.get(provider_type)
     if descriptor is None:
         return False
     if owner_plugin_id and descriptor.owner_plugin_id != owner_plugin_id:
+        return False
+    if expected_factory is not None and descriptor.factory is not expected_factory:
         return False
     del _RUNTIME_REGISTRY[provider_type]
     return True

@@ -6,8 +6,21 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 type Read = Callable[[str], Awaitable[Any]]
+
+
+def _today(args: dict[str, Any], timezone: str) -> bool:
+    if args.keys() - {"date"}:
+        return False
+    try:
+        day = datetime.now(ZoneInfo(timezone)).date().isoformat()
+    except (ZoneInfoNotFoundError, TypeError, ValueError, OSError):
+        return False
+    # The caller supplied a private copy. Pin even omitted dates so the
+    # target service cannot choose a different day in its own timezone.
+    return args.setdefault("date", day) == day
 
 
 async def _brief(
@@ -28,7 +41,9 @@ async def _brief(
     ):
         return False
     if operation == "today":
-        return service in sources and not (args.keys() - {"date"})
+        return service in sources and _today(
+            args, consent["preferences"].get("timezone", "Asia/Shanghai")
+        )
     if (service, operation) != ("notification-router:notifications.v1", "submit"):
         return False
     key = args.get("key")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
@@ -184,7 +184,12 @@ class PluginCalls:
 
     @contextmanager
     def _frame(
-        self, route: Route, actor: str, *, receipt: bool = False
+        self,
+        route: Route,
+        actor: str,
+        *,
+        admit: Admission = nullcontext,
+        receipt: bool = False,
     ) -> Iterator[None]:
         if self.retired or self.preparing:
             raise PermissionError("Plugin callback inactive")
@@ -200,15 +205,19 @@ class PluginCalls:
             current_attachments.get(),
             current_session.get(),
         )
-        token = current_plugin_call.set(state)
         try:
-            yield
-            # A callback swallowing cancellation may finish cleanup but may
-            # not publish a stale result to its caller.
-            if not receipt:
-                core.check_call(call)
+            # Reserve the target before M4 marks the attempt as started. A
+            # channel's final send check still needs the *sender's* frame.
+            with admit():
+                token = current_plugin_call.set(state)
+                try:
+                    yield
+                    # Revocation fences results, except a dispatched send's receipt.
+                    if not receipt:
+                        core.check_call(call)
+                finally:
+                    current_plugin_call.reset(token)
         finally:
-            current_plugin_call.reset(token)
             core.close_call(call)
 
     @staticmethod
@@ -244,9 +253,8 @@ class PluginCalls:
 
             async def drive() -> Any:
                 nonlocal handle
-                with (
-                    admit(),
-                    self._frame(route, self._actor(route.kind, args), receipt=receipt),
+                with self._frame(
+                    route, self._actor(route.kind, args), admit=admit, receipt=receipt
                 ):
                     state = current_plugin_call.get()
                     assert state is not None

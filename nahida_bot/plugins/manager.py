@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import structlog
 
@@ -119,6 +119,7 @@ class PluginManager:
         if plugin_backend not in ("python", "rust"):
             raise ValueError("Invalid plugin backend")
         self.trusted_plugin_ids = trusted_plugin_ids
+        self._drain_seconds = plugin_drain_seconds
         self.catalog = NativeCatalog() if plugin_backend == "rust" else None
         self._event_bus = event_bus
         self._workspace = workspace_manager
@@ -131,6 +132,7 @@ class PluginManager:
         self._plugin_secret_repo = plugin_secret_repo
         self._channel_registry = channel_registry
         self._provider_manager = provider_manager
+        self.on_provider_activation: Callable[[str], None] | None = None
         self._model_router = model_router
         self._scheduler_service = scheduler_service
         self._orchestration_service = orchestration_service
@@ -372,6 +374,8 @@ class PluginManager:
             await self._native.change(plugin_id, "load", reload=reload)
             return
         record = self._require_record(plugin_id)
+        if record.restart_required:
+            raise PluginStateError("Plugin requires a host restart")
         self._check_admission(record.manifest)
         self._require_state(
             record,
@@ -507,6 +511,7 @@ class PluginManager:
         await self._safe_invoke(record.instance, "on_load")
         if record.state == PluginState.ERROR:
             self._clear_plugin_registrations(plugin_id, record)
+            await self._drain_python_tasks(record)
             return
         await self._safe_invoke(record.instance, "on_enable")
 
@@ -515,6 +520,7 @@ class PluginManager:
             await self._publish_plugin_event("PluginEnabled", record)
         else:
             self._clear_plugin_registrations(plugin_id, record)
+            await self._drain_python_tasks(record)
 
     async def enable_all(self, *, phase: str | None = None) -> None:
         """Enable all plugins whose framework configuration enables them."""
@@ -532,6 +538,21 @@ class PluginManager:
 
     # ── Disabling ──────────────────────────────────────
 
+    async def _drain_python_tasks(self, record: PluginRecord) -> None:
+        """Finish SDK tasks on rollback as well as ordinary disable."""
+        owner = record.manifest.id
+        drained = True
+        if isinstance(record.api_bridge, RealBotAPI):
+            drained = await record.api_bridge.drain_background(self._drain_seconds)
+        if self._task_manager is not None:
+            if not await self._task_manager.drain_plugin(owner, self._drain_seconds):
+                drained = False
+        if not drained:
+            record.restart_required = True
+            record.state = PluginState.ERROR
+            record.error_message = "Background task did not drain, restart required"
+            raise PluginStateError(record.error_message)
+
     async def disable(self, plugin_id: str) -> None:
         """Deactivate an enabled plugin and release its loaded instance."""
         if self._native:
@@ -543,9 +564,7 @@ class PluginManager:
         if record.api_bridge is not None:
             record.api_bridge.deactivate_registrations()
 
-        # Cancel all background tasks owned by this plugin
-        if self._task_manager is not None:
-            await self._task_manager.cancel_by_owner_and_await(plugin_id, timeout=5.0)
+        await self._drain_python_tasks(record)
 
         if record.instance is not None:
             await self._safe_invoke(record.instance, "on_disable")
@@ -624,9 +643,7 @@ class PluginManager:
         if record.api_bridge is not None:
             record.api_bridge.clear_registrations()
 
-        # Cancel any remaining background tasks owned by this plugin
-        if self._task_manager is not None:
-            await self._task_manager.cancel_by_owner_and_await(plugin_id, timeout=5.0)
+        await self._drain_python_tasks(record)
 
         if record.manifest.runtimes.gateway is not None:
             self._loader.unload(record.manifest)
@@ -644,6 +661,7 @@ class PluginManager:
 
     async def shutdown_all(self) -> None:
         """Disable and unload all active plugins in reverse insertion order."""
+        self.on_provider_activation = None
         # Reverse order so that plugins loaded later (which may depend on
         # earlier ones) are shut down first.
         if self._native:

@@ -233,7 +233,7 @@ uv run --no-sync python -m pytest runtime/session-core/tests/test_lane_parity.py
 
 ```sh
 cargo test --manifest-path runtime/Cargo.toml --locked -p nahida-plugin-core
-uv run --no-sync python -m pytest -q tests/test_m5_catalog.py tests/test_m5_ports.py tests/test_m5_matrix.py tests/test_m5_edges.py tests/test_m5_authority.py tests/test_m5_storage.py tests/test_m5_runtime.py
+uv run --no-sync python -m pytest -q tests/test_m5_catalog.py tests/test_m5_ports.py tests/test_m5_matrix.py tests/test_m5_edges.py tests/test_m5_authority.py tests/test_m5_storage.py tests/test_m5_runtime.py tests/test_m5_sdk.py tests/test_m5_dispatch.py tests/test_m5_retirement.py tests/test_m5_memory_guards.py
 ```
 
 正式验收设置 `NAHIDA_REQUIRE_M5=1`、`NAHIDA_REQUIRE_M4=1` 和 `NAHIDA_RUNTIME_PATH`（匹配的 release 程序绝对路径）。CI 在 Windows、Linux 构建并安装实际扩展，运行原版 Echo、账号隔离、持久待办、CalDAV 回执丢失、MCP、消息渠道、知识库、旧代次取消和同库回退。未安装扩展时仍可单独使用 SDK 与 Python 后端。

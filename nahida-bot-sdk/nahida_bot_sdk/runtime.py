@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from collections.abc import Callable, Coroutine
 from typing import Any, TypeVar, cast
 
@@ -16,7 +17,7 @@ def background_task(
     factory = getattr(type(api), "create_background_task", None)
     if factory is not None:
         return cast(asyncio.Task[_T], factory(api, coro, name=name))
-    return asyncio.create_task(coro, name=name)
+    return asyncio.create_task(coro, name=name, context=contextvars.Context())
 
 
 def after_activation(api: Any, callback: Callable[[], None]) -> None:

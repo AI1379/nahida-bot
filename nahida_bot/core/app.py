@@ -7,9 +7,10 @@ import importlib
 import signal
 import sys
 from contextlib import suppress
+from functools import partial
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import structlog
 
@@ -44,7 +45,7 @@ from nahida_bot.plugins.commands import CommandMatcher
 if TYPE_CHECKING:
     from nahida_bot.agent.loop import AgentLoop
     from nahida_bot.agent.memory.sqlite import SQLiteMemoryStore
-    from nahida_bot.agent.providers import ModelCapabilities
+    from nahida_bot.agent.providers import ModelCapabilities, ChatProvider
     from nahida_bot.agent.providers.manager import ProviderManager
     from nahida_bot.agent.providers.router import ModelRouter
     from nahida_bot.core.session_runner import SessionRunner
@@ -304,6 +305,11 @@ class Application:
                     )
                     if self._coordinator_native
                     else None,
+                    wait_permit_pool=self._coordinator_native.PermitPool(
+                        self.settings.agent_runtime.max_session_tasks
+                    )
+                    if self._coordinator_native
+                    else None,
                     coordination_store=self.coordination_store
                     if self._coordinator_native
                     else None,
@@ -516,8 +522,11 @@ class Application:
                 message="Relaxed/unsafe tools run with the bot OS account; no sandbox.",
             )
 
+        from nahida_bot.plugins.catalog_routes import ProviderProxy
+
         # Build providers from config
         slots: list[ProviderSlot] = []
+        plugin_factories: dict[str, dict[str, Callable[[], ChatProvider]]] = {}
         providers_cfg = self.settings.providers
 
         for pid, cfg in providers_cfg.items():
@@ -583,6 +592,11 @@ class Application:
             if cfg.type == "codex":
                 provider_kwargs["name"] = pid
             provider = create_provider(cfg.type, **provider_kwargs)
+            if isinstance(provider, ProviderProxy):
+                # Capture construction inputs, never the generation's callback.
+                plugin_factories.setdefault(provider.plugin_owner, {})[pid] = partial(
+                    create_provider, cfg.type, **provider_kwargs
+                )
             provider.set_quota_config(
                 cfg.quota.model_dump() if cfg.quota is not None else None
             )
@@ -612,6 +626,10 @@ class Application:
         if slots:
             default_id = self.settings.default_provider or ""
             self._provider_manager = ProviderManager(slots, default_id=default_id)
+            if self.plugin_manager is not None and plugin_factories:
+                self.plugin_manager.on_provider_activation = partial(
+                    self._refresh_plugin_providers, plugin_factories
+                )
 
             from nahida_bot.agent.providers.router import ModelRouter
 
@@ -644,6 +662,44 @@ class Application:
                 msg="Provider not configured — agent loop disabled. "
                 "Run `nahida-bot auth login <provider>` and configure models.",
             )
+
+    def _refresh_plugin_providers(
+        self, by_owner: dict[str, dict[str, Callable[[], ChatProvider]]], owner: str
+    ) -> None:
+        """Prepare all configured replacements before changing any live reference."""
+        from nahida_bot.agent.context import ContextBuilder
+        from nahida_bot.plugins.catalog_routes import ProviderProxy
+
+        manager = self._provider_manager
+        factories = by_owner.get(owner)
+        if manager is None or not factories:
+            return
+        changes = []
+        for pid, factory in factories.items():
+            slot = manager.get(pid)
+            if slot is None:
+                continue
+            new = factory()
+            if not isinstance(new, ProviderProxy) or new.plugin_owner != owner:
+                raise RuntimeError("Configured provider owner changed")
+            quota = self.settings.providers[pid].quota
+            new.set_quota_config(quota.model_dump() if quota is not None else None)
+            new.usage_recorder = self._usage_ledger
+            builder = ContextBuilder(budget=slot.context_builder.budget, provider=new)
+            changes.append((pid, slot.provider, new, builder))
+
+        for pid, old, new, builder in changes:
+            manager.rebind(pid, new, builder)
+            self._providers_to_close = [
+                new if provider is old else provider
+                for provider in self._providers_to_close
+            ]
+            if self.agent_loop is not None and self.agent_loop.provider is old:
+                self.agent_loop.provider = new
+                self.agent_loop.context_builder = builder
+            embedding = self._memory_embedding_provider
+            if embedding is not None and embedding.provider_id == pid:
+                embedding.rebind(new)
 
     async def _init_speech(self) -> None:
         """Create shared SpeechService + ArtifactStore from webapi.speech config.

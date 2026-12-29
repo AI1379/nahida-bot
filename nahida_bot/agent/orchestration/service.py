@@ -511,10 +511,12 @@ class AgentOrchestrator:
                     return None
                 run.status = AgentRunStatus.RUNNING
                 run.started_at = utc_now()
-                await self._task_store.update_status(
-                    run.task_id or "", AgentRunStatus.RUNNING
-                )
                 try:
+                    # A failed start write must settle the graph and queued row
+                    # before the only driver leaves the registry.
+                    await self._task_store.update_status(
+                        run.task_id or "", AgentRunStatus.RUNNING
+                    )
                     await self._prepare_child_session(run, payload, spec)
                     # TODO(subagent-observability): Route executor stream events into
                     # the task event stream so WebUI/API callers can inspect live

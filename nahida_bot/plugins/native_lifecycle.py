@@ -27,6 +27,28 @@ from nahida_bot.plugins.plugin_reload import (
 logger = structlog.get_logger(__name__)
 
 
+async def _finish_retirement[T](work: Coroutine[Any, Any, T], owner: str) -> T:
+    """Do not lose ownership of an in-progress teardown on a second cancel."""
+    task = asyncio.create_task(work, name=f"retire:{owner}")
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            interrupted = True
+    result = task.result()
+    if interrupted:
+        raise asyncio.CancelledError
+    return result
+
+
+def _failed(record: PluginRecord, stage: str, exc: BaseException) -> None:
+    record.state = PluginState.ERROR
+    record.error_message = f"{type(exc).__name__}: plugin {stage} failed"
+    if record.restart_required:
+        record.error_message += ". Plugin did not drain, restart required"
+
+
 class NativeLifecycle:
     def __init__(
         self, manager: PluginManager, catalog: NativeCatalog, drain_seconds: float
@@ -35,17 +57,29 @@ class NativeLifecycle:
         self.catalog = catalog
         self.drain_seconds = drain_seconds
         self._busy: dict[str, asyncio.Task[Any]] = {}
+        self._activating: set[str] = set()
         self._closing = False
         self._leases: dict[str, Any] = {}
         self._modules: dict[str, ModuleType] = {}
 
     async def change(self, owner: str, method: str, *, reload: bool = False) -> None:
         record = self.manager._require_record(owner)
-        if record.restart_required:
+        stopping = method in ("unload", "disable")
+        if record.restart_required and not stopping:
             raise PluginStateError("Plugin requires a host restart")
         if owner in self._busy:
+            # A stuck candidate may still be rolling back when shutdown has
+            # fenced the live generation. Claim its lease at most once.
+            if self._closing and stopping and record.restart_required:
+                if owner in self._leases:
+                    # A loaded instance may already be inside on_enable.
+                    active = (
+                        record.state == PluginState.ENABLED or owner in self._activating
+                    )
+                    await self._stop(record, active)
+                return
             raise PluginStateError("Plugin transition already in progress")
-        if self._closing and method not in ("unload", "disable"):
+        if self._closing and not stopping:
             raise PluginStateError("Plugin manager shutting down")
         task = asyncio.current_task()
         assert task is not None
@@ -59,6 +93,10 @@ class NativeLifecycle:
                 self.manager._require_state(record, PluginState.ENABLED)
                 await self._stop(record, True)
             elif method == "unload":
+                if record.restart_required and owner not in self._leases:
+                    # Teardown already ran. Preserve the diagnostic status
+                    # without re-entering a failed or unresponsive hook.
+                    return
                 self.manager._require_state(
                     record, PluginState.ERROR, PluginState.LOADED
                 )
@@ -70,6 +108,7 @@ class NativeLifecycle:
             else:
                 raise PluginStateError("Invalid plugin transition")
         finally:
+            self._activating.discard(owner)
             self._busy.pop(owner, None)
 
     def fence(self) -> None:
@@ -96,8 +135,11 @@ class NativeLifecycle:
             if record is not None and isinstance(record.api_bridge, NativeBotAPI):
                 record.api_bridge._retire()
                 record.restart_required = True
+                record.error_message = "Plugin shutdown did not drain, restart required"
 
     async def _load(self, record: PluginRecord, reload: bool) -> None:
+        if self._closing:
+            raise PluginStateError("Plugin manager shutting down")
         manager = self.manager
         manager._require_state(
             record, PluginState.FOUND, PluginState.DISABLED, PluginState.UNLOADED
@@ -138,8 +180,7 @@ class NativeLifecycle:
         except BaseException as exc:
             if owner in self._leases:
                 await self._cleanup(record, hooks=(), loaded=loaded)
-            record.state = PluginState.ERROR
-            record.error_message = f"{type(exc).__name__}: plugin preparation failed"
+            _failed(record, "preparation", exc)
             if isinstance(
                 exc,
                 (
@@ -157,17 +198,25 @@ class NativeLifecycle:
 
     async def _enable(self, record: PluginRecord, reload: bool) -> None:
         owner = record.manifest.id
+        if record.state == PluginState.ERROR:
+            await self._stop(record, False)
         if record.state != PluginState.LOADED:
             await self._load(record, reload)
         stage = "on_load"
         try:
+            if self._closing:
+                raise PluginStateError("Plugin manager shutting down")
             api = record.api_bridge
             if isinstance(api, NativeBotAPI):
+                self._activating.add(owner)
                 await self._hook(record, stage, 60)
                 stage = "on_enable"
                 await self._hook(record, stage, 60)
                 stage = "publish"
                 api._commit(record.instance)
+                # Rebuild configured slots before yielding to a consumer.
+                if self.manager.on_provider_activation is not None:
+                    self.manager.on_provider_activation(owner)
             else:
                 if record.manifest.runtimes.gateway is not None:
                     raise PluginStateError("Missing native plugin binding")
@@ -189,8 +238,7 @@ class NativeLifecycle:
         except BaseException as exc:
             instance = record.instance
             await self._cleanup(record, hooks=("on_disable", "on_unload"))
-            record.state = PluginState.ERROR
-            record.error_message = f"{type(exc).__name__}: plugin {stage} failed"
+            _failed(record, stage, exc)
             if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
                 raise
             logger.exception(
@@ -233,81 +281,93 @@ class NativeLifecycle:
                 task.add_done_callback(
                     lambda t: None if t.cancelled() else t.exception()
                 )
-                _, pending = await asyncio.wait({task}, timeout=self.drain_seconds)
-                if pending:
-                    record.restart_required = True
+                try:
+                    await asyncio.wait({task}, timeout=self.drain_seconds)
+                finally:
+                    if not task.done():
+                        record.restart_required = True
             raise
+
+    async def _drain_resources(
+        self,
+        record: PluginRecord,
+        hooks: tuple[str, ...],
+        *,
+        owns_tasks: bool,
+    ) -> bool:
+        """Try every cleanup step, even when an earlier consumer failed."""
+        owner = record.manifest.id
+        api = record.api_bridge
+        clean = True
+        if isinstance(api, NativeBotAPI):
+            clean = await api._calls.drain(self.drain_seconds)
+        tasks = self.manager._task_manager
+        if owns_tasks and tasks is not None:
+            if not await tasks.drain_plugin(owner, self.drain_seconds):
+                clean = False
+        if isinstance(api, NativeBotAPI):
+            try:
+                await self._bounded(
+                    record,
+                    "close_providers",
+                    api._routes.close_providers,
+                    self.drain_seconds,
+                )
+            except (asyncio.CancelledError, Exception):
+                clean = False
+                logger.exception(
+                    "plugin_manager.provider_cleanup_failed", plugin_id=owner
+                )
+        for hook in hooks:
+            try:
+                await self._hook(record, hook, self.drain_seconds)
+            except (asyncio.CancelledError, Exception):
+                clean = False
+                logger.exception(
+                    "plugin_manager.cleanup_failed", plugin_id=owner, hook=hook
+                )
+        if not clean:
+            record.restart_required = True
+        return clean
 
     async def _cleanup(
         self, record: PluginRecord, *, hooks: tuple[str, ...], loaded: bool = True
-    ) -> None:
+    ) -> bool:
         owner = record.manifest.id
-        api = record.api_bridge
+        lease = self._leases.pop(owner, None)
+        if lease is None:
+            # Activation failure already ran hooks. Never run them twice
+            # during the shutdown pass over records in ERROR.
+            return True
         if record.state == PluginState.ENABLED:
             record.state = PluginState.DISABLED
-        lease = self._leases.pop(owner, None)
-        if lease is not None:
-            self.catalog.core.revoke(lease)
-        if isinstance(api, NativeBotAPI):
-            api._retire()
+        self.catalog.core.revoke(lease)
+        if isinstance(record.api_bridge, NativeBotAPI):
+            record.api_bridge._retire()
 
-        async def finish() -> None:
-            manager = self.manager
-            if isinstance(api, NativeBotAPI):
-                if not await api._calls.drain(self.drain_seconds):
-                    record.restart_required = True
-            if manager._task_manager is not None:
-                if not await manager._task_manager.drain_plugin(
-                    owner, self.drain_seconds
-                ):
-                    record.restart_required = True
-            if isinstance(api, NativeBotAPI):
-                try:
-                    await self._bounded(
-                        record,
-                        "close_providers",
-                        api._routes.close_providers,
-                        self.drain_seconds,
-                    )
-                except (asyncio.CancelledError, Exception):
-                    record.restart_required = True
-                    logger.exception(
-                        "plugin_manager.provider_cleanup_failed", plugin_id=owner
-                    )
-            for hook in hooks:
-                try:
-                    await self._hook(record, hook, self.drain_seconds)
-                except (asyncio.CancelledError, Exception):
-                    logger.exception(
-                        "plugin_manager.cleanup_failed", plugin_id=owner, hook=hook
-                    )
-                    record.restart_required = True
-            if record.restart_required:
+        async def finish() -> bool:
+            # A failed candidate may have quarantined the owner. The live
+            # instance can still drain and release all of its own resources.
+            if not await self._drain_resources(record, hooks, owns_tasks=True):
                 record.error_message = "Plugin did not drain; restart required"
                 record.state = PluginState.ERROR
-                return
+                return False
             if loaded and record.manifest.runtimes.gateway:
                 discard_module(self._modules.pop(owner, None))
-                manager._loader.unload(record.manifest)
+                self.manager._loader.unload(record.manifest)
             record.instance = None
             record.api_bridge = None
+            return True
 
-        task = asyncio.create_task(finish(), name=f"retire:{owner}")
-        interrupted = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                interrupted = True
-        task.result()
-        if interrupted:
-            record.state = PluginState.ERROR
-            raise asyncio.CancelledError
+        try:
+            return await _finish_retirement(finish(), owner)
+        except asyncio.CancelledError as exc:
+            _failed(record, "cleanup", exc)
+            raise
 
     async def _stop(self, record: PluginRecord, active: bool) -> None:
         hooks = ("on_disable", "on_unload") if active else ("on_unload",)
-        await self._cleanup(record, hooks=hooks)
-        if record.restart_required:
+        if not await self._cleanup(record, hooks=hooks):
             raise PluginStateError(record.error_message)
         record.state = PluginState.DISABLED if active else PluginState.UNLOADED
         await self.manager._publish_plugin_event(
@@ -365,7 +425,9 @@ class NativeLifecycle:
         module = None
         api = None
         try:
-            module, cls = load_replacement(source, manifest.entrypoint)
+            module, cls = load_replacement(
+                source, manifest.entrypoint, record.plugin_dir
+            )
             api = NativeBotAPI(
                 self.manager._create_api(candidate),
                 PluginCalls(self.catalog, lease),
@@ -391,27 +453,30 @@ class NativeLifecycle:
             self.catalog.core.revoke(lease)
             if api:
                 api._retire()
-                if not await api._calls.drain(self.drain_seconds):
-                    candidate.restart_required = True
-            # Candidate tasks only become owned after the previous owner
-            # drained. Never cancel a healthy old timer on failed preparation.
-            tasks = self.manager._task_manager
-            if (
-                activating
-                and tasks is not None
-                and not await tasks.drain_plugin(owner, self.drain_seconds)
-            ):
-                candidate.restart_required = True
-            for name in ("on_disable", "on_unload"):
+            retired = record.state != PluginState.ENABLED
+
+            async def rollback() -> None:
                 try:
-                    await self._hook(candidate, name, self.drain_seconds)
-                except (asyncio.CancelledError, Exception):
-                    candidate.restart_required = True
-            if candidate.restart_required:
-                record.restart_required = True
-            if record.state == PluginState.DISABLED:
-                self.manager._loader.unload(manifest)
-            discard_module(module)
+                    # Candidate tasks only transfer to the owner during commit.
+                    # A failed preparation must never cancel a live old timer.
+                    await self._drain_resources(
+                        candidate, ("on_disable", "on_unload"), owns_tasks=activating
+                    )
+                finally:
+                    if activating:
+                        self.manager._loader.unload(manifest)
+                    discard_module(module)
+                    if candidate.restart_required:
+                        record.restart_required = True
+                        record.error_message = (
+                            "Replacement did not drain; restart required"
+                        )
+
+            try:
+                await _finish_retirement(rollback(), owner)
+            finally:
+                if retired:
+                    _failed(record, "replacement", exc)
             if isinstance(
                 exc,
                 (

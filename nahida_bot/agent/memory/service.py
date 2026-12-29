@@ -393,6 +393,7 @@ class MemoryService:
         ctx: "SessionContext | None" = None,
         session_id: str = "",
         metadata: dict[str, Any] | None = None,
+        guard: Callable[[], None] | None = None,
     ) -> str:
         values = dict(metadata or {})
         evidence_ids = values.pop("evidence_turn_ids", None)
@@ -445,13 +446,21 @@ class MemoryService:
         from nahida_bot.agent.memory.models import MemoryChanges
 
         changes = MemoryChanges(additions=[item])
-        await self.apply_changes(changes)
+        await self.apply_changes(changes, guard=guard)
         return changes.additions[0].item_id
 
-    async def apply_changes(self, changes: MemoryChanges) -> int:
+    async def apply_changes(
+        self, changes: MemoryChanges, *, guard: Callable[[], None] | None = None
+    ) -> int:
         """Use an atomic backend when available, retaining external-store support."""
         if changes.archives:
             raise ValueError("Archiving durable memory requires an operator action")
+        if guard is not None:
+            guard()
+            from nahida_bot.agent.memory.sqlite import SQLiteMemoryStore
+
+            if isinstance(self._store, SQLiteMemoryStore):
+                return await self._store.apply_memory_changes(changes, guard=guard)
         apply = getattr(self._store, "apply_memory_changes", None)
         if callable(apply):
             return await cast(Any, apply)(changes)
@@ -508,6 +517,7 @@ class MemoryService:
         session_id: str = "",
         key: str = "",
         metadata: dict[str, Any] | None = None,
+        guard: Callable[[], None] | None = None,
     ) -> str | None:
         """Replace a visible item, preserving provenance.
 
@@ -611,9 +621,9 @@ class MemoryService:
             replacement = replace(replacement, metadata=linked)
         changes = MemoryChanges(additions=[replacement])
         if callable(getattr(self._store, "apply_memory_changes", None)):
-            applied = await self.apply_changes(changes)
+            applied = await self.apply_changes(changes, guard=guard)
             return replacement.item_id if applied >= 0 else None
-        await self.apply_changes(changes)
+        await self.apply_changes(changes, guard=guard)
         return changes.additions[0].item_id
 
     async def _accessible_item(

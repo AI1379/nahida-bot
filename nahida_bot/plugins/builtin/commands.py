@@ -424,7 +424,7 @@ class BuiltinCommandsPlugin(Plugin):
             code = result.termination_reason
             if code == "completed":
                 code = "indeterminate"
-            raise ExecCommandError(code, output)
+            raise ExecCommandError(code, output, result=result)
         return output
 
     @staticmethod

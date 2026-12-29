@@ -191,7 +191,9 @@ async def test_background_owner_requires_consent_and_an_approved_operation(host)
         await call(brief.api)
 
 
-async def test_scheduled_delivery_is_bound_to_the_pending_notification(host):
+async def test_scheduled_delivery_is_bound_to_the_pending_notification(
+    host, monkeypatch
+):
     brief, router = await _personal(host)
     deliveries = []
 
@@ -214,6 +216,13 @@ async def test_scheduled_delivery_is_bound_to_the_pending_notification(host):
     host.service_registry.register(ServiceEntry("host.desktop", "v1", desktop))
     await _configure(host, True)
     now = (datetime.now(UTC) + timedelta(days=1)).replace(hour=0, minute=5)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("nahida_bot.plugins.scheduled_services.datetime", Clock)
     await brief.run_due(ALICE, BriefPreferences(enabled=True), now)
     (record,) = (await router.api.plugin_data_list("notification:")).values()
     assert record["owner"] == ALICE
@@ -260,3 +269,40 @@ async def test_service_transaction_rolls_back_when_ancestor_is_withdrawn(
     assert not db.db.in_transaction
     assert await worker.api.plugin_data_get("result") is None
     assert host.catalog_status["calls"] == 0
+
+
+@pytest.mark.parametrize(
+    "date", ["2026-10-29", "2026-10-31", "not-a-date", None, "", {}]
+)
+async def test_scheduled_today_rejects_other_dates_before_query(
+    host, monkeypatch, date
+):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            # UTC is still the previous day in this scenario.
+            return datetime(2026, 10, 29, 16, 15, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr("nahida_bot.plugins.scheduled_services.datetime", Clock)
+    brief, _ = await _personal(host)
+    await _configure(host, True)
+    invoked = []
+
+    async def call(*args, **kwargs):
+        invoked.append(args[2])
+        return {"items": []}
+
+    monkeypatch.setattr(host.service_registry, "call", call)
+
+    async def today(args):
+        return await brief.api.call_plugin_service(
+            "todo:tasks.v1", "today", args, actor_account_key=ALICE
+        )
+
+    with pytest.raises(PermissionError):
+        await today({"date": date})
+    assert not invoked
+    assert await today({"date": "2026-10-30"}) == {"items": []}
+    original = {}
+    assert await today(original) == {"items": []} and not original
+    assert invoked == [{"date": "2026-10-30"}] * 2

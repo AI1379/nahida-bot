@@ -20,6 +20,32 @@ fn active_echo() -> (Catalog, Lease) {
 }
 
 #[test]
+fn preflight_preserves_active_generation_and_checks_alias_capacity() {
+    let (mut c, old) = active_echo();
+    let pending = prepare(&mut c, old.owner());
+    let call = c.open_call(&old, 1, "", 0).unwrap();
+    let before = c.snapshot();
+    let names = (0..129)
+        .map(|i| row("command", &format!("a{i}"), 2))
+        .collect();
+    assert_eq!(
+        c.validate_replacement(&pending, names),
+        Err(Error::Capacity)
+    );
+    let next = vec![row("command", "echo", 2)];
+    assert_eq!(c.validate_replacement(&pending, next.clone()), Ok(()));
+    assert_eq!(c.snapshot(), before);
+    assert_eq!(c.check_call(&call), Ok(()));
+    assert!(c.revoke(&old));
+    assert_eq!(
+        c.publish(&pending, c.version(), next.clone()),
+        Err(Error::Draining)
+    );
+    assert!(c.close_call(&call));
+    assert!(c.publish(&pending, c.version(), next).is_ok());
+}
+
+#[test]
 fn prepare_is_private_bound_and_abortable() {
     let mut c = Catalog::default();
     let a = prepare(&mut c, "echo-plugin");
