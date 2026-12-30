@@ -611,9 +611,9 @@
               limit: pageSize,
             });
             if (token !== generation) return;
-            if (offset && !result.memes.length && result.matched) {
+            if (offset && !result.memes.length) {
               offset = 0;
-              return load();
+              if (result.matched) return load();
             }
             matched = result.matched;
             const totalPages = Math.max(1, Math.ceil(matched / pageSize));

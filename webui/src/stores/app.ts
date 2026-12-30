@@ -7,9 +7,13 @@ export type ResolvedTheme = "light" | "dark";
 const THEME_STORAGE_KEY = "nahida-webui:theme";
 
 function readStoredTheme(): ThemePreference {
-  if (typeof localStorage === "undefined") return "system";
-  const raw = localStorage.getItem(THEME_STORAGE_KEY);
-  return raw === "light" || raw === "dark" || raw === "system" ? raw : "system";
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return raw === "light" || raw === "dark" ? raw : "system";
+  } catch {
+    // Storage can be disabled even when window is available.
+    return "system";
+  }
 }
 
 function systemPrefersDark(): boolean {
@@ -58,11 +62,13 @@ export const useAppStore = defineStore("app", () => {
 
   function setTheme(next: ThemePreference) {
     themePreference.value = next;
-    if (typeof localStorage !== "undefined") {
-      if (next === "system") localStorage.removeItem(THEME_STORAGE_KEY);
-      else localStorage.setItem(THEME_STORAGE_KEY, next);
-    }
     applyThemeToDocument();
+    try {
+      if (next === "system") window.localStorage.removeItem(THEME_STORAGE_KEY);
+      else window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // Keep the active theme usable for this tab without persistence.
+    }
   }
 
   function cycleTheme() {

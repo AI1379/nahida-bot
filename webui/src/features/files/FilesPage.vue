@@ -538,36 +538,36 @@ function saveFile() {
 
       <div class="files-layout">
         <div class="file-list">
-          <div
+          <button
             v-if="currentPath !== '.'"
-            class="file-item dir-item"
-            role="button"
-            tabindex="0"
+            type="button"
+            class="file-item file-open"
+            aria-label="Parent directory"
             @click="navigateUp"
-            @keydown.enter.prevent="navigateUp"
-            @keydown.space.prevent="navigateUp"
           >
             <span class="file-icon"><Folder :size="16" /></span>
             <span class="file-name">..</span>
-          </div>
+          </button>
           <div
             v-for="entry in fileList?.entries"
             :key="entry.path"
             class="file-item"
             :class="{ selected: selectedFile === entryFullPath(entry) }"
-            role="button"
-            tabindex="0"
-            @click="entry.is_dir ? enterDir(entry.name) : selectFile(entry.name)"
-            @keydown.enter.prevent="entry.is_dir ? enterDir(entry.name) : selectFile(entry.name)"
-            @keydown.space.prevent="entry.is_dir ? enterDir(entry.name) : selectFile(entry.name)"
           >
-            <span class="file-icon">
-              <Folder v-if="entry.is_dir" :size="16" />
-              <ImageIcon v-else-if="isImageFile(entry.name)" :size="16" />
-              <FileText v-else :size="16" />
-            </span>
-            <span class="file-name">{{ entry.name }}</span>
-            <span v-if="!entry.is_dir" class="file-size">{{ formatBytes(entry.size) }}</span>
+            <button
+              type="button"
+              class="file-open"
+              :aria-label="entry.name"
+              @click="entry.is_dir ? enterDir(entry.name) : selectFile(entry.name)"
+            >
+              <span class="file-icon">
+                <Folder v-if="entry.is_dir" :size="16" />
+                <ImageIcon v-else-if="isImageFile(entry.name)" :size="16" />
+                <FileText v-else :size="16" />
+              </span>
+              <span class="file-name">{{ entry.name }}</span>
+              <span v-if="!entry.is_dir" class="file-size">{{ formatBytes(entry.size) }}</span>
+            </button>
             <div v-if="!entry.is_dir" class="file-actions">
               <button
                 type="button"
@@ -803,13 +803,28 @@ function saveFile() {
   max-height: calc(100vh - 200px);
 }
 
+.file-open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  width: 100%;
+  text-align: left;
+  background: none;
+  padding: 0.5rem 0.75rem;
+  cursor: pointer;
+}
+
+.file-open:focus-visible {
+  outline: 2px solid var(--color-ring);
+  outline-offset: -2px;
+}
+
 .file-item {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.5rem 0.75rem;
   font-size: 0.8125rem;
-  cursor: pointer;
   border-bottom: 1px solid var(--color-border);
   transition: background 0.15s;
 }
@@ -851,6 +866,7 @@ function saveFile() {
 }
 
 .file-actions {
+  padding-right: 0.5rem;
   display: none;
   gap: 0.125rem;
   flex-shrink: 0;

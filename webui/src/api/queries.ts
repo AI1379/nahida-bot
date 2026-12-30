@@ -388,13 +388,14 @@ export function useConfigPatchSave() {
 
   return useMutation<ConfigSaveResponse, Error, ConfigPatchRequest>({
     mutationFn: (body) => api.patch<ConfigSaveResponse>("/config/current", body),
-    onSuccess(data) {
+    async onSuccess(data) {
       qc.invalidateQueries({ queryKey: ["config", "current"] });
-      qc.invalidateQueries({ queryKey: ["config", "document"] });
       if (data.restart_required) {
         app.setRestartRequired(data.backup_path);
       }
       toast.add("Configuration saved." + (data.backup_path ? ` Backup: ${data.backup_path}` : ""), "success");
+      // Keep the form pending until the saved revision has been read back.
+      await qc.invalidateQueries({ queryKey: ["config", "document"] });
     },
     onError(err) {
       const apiErr = toApiError(err);

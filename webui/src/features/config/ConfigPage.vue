@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, toRaw, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   useConfigDocument,
   useConfigPatchSave,
@@ -12,6 +12,7 @@ import Button from "@/components/ui/Button.vue";
 import Spinner from "@/components/ui/Spinner.vue";
 import Tabs from "@/components/ui/Tabs.vue";
 import Textarea from "@/components/ui/Textarea.vue";
+import { normalizeProviderTags } from "./providerTags";
 import { schemaEntriesToFields } from "@/features/plugins/jsonSchemaForm";
 import type { SchemaField } from "@/features/plugins/jsonSchemaForm";
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
@@ -551,16 +552,10 @@ const validationVariant = computed<BadgeVariant>(() => {
   return "success";
 });
 
-const hasChanges = computed(() => !sameValue(draft.value, original.value));
+const draftEdited = computed(() => !sameValue(draft.value, original.value));
 const changeCount = computed(() => buildChanges().length);
-
-watch(
-  () => configDoc.value,
-  (doc) => {
-    if (!doc) return;
-    resetDraftFromDocument();
-  },
-  { immediate: true },
+const externalChange = computed(() =>
+  !!baseChecksum.value && !saveMutation.isPending.value && configDoc.value?.checksum !== baseChecksum.value,
 );
 
 let validateTimer: number | undefined;
@@ -569,6 +564,9 @@ watch(
   draft,
   () => {
     if (!configDoc.value) return;
+    // Invalidate older responses immediately, including during the debounce.
+    validateRequestId += 1;
+    validating.value = true;
     if (validateTimer !== undefined) window.clearTimeout(validateTimer);
     validateTimer = window.setTimeout(() => {
       validateTimer = undefined;
@@ -578,7 +576,23 @@ watch(
   { deep: true },
 );
 
+watch(
+  configDoc,
+  (doc) => {
+    if (!doc || saveMutation.isPending.value) return;
+    // SSE and 409 responses can refresh the document while a user edits it.
+    // Never apply a precomputed patch against a different revision.
+    if (draftEdited.value) {
+      if (externalChange.value) showSaveDialog.value = false;
+      return;
+    }
+    resetDraftFromDocument();
+  },
+  { immediate: true },
+);
+
 onBeforeUnmount(() => {
+  validateRequestId += 1;
   if (validateTimer !== undefined) {
     window.clearTimeout(validateTimer);
     validateTimer = undefined;
@@ -590,7 +604,7 @@ function isRecord(value: unknown): value is ConfigMap {
 }
 
 function cloneConfig(value: ConfigMap): ConfigMap {
-  return JSON.parse(JSON.stringify(toRaw(value))) as ConfigMap;
+  return JSON.parse(JSON.stringify(value)) as ConfigMap;
 }
 
 function sameValue(a: unknown, b: unknown) {
@@ -603,7 +617,6 @@ function resetDraftFromDocument() {
   draft.value = cloneConfig(configDoc.value.redacted_data);
   baseChecksum.value = configDoc.value.checksum;
   validation.value = null;
-  validateDraft();
 }
 
 function getAtPath(root: ConfigMap, path: string): unknown {
@@ -817,8 +830,6 @@ function updateProviderModelObject(
   const model: ConfigMap = isRecord(current)
     ? { ...current }
     : { name: String(current ?? "") };
-  if (!Array.isArray(model.tags)) model.tags = [];
-  if (!isRecord(model.capabilities)) model.capabilities = {};
   updater(model);
   models[index] = model;
   updateProviderModelsArray(providerId, models);
@@ -841,18 +852,7 @@ function updateProviderModelTag(
 
 function sanitizeDraftForSubmit(value: ConfigMap): ConfigMap {
   const cloned = cloneConfig(value);
-  if (isRecord(cloned.providers)) {
-    for (const provider of Object.values(cloned.providers)) {
-      if (!isRecord(provider) || !Array.isArray(provider.models)) continue;
-      for (const model of provider.models) {
-        if (isRecord(model) && Array.isArray(model.tags)) {
-          model.tags = model.tags
-            .map((tag) => String(tag).trim())
-            .filter((tag) => tag !== "");
-        }
-      }
-    }
-  }
+  normalizeProviderTags(cloned.providers, original.value.providers);
   return cloned;
 }
 
@@ -1117,6 +1117,7 @@ async function validateDraft() {
 }
 
 function requestSave() {
+  if (externalChange.value || saveMutation.isPending.value) return;
   pendingChanges.value = buildChanges();
   if (!pendingChanges.value.length) return;
   showSaveDialog.value = true;
@@ -1124,6 +1125,8 @@ function requestSave() {
 
 function confirmSave() {
   showSaveDialog.value = false;
+  if (externalChange.value || saveMutation.isPending.value) return;
+  const submitted = sanitizeDraftForSubmit(draft.value);
   saveMutation.mutate(
     {
       expected_checksum: baseChecksum.value,
@@ -1131,8 +1134,13 @@ function confirmSave() {
     },
     {
       onSuccess: (data) => {
-        original.value = cloneConfig(draft.value);
-        baseChecksum.value = data.checksum;
+        if (configDoc.value?.checksum === data.checksum) {
+          resetDraftFromDocument();
+        } else {
+          original.value = submitted;
+          draft.value = cloneConfig(submitted);
+          baseChecksum.value = data.checksum;
+        }
         validation.value = {
           errors: data.validation.errors,
           warnings: data.validation.warnings,
@@ -1164,25 +1172,32 @@ function confirmSave() {
           </div>
         </div>
         <div class="config-actions">
-          <Badge v-if="hasChanges" variant="warning">{{ changeCount }} changes</Badge>
-          <Badge v-else variant="secondary">Saved</Badge>
+          <Badge v-if="changeCount" variant="warning">
+            {{ changeCount }} {{ changeCount === 1 ? "change" : "changes" }}
+          </Badge>
+          <Badge v-else-if="!externalChange" variant="secondary">Saved</Badge>
           <Badge :variant="validationVariant">
             <Spinner v-if="validating" size="sm" />
             <span v-else>{{ validation?.ok ? "Valid" : "Needs attention" }}</span>
           </Badge>
-          <Button variant="outline" :disabled="!hasChanges || saveMutation.isPending.value" @click="resetDraftFromDocument">
+          <Button variant="outline" :disabled="(!draftEdited && !externalChange) || saveMutation.isPending.value" @click="resetDraftFromDocument">
             Discard
           </Button>
-          <Button :disabled="!hasChanges || saveMutation.isPending.value" @click="requestSave">
+          <Button :disabled="!changeCount || externalChange || saveMutation.isPending.value" @click="requestSave">
             <Spinner v-if="saveMutation.isPending.value" size="sm" />
             Save
           </Button>
         </div>
       </div>
 
+      <Alert v-if="externalChange" variant="warning">
+        Configuration changed elsewhere. Your draft is preserved. Copy any edits you want to keep,
+        then choose Discard to load the latest version before saving.
+      </Alert>
+
       <Tabs :tabs="modeTabs" v-model="mode" />
 
-      <div v-if="mode === 'form'" class="config-workspace">
+      <div v-if="mode === 'form'" class="config-workspace" :inert="saveMutation.isPending.value">
         <aside class="section-nav">
           <button
             v-for="section in sections"

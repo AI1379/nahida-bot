@@ -11,6 +11,7 @@ import {
   DialogClose,
 } from "reka-ui";
 import { useLogs } from "@/api/queries";
+import { mergeLogEntries } from "./logSnapshot";
 import { setLogEntryHandler } from "@/api/events";
 import { formatTime, formatDateTime } from "@/lib/utils";
 import type { LogEntry } from "@/api/schemas";
@@ -37,10 +38,6 @@ const params = computed(() => ({
   logger: loggerFilter.value,
   search: searchFilter.value,
 }));
-
-function entrySignature(entry: LogEntry): string {
-  return `${entry.timestamp}|${entry.level}|${entry.logger}|${entry.event}|${JSON.stringify(entry.fields)}`;
-}
 
 function matchesCurrentFilters(entry: LogEntry): boolean {
   if (levelFilter.value !== "ALL") {
@@ -79,28 +76,14 @@ onUnmounted(() => {
 });
 
 // Polling fetch (used as initial load and fallback when SSE disconnected)
-const { data, dataUpdatedAt, isLoading } = useLogs(params, paused);
+const { data, isLoading } = useLogs(params, paused);
 
-// Merged entries: polled data first, then filtered live SSE entries appended without duplicates
-const entries = computed(() => {
-  const base = data.value?.entries ?? [];
-  if (!liveEntries.value.length) return base;
-  const seen = new Set(base.map(entrySignature));
-  const extra: LogEntry[] = [];
-  for (const entry of liveEntries.value) {
-    if (!matchesCurrentFilters(entry)) continue;
-    const sig = entrySignature(entry);
-    if (seen.has(sig)) continue;
-    seen.add(sig);
-    extra.push(entry);
-  }
-  return [...base, ...extra];
-});
-
-// Clear live buffer whenever a polled snapshot arrives (even if length stays capped)
-watch(dataUpdatedAt, () => {
-  liveEntries.value = [];
-});
+// A poll may finish after the next event has already arrived.
+const entries = computed(() => mergeLogEntries(
+  data.value?.entries ?? [],
+  liveEntries.value.filter(matchesCurrentFilters),
+  MAX_LIVE,
+));
 
 function levelVariant(level: string) {
   switch (level) {
@@ -140,15 +123,15 @@ function formatFieldValue(v: unknown) {
 const scrollContainer = ref<HTMLElement | null>(null);
 
 watch(
-  () => entries.value.length,
+  () => entries.value.at(-1),
   async () => {
     if (paused.value) return;
-    await nextTick();
     const el = scrollContainer.value;
     if (!el) return;
     const nearBottom =
       el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     if (nearBottom) {
+      await nextTick();
       el.scrollTop = el.scrollHeight;
     }
   },
