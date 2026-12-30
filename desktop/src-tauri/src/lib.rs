@@ -5,6 +5,8 @@ mod motion_dataset;
 mod pet_displays;
 #[cfg(windows)]
 mod pet_mouse_hook;
+#[cfg(windows)]
+mod pet_window_style;
 mod remote_control;
 mod secure_storage;
 
@@ -16,48 +18,6 @@ use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 fn runtime_mode() -> &'static str {
     "mock"
 }
-
-/// Remove the latent caption styles from the pet window.
-///
-/// tao keeps `WS_CAPTION | WS_SYSMENU` on every window even with
-/// `decorations: false` (it hides the frame via WM_NCCALCSIZE instead of
-/// dropping the styles), and it re-applies them whenever a window flag
-/// changes (e.g. `setIgnoreCursorEvents`). When the pet window gets
-/// activated for chat input, `DefWindowProc(WM_NCACTIVATE)` then paints a
-/// legacy classic title bar from those styles. Stripping the styles leaves
-/// the legacy path with nothing to draw.
-#[cfg(windows)]
-fn strip_window_chrome(window: &tauri::WebviewWindow) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_SYSMENU,
-    };
-
-    let Ok(hwnd) = window.hwnd() else {
-        return;
-    };
-    let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
-
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let cleaned = style & !(WS_CAPTION | WS_SYSMENU);
-        if cleaned != style {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, cleaned as isize);
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn strip_window_chrome(_window: &tauri::WebviewWindow) {}
 
 /// Swallow every legacy non-client paint message on the pet window.
 ///
@@ -125,40 +85,6 @@ fn emit_pet_command(app: &tauri::AppHandle, command_type: &str) {
     );
 }
 
-/// Match tao's pair of click-through flags without triggering its
-/// latent caption style re-application, eliminating flicker during dynamic
-/// hover hit-testing.
-#[cfg(windows)]
-fn apply_pet_click_through(window: &tauri::WebviewWindow, ignore: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
-    };
-
-    let Ok(hwnd) = window.hwnd() else {
-        let _ = window.set_ignore_cursor_events(ignore);
-        return;
-    };
-    let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
-
-    unsafe {
-        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let flags = WS_EX_TRANSPARENT | WS_EX_LAYERED;
-        let next = if ignore {
-            current | flags
-        } else {
-            current & !flags
-        };
-        if next != current {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn apply_pet_click_through(window: &tauri::WebviewWindow, ignore: bool) {
-    let _ = window.set_ignore_cursor_events(ignore);
-}
-
 /// Clip the pet window to a local rectangle (window-relative physical pixels)
 /// so the tucked-away portion never bleeds into an adjacent monitor.
 #[cfg(windows)]
@@ -191,20 +117,29 @@ fn apply_pet_window_clip(window: &tauri::WebviewWindow, rect: Option<(i32, i32, 
 #[cfg(not(windows))]
 fn apply_pet_window_clip(_window: &tauri::WebviewWindow, _rect: Option<(i32, i32, i32, i32)>) {}
 
-/// Invoked by the frontend right after toggling click-through, because tao
-/// re-applies the caption styles on that change.
+/// Recheck the caption after a Tauri fallback or focus change.
 #[tauri::command]
-fn polish_pet_window(window: tauri::WebviewWindow) {
+fn polish_pet_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
     if window.label() == "pet" {
-        strip_window_chrome(&window);
+        pet_window_style::apply(&window, None)?;
     }
+    #[cfg(not(windows))]
+    let _ = window;
+    Ok(())
 }
 
 #[tauri::command]
-fn set_pet_click_through(window: tauri::WebviewWindow, ignore: bool) {
-    if window.label() == "pet" {
-        apply_pet_click_through(&window, ignore);
+fn set_pet_click_through(window: tauri::WebviewWindow, ignore: bool) -> Result<(), String> {
+    if window.label() != "pet" {
+        return Ok(());
     }
+    #[cfg(windows)]
+    return pet_window_style::apply(&window, Some(ignore));
+    #[cfg(not(windows))]
+    window
+        .set_ignore_cursor_events(ignore)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -291,7 +226,7 @@ pub fn run() {
             app.manage(motion_dataset);
             if let Some(pet) = app.get_webview_window("pet") {
                 suppress_nc_paint(&pet);
-                strip_window_chrome(&pet);
+                let _ = polish_pet_window(pet);
             }
             #[cfg(windows)]
             pet_mouse_hook::install(app);
@@ -341,7 +276,7 @@ pub fn run() {
             // chrome-free even if a style refresh slipped past the command.
             if window.label() == "pet" && matches!(event, WindowEvent::Focused(_)) {
                 if let Some(pet) = window.get_webview_window("pet") {
-                    strip_window_chrome(&pet);
+                    let _ = polish_pet_window(pet);
                 }
             }
             // Closing hides to the tray so the gateway node and pet runtime

@@ -140,6 +140,110 @@ describe("PetWindowController", () => {
     controller.dispose();
   });
 
+  async function interactivePet() {
+    const controller = new PetWindowController(() => [primary]);
+    controller.schedule({ ...createInitialPetRuntimeState(), status: "emerged" }, windowState);
+    await vi.waitFor(() => expect(windowMock.show).toHaveBeenCalled());
+    await controller.setDynamicClickThrough(false);
+    vi.mocked(invoke).mockClear();
+    return controller;
+  }
+
+  function hoverWrites() {
+    return vi.mocked(invoke).mock.calls
+      .filter(([command]) => command === "set_pet_click_through")
+      .map(([, args]) => (args as { ignore: boolean }).ignore);
+  }
+
+  it("discards stale hover samples through the last same-screen snap", async () => {
+    const controller = await interactivePet();
+    let finish!: () => void;
+    windowMock.setPosition.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      finish = resolve;
+    }));
+    controller.beginDrag({ x: 0.5, y: 0.5 });
+    controller.endDrag({ x: 900, y: 20 });
+    expect(controller.getLastMetrics()?.position).toEqual({ x: 1500, y: 460 });
+    await controller.setDynamicClickThrough(true);
+    const duringSnap = hoverWrites();
+    finish();
+    await vi.waitFor(() => expect(controller.getLastMetrics()?.position).toEqual({ x: 690, y: 0 }));
+    expect(duringSnap).toEqual([]);
+    expect(hoverWrites()).toEqual([]);
+    await controller.setDynamicClickThrough(true);
+    expect(hoverWrites()).toEqual([true]);
+    controller.dispose();
+  });
+
+  it("coalesces hover changes while a native style write is pending", async () => {
+    const controller = await interactivePet();
+    let finish!: () => void;
+    vi.mocked(invoke).mockImplementationOnce(() => new Promise<void>((resolve) => {
+      finish = resolve;
+    }));
+    const first = controller.setDynamicClickThrough(true);
+    void controller.setDynamicClickThrough(false);
+    void controller.setDynamicClickThrough(true);
+    finish();
+    await first;
+    expect(hoverWrites()).toEqual([true]);
+    controller.dispose();
+  });
+
+  it("keeps the latest different request and waits for the previous native write", async () => {
+    const controller = await interactivePet();
+    let finish!: () => void;
+    vi.mocked(invoke).mockImplementationOnce(() => new Promise<void>((resolve) => {
+      finish = resolve;
+    }));
+    const first = controller.setDynamicClickThrough(true);
+    void controller.setDynamicClickThrough(false);
+    const inFlight = hoverWrites();
+    finish();
+    await first;
+    expect(inFlight).toEqual([true]);
+    expect(hoverWrites()).toEqual([true, false]);
+    controller.dispose();
+  });
+
+  it("retains the actual hover mode through speech and a topmost refresh", async () => {
+    const controller = await interactivePet();
+    const speaking = { ...createInitialPetRuntimeState(), status: "speaking" as const };
+    controller.onOffset = vi.fn();
+    controller.schedule(speaking, windowState);
+    await vi.waitFor(() => expect(controller.onOffset).toHaveBeenCalled());
+    expect(hoverWrites()).toEqual([]);
+    controller.schedule(speaking, { ...windowState, alwaysOnTop: false });
+    await vi.waitFor(() => expect(windowMock.setAlwaysOnTop).toHaveBeenCalledWith(false));
+    expect(hoverWrites()).toEqual([false]);
+    controller.dispose();
+  });
+
+  it("polishes the window on the Tauri fallback and retries failed cleanup", async () => {
+    const controller = await interactivePet();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(invoke)
+      .mockRejectedValueOnce(new Error("native write failed"))
+      .mockRejectedValueOnce(new Error("cleanup failed"));
+    await controller.setDynamicClickThrough(true);
+    expect(windowMock.setIgnoreCursorEvents).toHaveBeenCalledWith(true);
+    expect(invoke).toHaveBeenCalledWith("polish_pet_window");
+    await controller.setDynamicClickThrough(true);
+    expect(hoverWrites()).toEqual([true, true]);
+    controller.dispose();
+  });
+
+  it("retries the same input mode after both native paths fail", async () => {
+    const controller = await interactivePet();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("command failed"));
+    windowMock.setIgnoreCursorEvents.mockRejectedValueOnce(new Error("style failed"));
+    await controller.setDynamicClickThrough(true);
+    await controller.setDynamicClickThrough(true);
+    expect(hoverWrites()).toEqual([true, true]);
+    controller.dispose();
+  });
+
   it("keeps the native frame on the owner while tucking the content at a seam", async () => {
     const controller = new PetWindowController(() => [primary, second]);
     const hidden = createInitialPetRuntimeState();
