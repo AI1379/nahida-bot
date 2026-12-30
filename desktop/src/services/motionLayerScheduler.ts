@@ -54,6 +54,24 @@ export class MotionLayerScheduler {
     this.layers.clear();
   }
 
+  hasLayer(source: MotionLayerSource): boolean {
+    return this.layers.has(source);
+  }
+
+  /**
+   * Clears transient speech/debug/safety layers when settling to idle while
+   * allowing an in-flight emerge/retreat state transition to finish smoothly.
+   */
+  clearNonTransitionLayers(): void {
+    for (const source of [...this.layers.keys()]) {
+      if (source === "state-transition" || source === "idle") continue;
+      const timer = this.timers.get(source);
+      if (timer) clearTimeout(timer);
+      this.timers.delete(source);
+      this.layers.delete(source);
+    }
+  }
+
   private scheduleExpiry(layer: MotionLayer, elapsedMs: number): void {
     const previousTimer = this.timers.get(layer.source);
     if (previousTimer) clearTimeout(previousTimer);

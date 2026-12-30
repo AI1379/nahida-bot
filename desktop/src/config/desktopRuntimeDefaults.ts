@@ -5,13 +5,13 @@ export type Live2DRendererProfile = "pet" | "preview";
 export const live2dRuntimeDefaults = {
   fpsByMode: {
     suspended: 0,
-    idle: 15,
-    speaking: 30,
+    idle: 30,
+    speaking: 45,
     active: 60,
   } satisfies Record<RenderMode, number>,
   canvas: {
-    maxDevicePixelRatio: 1.5,
-    antialias: false,
+    maxDevicePixelRatio: 2,
+    antialias: true,
     powerPreference: "low-power" as const,
   },
   layout: {
@@ -22,13 +22,37 @@ export const live2dRuntimeDefaults = {
     positionYRatio: 0.58,
   },
   motion: {
-    boostTailMs: 180,
+    boostTailMs: 240,
+    /** Clamp single-frame delta so physics never explodes after sleep/resume. */
+    maxFrameDeltaMs: 50,
+    /** First tick after waking from suspended mode uses a calm 60fps step. */
+    resumeFrameDeltaMs: 16.67,
+  },
+  /** Gentle ambient breath peaks replacing pixi-live2d-display's ±15° sway. */
+  breath: {
+    angleXPeak: 3.2,
+    angleYPeak: 1.8,
+    angleZPeak: 2.2,
+    bodyAngleXPeak: 1.4,
+    breathPeak: 0.5,
+  },
+  gaze: {
+    /** Scale applied to Cubism FocusController so head turns stay soft (~±9°). */
+    focusScaleX: 0.3,
+    focusScaleY: 0.24,
+    deadzone: 0.06,
+    /** Attenuate gaze follow while explicit gestures are playing. */
+    gestureAttenuation: 0.35,
   },
   lipSync: {
     pulsePeriodMs: 150,
     minimumOpen: 0.12,
     openRange: 0.32,
     mouthFormScale: 0.25,
+    /** Smooth decay constant when audio energy drops to silence. */
+    releaseTauMs: 85,
+    /** Time without external energy updates before fading to silence. */
+    externalSilenceAfterMs: 180,
   },
 } as const;
 
@@ -41,7 +65,7 @@ export const live2dRendererProfiles = {
     maxDevicePixelRatio: 1,
     fpsByMode: {
       suspended: 0,
-      idle: 10,
+      idle: 15,
       speaking: 24,
       active: 30,
     },
@@ -67,6 +91,10 @@ export function resolveLive2DTargetFps(
 export const presentationTimingDefaults = {
   minimumSegmentDurationMs: 1400,
   millisecondsPerCharacter: 85,
+  /** Keep the final subtitle visible briefly so short replies stay readable. */
+  subtitleLingerMs: 2600,
+  /** Gently return non-neutral facial expressions to neutral after speech ends. */
+  expressionResetDelayMs: 3200,
 } as const;
 
 export const motionPlaybackTimingDefaults = {
@@ -85,7 +113,9 @@ export const desktopWindowDefaults = {
   interactionMode: "click_through" as const,
   performanceMode: "balanced" as const,
   /** Duration of the emerge/retreat window slide animation. */
-  slideDurationMs: 320,
+  slideDurationMs: 300,
+  /** Duration of the subtle hidden <-> peek edge glide. */
+  peekSlideDurationMs: 200,
   /**
    * Fallback for advancing emerging/retreating when the pet window never
    * reports `transition_done` (e.g. browser dev mode without Tauri).

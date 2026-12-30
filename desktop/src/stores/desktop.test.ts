@@ -629,4 +629,31 @@ describe("desktop store pet transitions", () => {
     expect(store.localConfig.performanceMode).toBe("power_saver");
     expect(store.petRuntime.renderMode).toBe("idle");
   });
+
+  it("supports lingering subtitles and resetting idle expressions after speech", () => {
+    const store = useDesktopStore();
+    store.requestPetEmerge();
+    store.completePetEmerge();
+    const displayPlan = planFromText("短提醒", "happy");
+    store.applyDesktopEvent({
+      type: "message.completed",
+      source: "local",
+      at: "2026-12-30T00:00:00.000Z",
+      sessionId: "test-session",
+      displayPlan,
+    });
+    store.startPresentation(store.takePendingPresentations()[0]!);
+    store.setSegment(0, true, 1400);
+
+    store.finishPresentation({ lingerSubtitle: true });
+    expect(store.petRuntime.bubbleText).toBe("短提醒");
+    expect(store.petRuntime.emotion).toBe("happy");
+
+    store.clearLingeringSubtitle();
+    expect(store.petRuntime.bubbleText).toBe("");
+
+    store.resetIdleExpression();
+    expect(store.petRuntime.emotion).toBe("neutral");
+    expect(store.petRuntime.expressionKey).toBe("neutral");
+  });
 });

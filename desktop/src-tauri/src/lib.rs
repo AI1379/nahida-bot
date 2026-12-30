@@ -1,5 +1,5 @@
-mod desktop_context;
 mod computer_use;
+mod desktop_context;
 mod gateway_node;
 mod motion_dataset;
 #[cfg(windows)]
@@ -124,6 +124,72 @@ fn emit_pet_command(app: &tauri::AppHandle, command_type: &str) {
     );
 }
 
+/// Match tao's pair of click-through flags without triggering its
+/// latent caption style re-application, eliminating flicker during dynamic
+/// hover hit-testing.
+#[cfg(windows)]
+fn apply_pet_click_through(window: &tauri::WebviewWindow, ignore: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        let _ = window.set_ignore_cursor_events(ignore);
+        return;
+    };
+    let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+
+    unsafe {
+        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let flags = WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        let next = if ignore {
+            current | flags
+        } else {
+            current & !flags
+        };
+        if next != current {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_pet_click_through(window: &tauri::WebviewWindow, ignore: bool) {
+    let _ = window.set_ignore_cursor_events(ignore);
+}
+
+/// Clip the pet window to a local rectangle (window-relative physical pixels)
+/// so the tucked-away portion never bleeds into an adjacent monitor.
+#[cfg(windows)]
+fn apply_pet_window_clip(window: &tauri::WebviewWindow, rect: Option<(i32, i32, i32, i32)>) {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+
+    unsafe {
+        match rect {
+            Some((left, top, right, bottom)) if right > left && bottom > top => {
+                let rgn = CreateRectRgn(left, top, right, bottom);
+                if !rgn.is_null() {
+                    // On success Windows owns the region handle; only delete on failure.
+                    if SetWindowRgn(hwnd, rgn, 1) == 0 {
+                        DeleteObject(rgn);
+                    }
+                }
+            }
+            _ => {
+                let _ = SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_pet_window_clip(_window: &tauri::WebviewWindow, _rect: Option<(i32, i32, i32, i32)>) {}
+
 /// Invoked by the frontend right after toggling click-through, because tao
 /// re-applies the caption styles on that change.
 #[tauri::command]
@@ -131,6 +197,51 @@ fn polish_pet_window(window: tauri::WebviewWindow) {
     if window.label() == "pet" {
         strip_window_chrome(&window);
     }
+}
+
+#[tauri::command]
+fn set_pet_click_through(window: tauri::WebviewWindow, ignore: bool) {
+    if window.label() == "pet" {
+        apply_pet_click_through(&window, ignore);
+    }
+}
+
+#[tauri::command]
+fn clip_pet_window_to_rect(
+    window: tauri::WebviewWindow,
+    left: Option<i32>,
+    top: Option<i32>,
+    right: Option<i32>,
+    bottom: Option<i32>,
+) {
+    if window.label() != "pet" {
+        return;
+    }
+    let rect = match (left, top, right, bottom) {
+        (Some(l), Some(t), Some(r), Some(b)) => Some((l, t, r, b)),
+        _ => None,
+    };
+    apply_pet_window_clip(&window, rect);
+}
+
+#[tauri::command]
+fn set_pet_hit_rect(
+    window: tauri::WebviewWindow,
+    left: Option<i32>,
+    top: Option<i32>,
+    right: Option<i32>,
+    bottom: Option<i32>,
+) {
+    if window.label() != "pet" {
+        return;
+    }
+    #[cfg(windows)]
+    match (left, top, right, bottom) {
+        (Some(l), Some(t), Some(r), Some(b)) => pet_mouse_hook::set_hit_rect(l, t, r, b),
+        _ => pet_mouse_hook::clear_hit_rect(),
+    }
+    #[cfg(not(windows))]
+    let _ = (left, top, right, bottom);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -151,6 +262,9 @@ pub fn run() {
             desktop_context::desktop_context_set_quiet,
             gateway_node::gateway_node_plugin_call,
             polish_pet_window,
+            set_pet_click_through,
+            clip_pet_window_to_rect,
+            set_pet_hit_rect,
             gateway_node::gateway_node_connect,
             gateway_node::gateway_node_disconnect,
             gateway_node::gateway_node_status,

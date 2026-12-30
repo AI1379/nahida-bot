@@ -6,26 +6,73 @@ import Live2DStage from "@/components/Live2DStage.vue";
 import MotionFeedbackPanel from "@/components/MotionFeedbackPanel.vue";
 import ReadingBubble from "@/components/ReadingBubble.vue";
 import PluginSurfaceHost from "@/components/PluginSurfaceHost.vue";
+import type { PetWindowEdge } from "@/domain/config";
 import { turnStatusLabel } from "@/domain/conversation";
+import type { MotionPrimitiveName } from "@/domain/motionPrimitives";
 import type { ProximityIntent } from "@/domain/petProximity";
 import type { MotionPlaybackSummary } from "@/domain/motionTelemetry";
 import { selectPluginSurfaces } from "@/domain/pluginSurface";
+import type { Live2DVisibleBounds } from "@/renderers/live2dRenderer";
 import {
   listenForLipSyncEnergy,
+  listenForPluginSurfaces,
   listenForRuntimeSnapshots,
   publishMotionPlayback,
   sendPetWindowCommand,
 } from "@/services/desktopWindowBridge";
-import { PetProximityWatcher } from "@/services/petProximityWatcher";
+import {
+  PetProximityWatcher,
+  type PetCursorSample,
+} from "@/services/petProximityWatcher";
 import { PetWindowController } from "@/services/petWindowController";
 import { useDesktopStore } from "@/stores/desktop";
+
+const INTERACTIVE_UI_SELECTOR = [
+  ".pet-window__composer",
+  ".pet-window__motion-feedback",
+  ".pet-window__drawer",
+  ".pet-window__drawer-toggle",
+  ".pet-window__reading-toggle",
+  ".pet-window__plugin-surfaces",
+  ".pet-window__context-menu",
+  ".reading-bubble",
+].join(", ");
+
+const PAT_REACTIONS: Array<{
+  primitive: MotionPrimitiveName;
+  expressionKey?: string;
+  intensity: number;
+}> = [
+  { primitive: "happy-bounce", expressionKey: "happy", intensity: 0.55 },
+  { primitive: "nod", expressionKey: "wink", intensity: 0.42 },
+  { primitive: "wave", expressionKey: "shy", intensity: 0.48 },
+];
+
+const AMBIENT_IDLE_MICRO_MOTIONS: MotionPrimitiveName[] = [
+  "glance",
+  "glance-right",
+  "nod",
+];
 
 const store = useDesktopStore();
 const replyText = ref("");
 const replyInput = ref<HTMLInputElement | null>(null);
+const live2dStage = ref<{
+  setGazeTarget: (x: number | null, y: number | null) => void;
+  hitTestClientPoint: (clientX: number, clientY: number) => boolean;
+  getVisibleModelBounds: () => Live2DVisibleBounds | null;
+  playMicroReaction: (
+    primitive: MotionPrimitiveName,
+    options?: {
+      intensity?: number;
+      expressionKey?: string;
+      restoreExpressionMs?: number;
+    },
+  ) => Promise<boolean>;
+} | null>(null);
 const latestTurn = computed(() => store.currentSessionTurns[0] ?? null);
 const windowController = new PetWindowController();
-const proximityWatcher = new PetProximityWatcher();
+const proximityWatcher = new PetProximityWatcher(() => windowController.getLastMetrics());
 const interactive = computed(
   () => store.petRuntime.interactionMode === "interactive",
 );
@@ -37,24 +84,65 @@ const petRenderMode = computed(() =>
 const latestPlayback = computed(
   () => store.latestMotionFeedbackPlayback,
 );
+// Keep the developer motion rating widget out of production pet overlays and
+// never let it overlap an active subtitle bubble.
+const showMotionFeedback = computed(
+  () =>
+    import.meta.env.DEV &&
+    interactive.value &&
+    store.localConfig.motionDataCollectionEnabled &&
+    Boolean(latestPlayback.value) &&
+    !store.petRuntime.bubbleText,
+);
+
 let unlistenRuntimeSnapshots: UnlistenFn | null = null;
 let unlistenLipSyncEnergy: UnlistenFn | null = null;
+let unlistenPluginSurfaces: UnlistenFn | null = null;
 const lipSyncEnergy = ref<number | null>(null);
 const drawerOpen = ref(false);
+const dragging = ref(false);
+const contextMenu = ref<{ open: boolean; x: number; y: number }>({
+  open: false,
+  x: 0,
+  y: 0,
+});
 const drawerSurfaces = computed(() =>
   selectPluginSurfaces(store.pluginSurfaces, "pet.drawer"),
 );
-let snapshotReceived = false;
+const hasCustomAnchor = computed(
+  () =>
+    store.localConfig.windowState.x !== null ||
+    store.localConfig.windowState.y !== null,
+);
+
+let fullSnapshotReceived = false;
+let patReactionIndex = 0;
+let lastHitRectKey = "";
+let ambientIdleTimer: ReturnType<typeof setTimeout> | null = null;
 const stateRequestTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+let dragState: {
+  pointerId: number;
+  startScreenX: number;
+  startScreenY: number;
+  startAxisOffset: number;
+  edge: PetWindowEdge;
+  moved: boolean;
+  latestAnchor: { x: number | null; y: number | null } | null;
+} | null = null;
 
 windowController.onSlideSettled = (phase) => {
   void sendPetWindowCommand({ type: "transition_done", phase });
 };
 
 function queueWindowUpdate() {
+  // Background reading notifications enter chat mode so the user can close the
+  // bubble, but must not steal keyboard focus away from whatever app they use.
+  const focusOnInteractive = !store.readingBubble;
   windowController.schedule(
     store.petRuntime,
     store.localConfig.windowState,
+    { focusOnInteractive },
   );
 }
 
@@ -75,6 +163,138 @@ function handleProximityIntent(intent: ProximityIntent) {
   }
 }
 
+function pointHitsInteractiveUi(localX: number, localY: number): boolean {
+  if (typeof document === "undefined" || typeof document.elementsFromPoint !== "function") {
+    return false;
+  }
+  const elements = document.elementsFromPoint(localX, localY);
+  return elements.some((element) => Boolean(element.closest(INTERACTIVE_UI_SELECTOR)));
+}
+
+function syncNativeHitRect(sample: PetCursorSample): void {
+  const visible =
+    sample.status === "emerged" ||
+    sample.status === "speaking" ||
+    sample.status === "chat";
+  const bounds = visible ? live2dStage.value?.getVisibleModelBounds() : null;
+  if (!bounds) {
+    if (lastHitRectKey !== "empty") {
+      lastHitRectKey = "empty";
+      // Report an empty hit rect while tucked/peeking so double-clicks near
+      // the screen edge in other apps never pop up the main window.
+      void windowController.reportHitRect(null);
+    }
+    return;
+  }
+
+  const left = Math.round(sample.windowRect.x + bounds.x * sample.scaleFactor);
+  const top = Math.round(sample.windowRect.y + bounds.y * sample.scaleFactor);
+  const right = Math.round(
+    sample.windowRect.x + (bounds.x + bounds.width) * sample.scaleFactor,
+  );
+  const bottom = Math.round(
+    sample.windowRect.y + (bounds.y + bounds.height) * sample.scaleFactor,
+  );
+  const key = `${left},${top},${right},${bottom}`;
+  if (key === lastHitRectKey) return;
+  lastHitRectKey = key;
+  void windowController.reportHitRect({ left, top, right, bottom });
+}
+
+function updateGazeFromCursor(sample: PetCursorSample): void {
+  const stage = live2dStage.value;
+  if (!stage) return;
+
+  const gazeActive =
+    sample.status === "peek" ||
+    sample.status === "emerged" ||
+    sample.status === "speaking" ||
+    sample.status === "chat";
+  if (!gazeActive) {
+    stage.setGazeTarget(null, null);
+    return;
+  }
+
+  const bounds = stage.getVisibleModelBounds();
+  const faceX = bounds
+    ? sample.windowRect.x + (bounds.x + bounds.width * 0.5) * sample.scaleFactor
+    : sample.windowRect.x + sample.windowRect.width * 0.5;
+  const faceY = bounds
+    ? sample.windowRect.y + (bounds.y + bounds.height * 0.28) * sample.scaleFactor
+    : sample.windowRect.y + sample.windowRect.height * 0.34;
+
+  const spanX = Math.max(sample.workArea.width * 0.35, 240);
+  const spanY = Math.max(sample.workArea.height * 0.35, 200);
+  const nx = Math.max(-1, Math.min(1, (sample.cursor.x - faceX) / spanX));
+  // Live2D gazeY points up (+1), while OS screen Y grows downward.
+  const ny = Math.max(-1, Math.min(1, (faceY - sample.cursor.y) / spanY));
+  stage.setGazeTarget(nx, ny);
+}
+
+function handleCursorSample(sample: PetCursorSample): void {
+  updateGazeFromCursor(sample);
+  syncNativeHitRect(sample);
+
+  const canInteract =
+    sample.status === "emerged" ||
+    sample.status === "speaking" ||
+    sample.status === "chat";
+  if (!canInteract) {
+    void windowController.setDynamicClickThrough(true);
+    return;
+  }
+
+  const localX = (sample.cursor.x - sample.windowRect.x) / sample.scaleFactor;
+  const localY = (sample.cursor.y - sample.windowRect.y) / sample.scaleFactor;
+  const insideWindow =
+    localX >= 0 &&
+    localY >= 0 &&
+    localX <= sample.windowRect.width / sample.scaleFactor &&
+    localY <= sample.windowRect.height / sample.scaleFactor;
+
+  const composerFocused =
+    interactive.value &&
+    document.activeElement instanceof HTMLElement &&
+    Boolean(document.activeElement.closest(".pet-window__composer"));
+
+  const shouldCapturePointer =
+    dragging.value ||
+    contextMenu.value.open ||
+    (insideWindow &&
+      (pointHitsInteractiveUi(localX, localY) ||
+        (live2dStage.value?.hitTestClientPoint(localX, localY) ?? false) ||
+        composerFocused));
+
+  void windowController.setDynamicClickThrough(!shouldCapturePointer);
+}
+
+function scheduleAmbientIdleBehavior(): void {
+  if (ambientIdleTimer) {
+    clearTimeout(ambientIdleTimer);
+    ambientIdleTimer = null;
+  }
+  const status = store.petRuntime.status;
+  if (status !== "emerged" && status !== "chat") return;
+
+  const delayMs = 8500 + Math.round(Math.random() * 6500);
+  ambientIdleTimer = setTimeout(() => {
+    ambientIdleTimer = null;
+    if (
+      !store.speaking &&
+      !dragging.value &&
+      !contextMenu.value.open &&
+      (store.petRuntime.status === "emerged" || store.petRuntime.status === "chat")
+    ) {
+      const primitive =
+        AMBIENT_IDLE_MICRO_MOTIONS[
+          Math.floor(Math.random() * AMBIENT_IDLE_MICRO_MOTIONS.length)
+        ]!;
+      void live2dStage.value?.playMicroReaction(primitive, { intensity: 0.22 });
+    }
+    scheduleAmbientIdleBehavior();
+  }, delayMs);
+}
+
 function submitReply() {
   const trimmed = replyText.value.trim();
   if (!trimmed) return;
@@ -82,18 +302,133 @@ function submitReply() {
   replyText.value = "";
 }
 
-// The window only receives DOM events while interactive (chat mode);
-// click-through double-clicks are caught by the native mouse hook.
-function handleStageDoubleClick(event: MouseEvent) {
+function closeContextMenu() {
+  contextMenu.value.open = false;
+}
+
+function handleStagePointerDown(event: PointerEvent) {
+  if (event.button !== 0) return;
   const target = event.target as HTMLElement | null;
-  if (
-    target?.closest(
-      ".pet-window__composer, .pet-window__motion-feedback, .pet-window__drawer, .pet-window__drawer-toggle, .pet-window__reading-toggle, .pet-window__plugin-surfaces",
-    )
-  ) {
+  if (target?.closest(INTERACTIVE_UI_SELECTOR)) return;
+
+  closeContextMenu();
+  const metrics = windowController.getLastMetrics();
+  const edge = store.localConfig.windowState.edge;
+  const startAxisOffset = metrics
+    ? edge === "left" || edge === "right"
+      ? (metrics.position.y - metrics.workArea.y) / metrics.scaleFactor
+      : (metrics.position.x - metrics.workArea.x) / metrics.scaleFactor
+    : edge === "left" || edge === "right"
+      ? (store.localConfig.windowState.y ?? 0)
+      : (store.localConfig.windowState.x ?? 0);
+
+  dragState = {
+    pointerId: event.pointerId,
+    startScreenX: event.screenX,
+    startScreenY: event.screenY,
+    startAxisOffset,
+    edge,
+    moved: false,
+    latestAnchor: null,
+  };
+  (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
+}
+
+function handleStagePointerMove(event: PointerEvent) {
+  if (!dragState || dragState.pointerId !== event.pointerId) return;
+  const dx = event.screenX - dragState.startScreenX;
+  const dy = event.screenY - dragState.startScreenY;
+  const isVerticalEdge = dragState.edge === "left" || dragState.edge === "right";
+  const primaryDelta = isVerticalEdge ? dy : dx;
+
+  if (!dragState.moved && Math.abs(primaryDelta) < 6) return;
+  if (!dragState.moved) {
+    dragState.moved = true;
+    dragging.value = true;
+    windowController.beginDrag();
+  }
+
+  const nextOffset = dragState.startAxisOffset + primaryDelta;
+  dragState.latestAnchor = windowController.dragTo(dragState.edge, nextOffset);
+}
+
+function handleStagePointerUp(event: PointerEvent) {
+  if (!dragState || dragState.pointerId !== event.pointerId) return;
+  const finished = dragState;
+  dragState = null;
+  const host = event.currentTarget as HTMLElement | null;
+  if (host?.hasPointerCapture(event.pointerId)) host.releasePointerCapture(event.pointerId);
+
+  if (finished.moved) {
+    dragging.value = false;
+    windowController.endDrag();
+    if (finished.latestAnchor) {
+      void sendPetWindowCommand({
+        type: "update_window_anchor",
+        x: finished.latestAnchor.x,
+        y: finished.latestAnchor.y,
+      });
+    }
+    void sendPetWindowCommand({ type: "pointer_activity" });
     return;
   }
+
+  // Gentle tactile headpat / poke reaction on single click.
+  if (event.type !== "pointerup") return;
+  if (!store.speaking) {
+    const reaction = PAT_REACTIONS[patReactionIndex % PAT_REACTIONS.length]!;
+    patReactionIndex += 1;
+    void live2dStage.value?.playMicroReaction(reaction.primitive, {
+      intensity: reaction.intensity,
+      expressionKey: reaction.expressionKey,
+    });
+  }
+  void sendPetWindowCommand({ type: "pointer_activity" });
+}
+
+function handleStageContextMenu(event: MouseEvent) {
+  const target = event.target as HTMLElement | null;
+  if (target?.closest(INTERACTIVE_UI_SELECTOR)) return;
+  event.preventDefault();
+
+  const menuWidth = 156;
+  const menuHeight = 200;
+  const hostWidth = store.localConfig.windowState.width;
+  const hostHeight = store.localConfig.windowState.height;
+  contextMenu.value = {
+    open: true,
+    x: Math.max(8, Math.min(event.clientX, hostWidth - menuWidth - 8)),
+    y: Math.max(8, Math.min(event.clientY, hostHeight - menuHeight - 8)),
+  };
+  void sendPetWindowCommand({ type: "pointer_activity" });
+}
+
+function handleStageDoubleClick(event: MouseEvent) {
+  const target = event.target as HTMLElement | null;
+  if (target?.closest(INTERACTIVE_UI_SELECTOR)) {
+    return;
+  }
+  closeContextMenu();
   void sendPetWindowCommand({ type: "open_main_window" });
+}
+
+function selectContextEdge(edge: PetWindowEdge) {
+  closeContextMenu();
+  void sendPetWindowCommand({
+    type: "update_window_anchor",
+    edge,
+    x: null,
+    y: null,
+  });
+}
+
+function resetContextAnchor() {
+  closeContextMenu();
+  void sendPetWindowCommand({
+    type: "update_window_anchor",
+    x: null,
+    y: null,
+  });
 }
 
 function handleMotionExecuted(playback: MotionPlaybackSummary): void {
@@ -101,18 +436,40 @@ function handleMotionExecuted(playback: MotionPlaybackSummary): void {
   void publishMotionPlayback(playback).catch(() => undefined);
 }
 
+function handleKeyDown(event: KeyboardEvent) {
+  if (event.key === "Escape" && contextMenu.value.open) {
+    closeContextMenu();
+  }
+}
+
+// Snapshot delivery replaces petRuntime even when the layout hasn't changed.
+// Compare individual values so a message can't reset hover or refocus chat.
 watch(
-  () => [
-    store.petRuntime.status,
-    store.petRuntime.clickThrough,
-    store.petRuntime.interactionMode,
-    store.localConfig.windowState.width,
-    store.localConfig.windowState.height,
-    store.localConfig.windowState.edge,
-    store.localConfig.windowState.exposedPx,
-    store.localConfig.windowState.alwaysOnTop,
-  ] as const,
+  [
+    () => store.petRuntime.status,
+    () => store.petRuntime.clickThrough,
+    () => store.petRuntime.interactionMode,
+    () => store.localConfig.windowState.width,
+    () => store.localConfig.windowState.height,
+    () => store.localConfig.windowState.x,
+    () => store.localConfig.windowState.y,
+    () => store.localConfig.windowState.edge,
+    () => store.localConfig.windowState.exposedPx,
+    () => store.localConfig.windowState.alwaysOnTop,
+  ],
   () => queueWindowUpdate(),
+  { immediate: true },
+);
+
+watch(
+  () => store.petRuntime.status,
+  (status) => {
+    if (status === "hidden" || status === "retreating") {
+      closeContextMenu();
+      live2dStage.value?.setGazeTarget(null, null);
+    }
+    scheduleAmbientIdleBehavior();
+  },
   { immediate: true },
 );
 
@@ -124,24 +481,31 @@ watch(
 );
 
 watch(interactive, async (isInteractive) => {
-  if (!isInteractive) return;
+  if (!isInteractive || store.readingBubble) return;
   await nextTick();
   replyInput.value?.focus();
 });
 
 onMounted(async () => {
+  window.addEventListener("keydown", handleKeyDown);
   unlistenLipSyncEnergy = await listenForLipSyncEnergy((energy) => {
     lipSyncEnergy.value = energy;
   });
+  unlistenPluginSurfaces = await listenForPluginSurfaces((update) => {
+    store.pluginSurfaces = update.surfaces;
+    store.pluginSurfaceRevision = update.revision;
+  });
   unlistenRuntimeSnapshots = await listenForRuntimeSnapshots((snapshot) => {
-    snapshotReceived = true;
+    // A regular runtime update can arrive before the initial state response.
+    // Keep retrying until the pet has also received the plugin surfaces.
+    if (snapshot.pluginSurfaces !== undefined) fullSnapshotReceived = true;
     store.applyRuntimeSnapshot(snapshot);
   });
   await sendPetWindowCommand({ type: "request_state" });
   for (const delay of [250, 1000]) {
     stateRequestTimers.push(
       setTimeout(() => {
-        if (!snapshotReceived) {
+        if (!fullSnapshotReceived) {
           void sendPetWindowCommand({ type: "request_state" });
         }
       }, delay),
@@ -151,15 +515,19 @@ onMounted(async () => {
     () => store.petRuntime.status,
     () => store.localConfig.petTriggers,
     handleProximityIntent,
+    handleCursorSample,
   );
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener("keydown", handleKeyDown);
+  if (ambientIdleTimer) clearTimeout(ambientIdleTimer);
   windowController.dispose();
   proximityWatcher.stop();
   for (const timer of stateRequestTimers) clearTimeout(timer);
   unlistenRuntimeSnapshots?.();
   unlistenLipSyncEnergy?.();
+  unlistenPluginSurfaces?.();
 });
 </script>
 
@@ -168,9 +536,17 @@ onBeforeUnmount(() => {
     class="pet-window"
     :data-status="store.petRuntime.status"
     :data-interactive="interactive"
+    :data-dragging="dragging"
+    @pointerdown="handleStagePointerDown"
+    @pointermove="handleStagePointerMove"
+    @pointerup="handleStagePointerUp"
+    @pointercancel="handleStagePointerUp"
+    @lostpointercapture="handleStagePointerUp"
+    @contextmenu="handleStageContextMenu"
     @dblclick="handleStageDoubleClick"
   >
     <Live2DStage
+      ref="live2dStage"
       :emotion="store.currentEmotion"
       :expression-key="store.currentExpressionKey"
       :motion="store.currentMotion"
@@ -237,8 +613,73 @@ onBeforeUnmount(() => {
       />
     </aside>
 
+    <menu
+      v-if="contextMenu.open"
+      class="pet-window__context-menu"
+      role="menu"
+      aria-label="桌宠快捷菜单"
+      :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
+      @pointerdown.stop
+    >
+      <li>
+        <button
+          type="button"
+          role="menuitem"
+          @click="
+            closeContextMenu();
+            sendPetWindowCommand({ type: interactive ? 'exit_chat' : 'enter_chat' });
+          "
+        >
+          {{ interactive ? "收起对话栏" : "打开快捷对话" }}
+        </button>
+      </li>
+      <li>
+        <button
+          type="button"
+          role="menuitem"
+          @click="
+            closeContextMenu();
+            sendPetWindowCommand({ type: 'open_main_window' });
+          "
+        >
+          打开主窗口
+        </button>
+      </li>
+      <li>
+        <button
+          type="button"
+          role="menuitem"
+          @click="
+            closeContextMenu();
+            sendPetWindowCommand({ type: 'retreat' });
+          "
+        >
+          收起桌宠
+        </button>
+      </li>
+      <li class="pet-window__context-divider" role="separator"></li>
+      <li>
+        <button
+          type="button"
+          role="menuitem"
+          @click="
+            selectContextEdge(
+              store.localConfig.windowState.edge === 'right' ? 'left' : 'right',
+            )
+          "
+        >
+          {{ store.localConfig.windowState.edge === "right" ? "贴到屏幕左侧" : "贴到屏幕右侧" }}
+        </button>
+      </li>
+      <li v-if="hasCustomAnchor">
+        <button type="button" role="menuitem" @click="resetContextAnchor">
+          重置贴边位置
+        </button>
+      </li>
+    </menu>
+
     <MotionFeedbackPanel
-      v-if="interactive && latestPlayback"
+      v-if="showMotionFeedback"
       class="pet-window__motion-feedback"
       :playback="latestPlayback"
       :enabled="store.localConfig.motionDataCollectionEnabled"

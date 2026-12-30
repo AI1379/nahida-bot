@@ -6,11 +6,18 @@ import type {
   PetWindowCommand,
 } from "@/domain/desktopWindowProtocol";
 import type { MotionPlaybackSummary } from "@/domain/motionTelemetry";
+import type { PluginSurfaceContribution } from "@/domain/pluginSurface";
 
 const runtimeSnapshotEvent = "nahida://desktop/runtime-snapshot";
 const petCommandEvent = "nahida://desktop/pet-command";
 const lipSyncEnergyEvent = "nahida://desktop/lip-sync-energy";
 const motionPlaybackEvent = "nahida://desktop/motion-playback";
+const pluginSurfacesEvent = "nahida://desktop/plugin-surfaces";
+
+export interface PluginSurfacesUpdate {
+  surfaces: PluginSurfaceContribution[];
+  revision: number;
+}
 
 export async function listenForPetCommands(
   handler: (command: PetWindowCommand) => void,
@@ -72,4 +79,20 @@ export async function sendPetWindowCommand(
 ): Promise<void> {
   if (!isTauri()) return;
   await emitTo("main", petCommandEvent, command);
+}
+
+export async function publishPluginSurfaces(
+  update: PluginSurfacesUpdate,
+): Promise<void> {
+  if (!isTauri()) return;
+  await emitTo("pet", pluginSurfacesEvent, update);
+}
+
+export async function listenForPluginSurfaces(
+  handler: (update: PluginSurfacesUpdate) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  return listen<PluginSurfacesUpdate>(pluginSurfacesEvent, (event) => {
+    handler(event.payload);
+  });
 }

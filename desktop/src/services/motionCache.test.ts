@@ -66,4 +66,18 @@ describe("PersistentMotionCache", () => {
     await cache.clear();
     expect(await cache.get(entry.key)).toBeNull();
   });
+
+  it("preserves entries saved by another stage after a cache read", async () => {
+    vi.stubGlobal("window", { localStorage: fakeBrowserStorage() });
+    const preview = new PersistentMotionCache();
+    const pet = new PersistentMotionCache();
+    expect(await preview.get(entry.key)).toBeNull();
+    await Promise.all([
+      pet.set(entry),
+      preview.set({ ...entry, key: "motion-v1:another" }),
+    ]);
+    const reopened = new PersistentMotionCache();
+    expect(await reopened.get(entry.key)).toEqual(entry);
+    expect(await reopened.get("motion-v1:another")).not.toBeNull();
+  });
 });

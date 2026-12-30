@@ -127,11 +127,14 @@ export class Live2DPresentationController {
   private motionIntentCounter = 0;
   private readonly motionSessionId = createMotionSessionId();
   private motionRequestGeneration = 0;
+  private expressionRequestGeneration = 0;
   private presentationRequestGeneration = 0;
   private audioEnergy = 0;
   private activeMotionPlanId: string | null = null;
   private preparationGeneration: number | null = null;
   private preparedPlayback: ((elapsedMs: number) => boolean | Promise<boolean>) | null = null;
+  private preparedExpression: { expressionKey: string; emotion: DisplayEmotion } | null = null;
+  private preparedSpeechContext: { text: string; durationMs?: number } | null = null;
   private readonly expressionTimers = new Set<ReturnType<typeof setTimeout>>();
   private recentIntents: MotionIntent[] = [];
   private readonly motionCache: MotionCache;
@@ -187,10 +190,39 @@ export class Live2DPresentationController {
   ): Promise<Live2DPresentationResolution> {
     const presentationGeneration = ++this.presentationRequestGeneration;
     this.setRenderMode(state.renderMode);
-    const expression = await this.applyExpression(
-      state.expressionKey,
-      state.emotion,
-    );
+    let expression: Live2DExpressionResolution;
+    if (prepareOnly) {
+      // Defer facial expression and text lip-sync until startPreparedMotion so
+      // expression, gesture, and speech begin on the exact same beat.
+      this.preparedExpression = {
+        expressionKey: state.expressionKey,
+        emotion: state.emotion,
+      };
+      this.preparedSpeechContext =
+        state.renderMode === "speaking"
+          ? { text: state.assistantText ?? "", durationMs: state.motionDurationMs }
+          : null;
+      expression = {
+        requestedKey: state.expressionKey,
+        fallbackEmotion: state.emotion,
+        candidates: this.expressionCandidates(state.expressionKey, state.emotion),
+        appliedExpression: null,
+        source: "unchanged",
+      };
+    } else {
+      this.preparedExpression = null;
+      this.preparedSpeechContext = null;
+      if (state.renderMode === "speaking") {
+        this.renderer.setSpeechContext?.(
+          state.assistantText ?? "",
+          state.motionDurationMs,
+        );
+      }
+      expression = await this.applyExpression(
+        state.expressionKey,
+        state.emotion,
+      );
+    }
     if (presentationGeneration !== this.presentationRequestGeneration) {
       return {
         expression,
@@ -216,9 +248,12 @@ export class Live2DPresentationController {
     expressionKey: string,
     fallbackEmotion: DisplayEmotion,
   ): Promise<Live2DExpressionResolution> {
+    const generation = ++this.expressionRequestGeneration;
     const candidates = this.expressionCandidates(expressionKey, fallbackEmotion);
     for (const candidate of candidates) {
-      if (await this.renderer.applyExpression(candidate.name)) {
+      const applied = await this.renderer.applyExpression(candidate.name);
+      if (generation !== this.expressionRequestGeneration) break;
+      if (applied) {
         return {
           requestedKey: expressionKey,
           fallbackEmotion,
@@ -227,6 +262,15 @@ export class Live2DPresentationController {
           source: candidate.source,
         };
       }
+    }
+
+    // Models without an explicit neutral .exp3.json (such as the bundled Nahida
+    // rig) still need resetExpression() so prior expressions do not stay stuck.
+    if (
+      generation === this.expressionRequestGeneration &&
+      (expressionKey === "neutral" || fallbackEmotion === "neutral")
+    ) {
+      this.renderer.resetExpression?.();
     }
 
     return {
@@ -248,15 +292,23 @@ export class Live2DPresentationController {
     this.presentationRequestGeneration += 1;
     const requestGeneration = ++this.motionRequestGeneration;
     this.clearExpressionTimers();
-    this.preparedPlayback = null;
+    // A segment with a disabled or unavailable gesture still starts the
+    // prepared expression and lip sync. A new non-prepared request cancels both.
+    this.preparedPlayback = prepareOnly ? () => false : null;
     this.preparationGeneration = prepareOnly ? requestGeneration : null;
     this.activeMotionPlanId = null;
     const attempts: Live2DMotionAttempt[] = [];
     const mappedTarget = this.manifest?.motionMap[motion] ?? null;
 
     if (motion === "idle") {
-      this.motionLayerScheduler.clear();
-      this.renderer.clearRuntimeMotion();
+      if (this.motionLayerScheduler.hasLayer("state-transition")) {
+        // Keep an in-flight emerge/retreat gesture alive so it settles
+        // seamlessly into the newly scheduled idle layer instead of snapping.
+        this.motionLayerScheduler.clearNonTransitionLayers();
+      } else {
+        this.motionLayerScheduler.clear();
+        this.renderer.clearRuntimeMotion();
+      }
     }
 
     if (mappedTarget?.source === "none") {
@@ -383,8 +435,11 @@ export class Live2DPresentationController {
 
   dispose(): void {
     this.presentationRequestGeneration += 1;
+    this.expressionRequestGeneration += 1;
     this.motionRequestGeneration += 1;
     this.preparedPlayback = null;
+    this.preparedExpression = null;
+    this.preparedSpeechContext = null;
     this.clearExpressionTimers();
     this.motionLayerScheduler.clear();
     this.renderer.dispose();
@@ -398,9 +453,79 @@ export class Live2DPresentationController {
   /** Start an already validated plan on the same wall clock as speech. */
   async startPreparedMotion(startedAtMs: number): Promise<boolean> {
     const playback = this.preparedPlayback;
+    const deferredExpression = this.preparedExpression;
+    const deferredSpeech = this.preparedSpeechContext;
     this.preparedPlayback = null;
+    this.preparedExpression = null;
+    this.preparedSpeechContext = null;
     this.preparationGeneration = null;
-    return playback ? playback(Math.max(0, Date.now() - startedAtMs)) : false;
+    if (!playback) return false;
+    if (deferredSpeech) {
+      this.renderer.setSpeechContext?.(
+        deferredSpeech.text,
+        deferredSpeech.durationMs,
+      );
+    }
+    if (deferredExpression) {
+      void this.applyExpression(
+        deferredExpression.expressionKey,
+        deferredExpression.emotion,
+      ).catch(() => undefined);
+    }
+    return playback(Math.max(0, Date.now() - startedAtMs));
+  }
+
+  /**
+   * Plays a lightweight ambient or tactile micro-reaction (e.g. headpat or
+   * occasional idle glance) without emitting telemetry or interrupting speech.
+   */
+  async playMicroReaction(
+    primitive: MotionPrimitiveName,
+    options: { intensity?: number; expressionKey?: string; restoreExpressionMs?: number } = {},
+  ): Promise<boolean> {
+    if (this.renderMode === "speaking" || this.renderMode === "suspended") {
+      return false;
+    }
+    if (
+      this.motionLayerScheduler.hasLayer("speech") ||
+      this.motionLayerScheduler.hasLayer("state-transition")
+    ) {
+      return false;
+    }
+    const profile =
+      this.manifest?.performanceProfile ??
+      createDefaultModelPerformanceProfile(this.manifest?.id ?? "unloaded-model");
+    const clip = generateMotionPrimitive(primitive, {
+      clipId: `${this.nextMotionIntentId("micro")}:${primitive}`,
+      intentId: `micro:${primitive}`,
+      intensity: options.intensity,
+      startPose: this.renderer.getNormalizedPose(),
+      loopable: false,
+    });
+    const validated = this.motionValidator.validate(clip, {
+      modelProfile: profile,
+      primitive,
+    }).clip;
+    if (!validated) return false;
+    const applied = this.motionLayerScheduler.play(
+      clip.intentId,
+      "expression",
+      validated,
+      0,
+    );
+    if (applied && options.expressionKey) {
+      void this.applyExpression(options.expressionKey, "happy").catch(() => undefined);
+      const generation = this.expressionRequestGeneration;
+      const restoreMs = options.restoreExpressionMs ?? Math.max(1200, validated.durationMs + 250);
+      const timer = setTimeout(() => {
+        this.expressionTimers.delete(timer);
+        if (generation === this.expressionRequestGeneration && this.renderMode !== "speaking") {
+          void this.applyExpression("neutral", "neutral").catch(() => undefined);
+        }
+      }, restoreMs);
+      this.expressionTimers.add(timer);
+    }
+    return applied;
   }
 
   async playPrimitive(primitive: MotionPrimitiveName): Promise<boolean> {
