@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Point } from "@pixi/math";
 import { Live2DModel } from "pixi-live2d-display/cubism4";
 import {
   createNormalizedPoseFrame,
@@ -15,14 +16,7 @@ const tickerMock = vi.hoisted(() => ({
 }));
 
 vi.mock("pixi.js", () => ({
-  Point: class {
-    x: number;
-    y: number;
-    constructor(x = 0, y = 0) {
-      this.x = x;
-      this.y = y;
-    }
-  },
+  get Point() { return Point; },
   Ticker: {},
   Application: class {
     view = {
@@ -206,6 +200,39 @@ afterEach(() => {
 });
 
 describe("WebLive2DRenderer", () => {
+  it("passes a Pixi point to the SDK when testing the model silhouette", async () => {
+    const { renderer, model } = await setup();
+    Object.assign(model.internalModel, {
+      pixelsPerUnit: 100, originalWidth: 420, originalHeight: 620,
+    });
+    Object.assign(model.internalModel.coreModel, {
+      getDrawableCount: () => 1,
+      getDrawableVertexPositions: () => [-1, 1, 1, 1, -1, -1, 1, -1],
+    });
+    // pixi-live2d-display defaults its output to a clone of the input.
+    Object.assign(model, {
+      toModelPosition: (point: Point, result = point.clone()) => result,
+    });
+    expect(renderer.hitTestClientPoint(210, 215)).toBe(true);
+    expect(renderer.hitTestClientPoint(10, 215)).toBe(false);
+    renderer.dispose();
+  });
+
+  it("keeps audio samples out of the base pose and resets their ownership for system speech", async () => {
+    const { renderer, values, tick } = await setup();
+    renderer.setFpsMode("speaking");
+    renderer.setLipSync(0.8);
+    renderer.setLipSync(0.8);
+    expect(values[3]).toBe(0);
+    tick(100, 0.4);
+    expect(values[3]).toBeCloseTo(0.6);
+    renderer.setLipSync(0);
+    renderer.setSpeechContext("好", 1800);
+    tick(600, 0);
+    expect(values[2]).toBeGreaterThan(0.35);
+    renderer.dispose();
+  });
+
   it("drives model updates from app ticker with clamped dt after resume from suspend", async () => {
     const { renderer, updateCalls, stepAppTicker } = await setup();
     expect(Live2DModel.from).toHaveBeenCalledWith(
@@ -303,6 +330,24 @@ describe("WebLive2DRenderer", () => {
     tick(200);
     const gestureFocus = focusCalls.at(-1)!;
     expect(gestureFocus[0]).toBeLessThan(idleFocus[0]);
+    renderer.dispose();
+  });
+
+  it("distinguishes a repeated expression from a missing one and allows replay after reset", async () => {
+    const { renderer, model } = await setup();
+    const manager = Object.assign(model.internalModel.motionManager.expressionManager, {
+      getExpressionIndex: (name: string) => name === "smile" ? 0 : -1,
+      expressions: ["smile"], defaultExpression: "default", currentExpression: "smile",
+      reserveExpressionIndex: 2,
+    });
+    Object.assign(model, {
+      expression: async (name: string) => name === "smile" && manager.currentExpression !== name,
+    });
+    expect(await renderer.applyExpression("smile")).toBe(true);
+    expect(await renderer.applyExpression("missing")).toBe(false);
+    renderer.resetExpression();
+    expect(manager.reserveExpressionIndex).toBe(-1);
+    expect(await renderer.applyExpression("smile")).toBe(true);
     renderer.dispose();
   });
 

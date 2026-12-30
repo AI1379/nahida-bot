@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { PhysicalPosition } from "@tauri-apps/api/dpi";
+import { currentMonitor, monitorFromPoint } from "@tauri-apps/api/window";
 
 import { createDefaultLocalDesktopConfig } from "@/domain/config";
 import { transitionPetRuntime } from "@/domain/petRuntimeMachine";
@@ -66,17 +69,21 @@ vi.mock("@tauri-apps/api/dpi", () => ({
   },
 }));
 
-vi.mock("@tauri-apps/api/window", () => ({
-  currentMonitor: vi.fn(async () => ({
+vi.mock("@tauri-apps/api/window", () => {
+  const display = {
     scaleFactor: 1,
     workArea: {
       position: { x: 0, y: 0 },
       size: { width: 1920, height: 1080 },
     },
-  })),
-  getCurrentWindow: () => windowMock,
-  primaryMonitor: vi.fn(async () => null),
-}));
+  };
+  return {
+    currentMonitor: vi.fn(async () => display),
+    monitorFromPoint: vi.fn(async () => display),
+    getCurrentWindow: () => windowMock,
+    primaryMonitor: vi.fn(async () => null),
+  };
+});
 
 import { PetWindowController } from "./petWindowController";
 
@@ -100,6 +107,7 @@ describe("PetWindowController", () => {
   });
 
   afterEach(() => {
+    vi.mocked(currentMonitor).mockReset();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -125,6 +133,65 @@ describe("PetWindowController", () => {
 
     expect(windowMock.state.maxConcurrentPositions).toBe(1);
     expect(windowMock.state.position).toEqual({ x: 1500, y: 460 });
+    controller.dispose();
+  });
+
+  it("restores click-through after show and topmost changes rewrite native styles", async () => {
+    const controller = new PetWindowController();
+    const hidden = createInitialPetRuntimeState();
+    controller.schedule(hidden, windowState);
+    await vi.waitFor(() => expect(windowMock.show).toHaveBeenCalled());
+    const lastToggle = () => vi.mocked(invoke).mock.invocationCallOrder[
+      vi.mocked(invoke).mock.calls.findLastIndex(([cmd]) => cmd === "set_pet_click_through")
+    ];
+    expect(lastToggle()).toBeGreaterThan(windowMock.show.mock.invocationCallOrder[0]!);
+    controller.schedule(hidden, { ...windowState, alwaysOnTop: false });
+    await vi.waitFor(() => expect(windowMock.setAlwaysOnTop).toHaveBeenCalledWith(false));
+    expect(lastToggle()).toBeGreaterThan(windowMock.setAlwaysOnTop.mock.invocationCallOrder.at(-1)!);
+    controller.dispose();
+  });
+
+  it("keeps the original monitor when the tucked window mostly overlaps its neighbor", async () => {
+    const controller = new PetWindowController();
+    const hidden = createInitialPetRuntimeState();
+    const original = await currentMonitor();
+    controller.schedule(hidden, windowState);
+    await vi.waitFor(() => expect(windowMock.show).toHaveBeenCalled());
+    vi.mocked(currentMonitor).mockResolvedValueOnce({
+      ...original!,
+      workArea: { ...original!.workArea, position: new PhysicalPosition(1920, 0) },
+    });
+    controller.schedule({ ...hidden, status: "emerged" }, windowState);
+    await vi.waitFor(() => expect(windowMock.state.position.x).toBe(1500));
+    expect(monitorFromPoint).toHaveBeenCalledWith(960, 540);
+    controller.dispose();
+  });
+
+  it("retains the final drag position on immediate release and serializes native moves", async () => {
+    const controller = new PetWindowController();
+    const runtime = { ...createInitialPetRuntimeState(), status: "emerged" as const };
+    controller.schedule(runtime, windowState);
+    await vi.waitFor(() => expect(windowMock.show).toHaveBeenCalled());
+    controller.beginDrag();
+    controller.dragTo("right", 360);
+    controller.dragTo("right", 250);
+    const finalAnchor = controller.dragTo("right", 100);
+    controller.endDrag();
+    expect(finalAnchor).toEqual({ x: null, y: 100 });
+    await vi.waitFor(() => expect(windowMock.state.position.y).toBe(100));
+    expect(windowMock.state.maxConcurrentPositions).toBe(1);
+    controller.dispose();
+  });
+
+  it("updates a hidden clip when resizing in place", async () => {
+    const controller = new PetWindowController();
+    const hidden = createInitialPetRuntimeState();
+    controller.schedule(hidden, { ...windowState, y: 0 });
+    await vi.waitFor(() => expect(windowMock.show).toHaveBeenCalled());
+    controller.schedule(hidden, { ...windowState, height: 720, y: 0 });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("clip_pet_window_to_rect", {
+      left: 0, top: 0, right: 42, bottom: 720,
+    }));
     controller.dispose();
   });
 

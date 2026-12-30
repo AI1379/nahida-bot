@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
-    MSLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, GWL_EXSTYLE, HHOOK,
+    PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, GWL_EXSTYLE, HHOOK, MSLLHOOKSTRUCT,
     SM_CXDOUBLECLK, SM_CYDOUBLECLK, WH_MOUSE_LL, WM_LBUTTONDOWN, WS_EX_TRANSPARENT,
 };
 
@@ -96,13 +96,8 @@ pub(crate) fn point_hits_pet(
     window_rect: ScreenRect,
     hit_rect: Option<ScreenRect>,
 ) -> bool {
-    if !window_rect.contains(x, y) {
-        return false;
-    }
-    match hit_rect {
-        Some(bounds) => bounds.contains(x, y),
-        None => true,
-    }
+    // The WebView clears the region while hidden, peeking or loading a model.
+    window_rect.contains(x, y) && hit_rect.is_some_and(|bounds| bounds.contains(x, y))
 }
 
 pub fn set_hit_rect(left: i32, top: i32, right: i32, bottom: i32) {
@@ -222,14 +217,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             }
         }
     }
-    unsafe {
-        CallNextHookEx(
-            HOOK.load(Ordering::Relaxed) as HHOOK,
-            code,
-            wparam,
-            lparam,
-        )
-    }
+    unsafe { CallNextHookEx(HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam) }
 }
 
 /// Install the hook and the subclass. Must run on the thread that pumps
@@ -288,19 +276,57 @@ mod tests {
         };
         assert!(!is_double_click_within(first, reset, thresholds));
         assert!(is_double_click_within(
-            ClickSample { at_ms: 1200, x: 102, y: 99 },
+            ClickSample {
+                at_ms: 1200,
+                x: 102,
+                y: 99
+            },
             first,
             thresholds,
         ));
         assert!(!is_double_click_within(
-            ClickSample { at_ms: 1600, x: 100, y: 100 },
+            ClickSample {
+                at_ms: 1600,
+                x: 100,
+                y: 100
+            },
             first,
             thresholds,
         ));
         assert!(!is_double_click_within(
-            ClickSample { at_ms: 1200, x: 120, y: 100 },
+            ClickSample {
+                at_ms: 1200,
+                x: 120,
+                y: 100
+            },
             first,
             thresholds,
+        ));
+    }
+
+    #[test]
+    fn no_window_fallback_when_hit_region_is_empty_or_cleared() {
+        let window = super::ScreenRect {
+            left: 1878,
+            top: 460,
+            right: 2298,
+            bottom: 1080,
+        };
+        super::set_hit_rect(1878, 460, 1920, 1080);
+        assert!(point_hits_pet(1900, 500, window, super::current_hit_rect()));
+        super::set_hit_rect(0, 0, 0, 0);
+        assert!(!point_hits_pet(
+            1900,
+            500,
+            window,
+            super::current_hit_rect()
+        ));
+        super::clear_hit_rect();
+        assert!(!point_hits_pet(
+            1900,
+            500,
+            window,
+            super::current_hit_rect()
         ));
     }
 

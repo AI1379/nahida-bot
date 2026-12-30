@@ -110,9 +110,6 @@ interface InternalModelExtras {
   };
   motionManager?: {
     loadMotion?: (group: string, index: number) => Promise<unknown>;
-    expressionManager?: {
-      resetExpression?: () => void;
-    };
   };
 }
 
@@ -235,8 +232,15 @@ export class WebLive2DRenderer implements Live2DRenderer {
   async applyExpression(expressionName: string): Promise<boolean> {
     if (!this.model || !expressionName) return false;
     try {
-      await this.model.expression(expressionName);
-      return true;
+      const manager = this.model.internalModel.motionManager.expressionManager;
+      const index = manager?.getExpressionIndex(expressionName) ?? -1;
+      // The SDK returns false for both a missing expression and a repeat.
+      // Only a missing expression should trigger the controller's fallback.
+      if (manager && index >= 0 && manager.expressions[index] === manager.currentExpression) {
+        manager.reserveExpressionIndex = -1;
+        return true;
+      }
+      return await this.model.expression(expressionName);
     } catch {
       // Some user models have expression files that are not declared or compatible.
       return false;
@@ -244,7 +248,13 @@ export class WebLive2DRenderer implements Live2DRenderer {
   }
 
   resetExpression(): void {
-    this.getInternalModel()?.motionManager?.expressionManager?.resetExpression?.();
+    const manager = this.model?.internalModel.motionManager.expressionManager;
+    if (!manager) return;
+    // SDK reset alone is temporary. It keeps the previous expression for
+    // restoration after authored motions and rejects replay of the same face.
+    manager.reserveExpressionIndex = -1;
+    manager.currentExpression = manager.defaultExpression;
+    manager.resetExpression();
   }
 
   async playModelMotion(group: string, index: number): Promise<boolean> {
@@ -257,13 +267,12 @@ export class WebLive2DRenderer implements Live2DRenderer {
     }
   }
 
+  // Gesture expiry and authored-motion switches can happen mid-sentence.
+  // Keep lip sync active until the segment changes or speech ends.
   clearRuntimeMotion(): void {
     this.releaseRuntimeChannels(new Set());
     this.activeMotionClipId = null;
     this.activeMotionIsIdleOnly = true;
-    this.externalLipSyncActive = false;
-    this.textLipSyncEnvelope = null;
-    this.applyLipSyncValue(0);
   }
 
   async prepareModelMotion(group: string, index: number): Promise<boolean> {
@@ -297,14 +306,16 @@ export class WebLive2DRenderer implements Live2DRenderer {
   }
 
   setLipSync(value: number): void {
+    // Cubism saves the base pose before the expression/physics pass. Writing
+    // additive mouth form here would bake each audio sample into that pose.
     this.externalLipSyncActive = true;
     this.externalLipSyncValue = clamp(value, 0, 1);
     this.lastExternalLipSyncAt = performance.now();
-    this.currentLipSyncValue = this.externalLipSyncValue;
-    this.applyLipSyncValue(this.currentLipSyncValue);
   }
 
   setSpeechContext(text: string, durationMs?: number): void {
+    this.externalLipSyncActive = false;
+    this.currentLipSyncValue = 0;
     this.speechStartedAt = performance.now();
     this.textLipSyncEnvelope =
       text.trim() && durationMs && durationMs > 0
@@ -337,17 +348,8 @@ export class WebLive2DRenderer implements Live2DRenderer {
     }
 
     const silhouette = this.ensureSilhouetteProfile();
-    const toModelPosition = (
-      this.model as unknown as {
-        toModelPosition?: (point: { x: number; y: number }) => { x: number; y: number };
-      }
-    ).toModelPosition;
-
-    if (silhouette && typeof toModelPosition === "function") {
-      const modelPoint = toModelPosition.call(this.model, {
-        x: stageX,
-        y: stageY,
-      });
+    if (silhouette) {
+      const modelPoint = this.model.toModelPosition(new PIXI.Point(stageX, stageY));
       const padding = Math.max(
         10,
         (silhouette.maxX - silhouette.minX) * 0.035,

@@ -107,8 +107,19 @@ function trimmedEntries(
   );
 }
 
+// Both the preview and pet can update the same persistent store. Serialize
+// read-modify-write across stages, including separate WebViews where supported.
+let writeQueue: Promise<void> = Promise.resolve();
+
+function queueCacheWrite(write: () => Promise<void>): Promise<void> {
+  writeQueue = writeQueue.catch(() => undefined).then(() => {
+    const locks = globalThis.navigator?.locks;
+    return locks ? locks.request(browserStorageKey, write) : write();
+  });
+  return writeQueue;
+}
+
 export class PersistentMotionCache implements MotionCache {
-  private writeQueue: Promise<void> = Promise.resolve();
   private memoryCache: PersistedMotionCache | null = null;
   private loadPromise: Promise<PersistedMotionCache> | null = null;
 
@@ -116,8 +127,8 @@ export class PersistentMotionCache implements MotionCache {
     if (this.memoryCache) return this.memoryCache;
     this.loadPromise ??= readCache()
       .then((cache) => {
-        this.memoryCache = cache;
-        return cache;
+        this.memoryCache ??= cache;
+        return this.memoryCache;
       })
       .finally(() => {
         this.loadPromise = null;
@@ -131,26 +142,22 @@ export class PersistentMotionCache implements MotionCache {
   }
 
   set(entry: MotionCacheEntry): Promise<void> {
-    this.writeQueue = this.writeQueue.catch(() => undefined).then(async () => {
-      const cache = await this.ensureLoaded();
+    return queueCacheWrite(async () => {
+      const cache = await readCache();
       const next: PersistedMotionCache = {
         version: 1,
         entries: trimmedEntries({ ...cache.entries, [entry.key]: entry }),
       };
-      this.memoryCache = next;
       await writeCache(next);
+      this.memoryCache = next;
     });
-    return this.writeQueue;
   }
 
   clear(): Promise<void> {
-    this.writeQueue = this.writeQueue
-      .catch(() => undefined)
-      .then(async () => {
-        const next = emptyCache();
-        this.memoryCache = next;
-        await writeCache(next);
-      });
-    return this.writeQueue;
+    return queueCacheWrite(async () => {
+      const next = emptyCache();
+      await writeCache(next);
+      this.memoryCache = next;
+    });
   }
 }

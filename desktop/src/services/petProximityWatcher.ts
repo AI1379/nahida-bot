@@ -1,10 +1,5 @@
 import { isTauri } from "@tauri-apps/api/core";
-import {
-  currentMonitor,
-  cursorPosition,
-  getCurrentWindow,
-  primaryMonitor,
-} from "@tauri-apps/api/window";
+import { cursorPosition, getCurrentWindow } from "@tauri-apps/api/window";
 
 import { petProximityDefaults } from "@/config/desktopRuntimeDefaults";
 import {
@@ -40,6 +35,11 @@ export class PetProximityWatcher {
   private stopped = true;
   private polling = false;
   private lastActivityAt = 0;
+  private readonly getMetrics: () => Pick<PetCursorSample, "workArea" | "scaleFactor"> | null;
+
+  constructor(getMetrics: () => Pick<PetCursorSample, "workArea" | "scaleFactor"> | null) {
+    this.getMetrics = getMetrics;
+  }
 
   start(
     getStatus: () => PetRuntimeStatus,
@@ -106,29 +106,20 @@ export class PetProximityWatcher {
   ): Promise<ProximityIntent | null> {
     const status = getStatus();
     const appWindow = getCurrentWindow();
-    const [cursor, position, size, monitor] = await Promise.all([
+    const [cursor, position, size] = await Promise.all([
       cursorPosition(),
       appWindow.outerPosition(),
       appWindow.outerSize(),
-      currentMonitor().then((found) => found ?? primaryMonitor()),
     ]);
-    if (!monitor) return null;
-
-    const scaleFactor =
-      Number.isFinite(monitor.scaleFactor) && monitor.scaleFactor > 0
-        ? monitor.scaleFactor
-        : 1;
+    // Use the same display as clipping, even when most of the window is hidden.
+    const metrics = this.getMetrics();
+    if (this.stopped || !metrics) return null;
+    const { workArea, scaleFactor } = metrics;
     const windowRect: PhysicalRect = {
       x: position.x,
       y: position.y,
       width: size.width,
       height: size.height,
-    };
-    const workArea: PhysicalRect = {
-      x: monitor.workArea.position.x,
-      y: monitor.workArea.position.y,
-      width: monitor.workArea.size.width,
-      height: monitor.workArea.size.height,
     };
     const latestStatus = getStatus();
     onCursorSample?.({

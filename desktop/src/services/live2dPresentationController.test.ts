@@ -594,6 +594,23 @@ describe("Live2DPresentationController", () => {
     controller.dispose();
   });
 
+  it("starts the prepared face and speech even when the user disables a gesture", async () => {
+    const renderer = Object.assign(new FakeRenderer(), { setSpeechContext: vi.fn() });
+    const controller = new Live2DPresentationController(renderer);
+    controller.setManifest({ ...manifest, motionMap: { nod: { source: "none" } } });
+    await controller.applyPresentation({
+      expressionKey: "happy", emotion: "happy", motion: "nod",
+      renderMode: "speaking", assistantText: "好的", motionDurationMs: 1300,
+    }, true);
+    expect(renderer.expressions).toEqual([]);
+    expect(renderer.setSpeechContext).not.toHaveBeenCalled();
+    await controller.startPreparedMotion(Date.now());
+    expect(renderer.expressions).toContain("missing-happy");
+    expect(renderer.setSpeechContext).toHaveBeenCalledWith("好的", 1300);
+    expect(renderer.normalizedMotions).toEqual([]);
+    controller.dispose();
+  });
+
   it("lets an in-flight emerge transition finish when settling to idle", async () => {
     const renderer = new FakeRenderer();
     const sources: string[][] = [];

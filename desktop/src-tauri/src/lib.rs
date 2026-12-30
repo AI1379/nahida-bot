@@ -1,5 +1,5 @@
-mod desktop_context;
 mod computer_use;
+mod desktop_context;
 mod gateway_node;
 mod motion_dataset;
 #[cfg(windows)]
@@ -124,13 +124,13 @@ fn emit_pet_command(app: &tauri::AppHandle, command_type: &str) {
     );
 }
 
-/// Toggle `WS_EX_TRANSPARENT` directly on Windows without triggering tao's
+/// Match tao's pair of click-through flags without triggering its
 /// latent caption style re-application, eliminating flicker during dynamic
 /// hover hit-testing.
 #[cfg(windows)]
 fn apply_pet_click_through(window: &tauri::WebviewWindow, ignore: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TRANSPARENT,
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
 
     let Ok(hwnd) = window.hwnd() else {
@@ -141,10 +141,11 @@ fn apply_pet_click_through(window: &tauri::WebviewWindow, ignore: bool) {
 
     unsafe {
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let flags = WS_EX_TRANSPARENT | WS_EX_LAYERED;
         let next = if ignore {
-            current | WS_EX_TRANSPARENT
+            current | flags
         } else {
-            current & !WS_EX_TRANSPARENT
+            current & !flags
         };
         if next != current {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
@@ -160,10 +161,7 @@ fn apply_pet_click_through(window: &tauri::WebviewWindow, ignore: bool) {
 /// Clip the pet window to a local rectangle (window-relative physical pixels)
 /// so the tucked-away portion never bleeds into an adjacent monitor.
 #[cfg(windows)]
-fn apply_pet_window_clip(
-    window: &tauri::WebviewWindow,
-    rect: Option<(i32, i32, i32, i32)>,
-) {
+fn apply_pet_window_clip(window: &tauri::WebviewWindow, rect: Option<(i32, i32, i32, i32)>) {
     use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
 
     let Ok(hwnd) = window.hwnd() else {
@@ -190,11 +188,7 @@ fn apply_pet_window_clip(
 }
 
 #[cfg(not(windows))]
-fn apply_pet_window_clip(
-    _window: &tauri::WebviewWindow,
-    _rect: Option<(i32, i32, i32, i32)>,
-) {
-}
+fn apply_pet_window_clip(_window: &tauri::WebviewWindow, _rect: Option<(i32, i32, i32, i32)>) {}
 
 /// Invoked by the frontend right after toggling click-through, because tao
 /// re-applies the caption styles on that change.

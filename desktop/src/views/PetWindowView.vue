@@ -72,7 +72,7 @@ const live2dStage = ref<{
 } | null>(null);
 const latestTurn = computed(() => store.currentSessionTurns[0] ?? null);
 const windowController = new PetWindowController();
-const proximityWatcher = new PetProximityWatcher();
+const proximityWatcher = new PetProximityWatcher(() => windowController.getLastMetrics());
 const interactive = computed(
   () => store.petRuntime.interactionMode === "interactive",
 );
@@ -115,7 +115,7 @@ const hasCustomAnchor = computed(
     store.localConfig.windowState.y !== null,
 );
 
-let snapshotReceived = false;
+let fullSnapshotReceived = false;
 let patReactionIndex = 0;
 let lastHitRectKey = "";
 let ambientIdleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -176,18 +176,16 @@ function syncNativeHitRect(sample: PetCursorSample): void {
     sample.status === "emerged" ||
     sample.status === "speaking" ||
     sample.status === "chat";
-  if (!visible) {
+  const bounds = visible ? live2dStage.value?.getVisibleModelBounds() : null;
+  if (!bounds) {
     if (lastHitRectKey !== "empty") {
       lastHitRectKey = "empty";
       // Report an empty hit rect while tucked/peeking so double-clicks near
       // the screen edge in other apps never pop up the main window.
-      void windowController.reportHitRect({ left: 0, top: 0, right: 0, bottom: 0 });
+      void windowController.reportHitRect(null);
     }
     return;
   }
-
-  const bounds = live2dStage.value?.getVisibleModelBounds();
-  if (!bounds) return;
 
   const left = Math.round(sample.windowRect.x + bounds.x * sample.scaleFactor);
   const top = Math.round(sample.windowRect.y + bounds.y * sample.scaleFactor);
@@ -351,20 +349,15 @@ function handleStagePointerMove(event: PointerEvent) {
   }
 
   const nextOffset = dragState.startAxisOffset + primaryDelta;
-  void windowController.dragTo(dragState.edge, nextOffset).then((anchor) => {
-    if (anchor && dragState) {
-      dragState.latestAnchor = anchor;
-    }
-  });
+  dragState.latestAnchor = windowController.dragTo(dragState.edge, nextOffset);
 }
 
 function handleStagePointerUp(event: PointerEvent) {
   if (!dragState || dragState.pointerId !== event.pointerId) return;
   const finished = dragState;
   dragState = null;
-  (event.currentTarget as HTMLElement | null)?.releasePointerCapture?.(
-    event.pointerId,
-  );
+  const host = event.currentTarget as HTMLElement | null;
+  if (host?.hasPointerCapture(event.pointerId)) host.releasePointerCapture(event.pointerId);
 
   if (finished.moved) {
     dragging.value = false;
@@ -381,6 +374,7 @@ function handleStagePointerUp(event: PointerEvent) {
   }
 
   // Gentle tactile headpat / poke reaction on single click.
+  if (event.type !== "pointerup") return;
   if (!store.speaking) {
     const reaction = PAT_REACTIONS[patReactionIndex % PAT_REACTIONS.length]!;
     patReactionIndex += 1;
@@ -395,6 +389,7 @@ function handleStagePointerUp(event: PointerEvent) {
 function handleStageContextMenu(event: MouseEvent) {
   const target = event.target as HTMLElement | null;
   if (target?.closest(INTERACTIVE_UI_SELECTOR)) return;
+  event.preventDefault();
 
   const menuWidth = 156;
   const menuHeight = 200;
@@ -447,19 +442,21 @@ function handleKeyDown(event: KeyboardEvent) {
   }
 }
 
+// Snapshot delivery replaces petRuntime even when the layout hasn't changed.
+// Compare individual values so a message can't reset hover or refocus chat.
 watch(
-  () => [
-    store.petRuntime.status,
-    store.petRuntime.clickThrough,
-    store.petRuntime.interactionMode,
-    store.localConfig.windowState.width,
-    store.localConfig.windowState.height,
-    store.localConfig.windowState.x,
-    store.localConfig.windowState.y,
-    store.localConfig.windowState.edge,
-    store.localConfig.windowState.exposedPx,
-    store.localConfig.windowState.alwaysOnTop,
-  ] as const,
+  [
+    () => store.petRuntime.status,
+    () => store.petRuntime.clickThrough,
+    () => store.petRuntime.interactionMode,
+    () => store.localConfig.windowState.width,
+    () => store.localConfig.windowState.height,
+    () => store.localConfig.windowState.x,
+    () => store.localConfig.windowState.y,
+    () => store.localConfig.windowState.edge,
+    () => store.localConfig.windowState.exposedPx,
+    () => store.localConfig.windowState.alwaysOnTop,
+  ],
   () => queueWindowUpdate(),
   { immediate: true },
 );
@@ -499,14 +496,16 @@ onMounted(async () => {
     store.pluginSurfaceRevision = update.revision;
   });
   unlistenRuntimeSnapshots = await listenForRuntimeSnapshots((snapshot) => {
-    snapshotReceived = true;
+    // A regular runtime update can arrive before the initial state response.
+    // Keep retrying until the pet has also received the plugin surfaces.
+    if (snapshot.pluginSurfaces !== undefined) fullSnapshotReceived = true;
     store.applyRuntimeSnapshot(snapshot);
   });
   await sendPetWindowCommand({ type: "request_state" });
   for (const delay of [250, 1000]) {
     stateRequestTimers.push(
       setTimeout(() => {
-        if (!snapshotReceived) {
+        if (!fullSnapshotReceived) {
           void sendPetWindowCommand({ type: "request_state" });
         }
       }, delay),
@@ -542,7 +541,8 @@ onBeforeUnmount(() => {
     @pointermove="handleStagePointerMove"
     @pointerup="handleStagePointerUp"
     @pointercancel="handleStagePointerUp"
-    @contextmenu.prevent="handleStageContextMenu"
+    @lostpointercapture="handleStagePointerUp"
+    @contextmenu="handleStageContextMenu"
     @dblclick="handleStageDoubleClick"
   >
     <Live2DStage

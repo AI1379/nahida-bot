@@ -3,6 +3,7 @@ import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
 import {
   currentMonitor,
   getCurrentWindow,
+  monitorFromPoint,
   primaryMonitor,
 } from "@tauri-apps/api/window";
 
@@ -55,6 +56,7 @@ export class PetWindowController {
   private applyingUpdate = false;
   private disposed = false;
   private dragging = false;
+  private pendingDrag: PhysicalPoint | null = null;
 
   // Cached native window state to skip redundant Win32/Tauri mutations.
   private lastSizeKey = "";
@@ -155,11 +157,11 @@ export class PetWindowController {
     this.cancelCurrentUpdate();
   }
 
-  async dragTo(
+  dragTo(
     edge: DesktopWindowState["edge"],
     logicalAxisOffset: number,
-  ): Promise<{ x: number | null; y: number | null } | null> {
-    if (this.disposed || !isTauri() || !this.lastWorkArea || !this.lastPhysicalSize) {
+  ): { x: number | null; y: number | null } | null {
+    if (!this.dragging || !isTauri() || !this.lastWorkArea || !this.lastPhysicalSize) {
       return null;
     }
     const scale = this.lastScaleFactor;
@@ -176,9 +178,10 @@ export class PetWindowController {
       anchor,
       scale,
     );
-    const appWindow = getCurrentWindow();
-    this.lastPosition = target;
-    await appWindow.setPosition(new PhysicalPosition(target.x, target.y));
+    // Pointer-up may precede the native IPC reply. Return the clamped anchor
+    // now and coalesce outstanding moves in the same queue as layout writes.
+    this.pendingDrag = target;
+    if (!this.applyingUpdate) void this.drainUpdates();
     const clampedLogicalY = Math.round((target.y - this.lastWorkArea.y) / scale);
     const clampedLogicalX = Math.round((target.x - this.lastWorkArea.x) / scale);
     return edge === "left" || edge === "right"
@@ -188,6 +191,7 @@ export class PetWindowController {
 
   endDrag(): void {
     this.dragging = false;
+    if (!this.applyingUpdate && this.pendingUpdate) void this.drainUpdates();
   }
 
   getLastMetrics(): {
@@ -210,6 +214,7 @@ export class PetWindowController {
   dispose(): void {
     this.disposed = true;
     this.dragging = false;
+    this.pendingDrag = null;
     this.pendingUpdate = null;
     this.activeSlide = null;
     this.cancelCurrentUpdate();
@@ -223,10 +228,17 @@ export class PetWindowController {
   private async drainUpdates(): Promise<void> {
     this.applyingUpdate = true;
     try {
-      while (!this.disposed && this.pendingUpdate) {
+      while (!this.disposed) {
+        if (this.pendingDrag) {
+          const target = this.pendingDrag;
+          this.pendingDrag = null;
+          await getCurrentWindow().setPosition(new PhysicalPosition(target.x, target.y));
+          this.lastPosition = target;
+          continue;
+        }
+        if (this.dragging || !this.pendingUpdate) break;
         const update = this.pendingUpdate;
         this.pendingUpdate = null;
-        if (this.dragging) continue;
         await this.apply(
           update.runtime,
           update.windowState,
@@ -237,7 +249,7 @@ export class PetWindowController {
       console.error("Failed to update the pet window", error);
     } finally {
       this.applyingUpdate = false;
-      if (!this.disposed && this.pendingUpdate && !this.dragging) {
+      if (!this.disposed && (this.pendingDrag || (this.pendingUpdate && !this.dragging))) {
         void this.drainUpdates();
       }
     }
@@ -281,7 +293,13 @@ export class PetWindowController {
     const token = ++this.animationToken;
 
     const appWindow = getCurrentWindow();
-    const monitor = (await currentMonitor()) ?? (await primaryMonitor());
+    // A tucked window can lie mostly on the adjacent display. Resolve its
+    // original work area again, falling back if that display was removed.
+    const previous = this.lastWorkArea;
+    const owner = previous && this.lastClipKey !== "none"
+      ? await monitorFromPoint(previous.x + previous.width / 2, previous.y + previous.height / 2)
+      : null;
+    const monitor = owner ?? (await currentMonitor()) ?? (await primaryMonitor());
     if (!monitor || token !== this.animationToken) return;
 
     const logicalSize = new LogicalSize(windowState.width, windowState.height);
@@ -317,14 +335,9 @@ export class PetWindowController {
 
     if (windowState.alwaysOnTop !== this.lastAlwaysOnTop) {
       await appWindow.setAlwaysOnTop(windowState.alwaysOnTop);
+      this.lastClickThrough = null;
       if (token !== this.animationToken) return;
       this.lastAlwaysOnTop = windowState.alwaysOnTop;
-    }
-
-    if (runtime.clickThrough !== this.lastClickThrough) {
-      await this.applyClickThroughNative(appWindow, runtime.clickThrough);
-      if (token !== this.animationToken) return;
-      this.lastClickThrough = runtime.clickThrough;
     }
 
     const previousStatus = this.lastStatus;
@@ -355,6 +368,12 @@ export class PetWindowController {
       this.initialized = true;
     }
 
+    // tao rewrites extended styles on show and on topmost changes.
+    if (runtime.clickThrough !== this.lastClickThrough) {
+      await this.setDynamicClickThrough(runtime.clickThrough);
+      if (token !== this.animationToken) return;
+    }
+
     const isPeekGlide =
       this.initialized &&
       ((previousStatus === "hidden" && runtime.status === "peek") ||
@@ -380,19 +399,17 @@ export class PetWindowController {
         durationMs: desktopWindowDefaults.peekSlideDurationMs,
         token,
       });
-    } else if (
-      !this.lastPosition ||
-      this.lastPosition.x !== target.x ||
-      this.lastPosition.y !== target.y
-    ) {
-      await appWindow.setPosition(new PhysicalPosition(target.x, target.y));
-      if (token !== this.animationToken) return;
-      this.lastPosition = target;
+    } else {
+      if (this.lastPosition?.x !== target.x || this.lastPosition.y !== target.y) {
+        await appWindow.setPosition(new PhysicalPosition(target.x, target.y));
+        this.lastPosition = target;
+        if (token !== this.animationToken) return;
+      }
       await this.applyClipNative(workArea, target, physicalSize);
     }
     if (token !== this.animationToken) return;
 
-    if (runtime.interactionMode === "interactive" && focusOnInteractive) {
+    if (runtime.interactionMode === "interactive" && previousStatus !== "chat" && focusOnInteractive) {
       await appWindow.setFocus();
     }
   }
@@ -431,8 +448,8 @@ export class PetWindowController {
           y: Math.round(start.y + (target.y - start.y) * eased),
         };
         await appWindow.setPosition(new PhysicalPosition(nextPos.x, nextPos.y));
-        if (token !== this.animationToken) return;
         this.lastPosition = nextPos;
+        if (token !== this.animationToken) return;
         await this.applyClipNative(workArea, nextPos, physicalSize);
         if (token !== this.animationToken) return;
         if (progress >= 1) break;

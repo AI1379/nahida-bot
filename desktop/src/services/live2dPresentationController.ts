@@ -127,6 +127,7 @@ export class Live2DPresentationController {
   private motionIntentCounter = 0;
   private readonly motionSessionId = createMotionSessionId();
   private motionRequestGeneration = 0;
+  private expressionRequestGeneration = 0;
   private presentationRequestGeneration = 0;
   private audioEnergy = 0;
   private activeMotionPlanId: string | null = null;
@@ -247,9 +248,12 @@ export class Live2DPresentationController {
     expressionKey: string,
     fallbackEmotion: DisplayEmotion,
   ): Promise<Live2DExpressionResolution> {
+    const generation = ++this.expressionRequestGeneration;
     const candidates = this.expressionCandidates(expressionKey, fallbackEmotion);
     for (const candidate of candidates) {
-      if (await this.renderer.applyExpression(candidate.name)) {
+      const applied = await this.renderer.applyExpression(candidate.name);
+      if (generation !== this.expressionRequestGeneration) break;
+      if (applied) {
         return {
           requestedKey: expressionKey,
           fallbackEmotion,
@@ -262,7 +266,10 @@ export class Live2DPresentationController {
 
     // Models without an explicit neutral .exp3.json (such as the bundled Nahida
     // rig) still need resetExpression() so prior expressions do not stay stuck.
-    if (expressionKey === "neutral" || fallbackEmotion === "neutral") {
+    if (
+      generation === this.expressionRequestGeneration &&
+      (expressionKey === "neutral" || fallbackEmotion === "neutral")
+    ) {
       this.renderer.resetExpression?.();
     }
 
@@ -285,7 +292,9 @@ export class Live2DPresentationController {
     this.presentationRequestGeneration += 1;
     const requestGeneration = ++this.motionRequestGeneration;
     this.clearExpressionTimers();
-    this.preparedPlayback = null;
+    // A segment with a disabled or unavailable gesture still starts the
+    // prepared expression and lip sync. A new non-prepared request cancels both.
+    this.preparedPlayback = prepareOnly ? () => false : null;
     this.preparationGeneration = prepareOnly ? requestGeneration : null;
     this.activeMotionPlanId = null;
     const attempts: Live2DMotionAttempt[] = [];
@@ -426,6 +435,7 @@ export class Live2DPresentationController {
 
   dispose(): void {
     this.presentationRequestGeneration += 1;
+    this.expressionRequestGeneration += 1;
     this.motionRequestGeneration += 1;
     this.preparedPlayback = null;
     this.preparedExpression = null;
@@ -505,10 +515,11 @@ export class Live2DPresentationController {
     );
     if (applied && options.expressionKey) {
       void this.applyExpression(options.expressionKey, "happy").catch(() => undefined);
+      const generation = this.expressionRequestGeneration;
       const restoreMs = options.restoreExpressionMs ?? Math.max(1200, validated.durationMs + 250);
       const timer = setTimeout(() => {
         this.expressionTimers.delete(timer);
-        if (this.renderMode !== "speaking") {
+        if (generation === this.expressionRequestGeneration && this.renderMode !== "speaking") {
           void this.applyExpression("neutral", "neutral").catch(() => undefined);
         }
       }, restoreMs);

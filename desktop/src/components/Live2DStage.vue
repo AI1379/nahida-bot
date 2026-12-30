@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 
 import type { DisplayEmotion, DisplayMotion } from "@/domain/displayPlan";
 import type { MotionPrimitiveName } from "@/domain/motionPrimitives";
@@ -64,8 +64,10 @@ const emit = defineEmits<{
 }>();
 
 const live2dHost = ref<HTMLElement | null>(null);
-const renderer = ref<WebLive2DRenderer | null>(null);
-const controller = ref<Live2DPresentationController | null>(null);
+const fallbackBody = ref<HTMLElement | null>(null);
+// Keep Pixi objects and ticker callbacks on the same unproxied instances.
+const renderer = shallowRef<WebLive2DRenderer | null>(null);
+const controller = shallowRef<Live2DPresentationController | null>(null);
 const loadState = ref<"loading" | "ready" | "fallback">("loading");
 const loadError = ref("");
 const debugOpen = ref(
@@ -357,11 +359,16 @@ function setGazeTarget(x: number | null, y: number | null): void {
 }
 
 function hitTestClientPoint(clientX: number, clientY: number): boolean {
+  if (fallbackBody.value) {
+    const rect = fallbackBody.value.getBoundingClientRect();
+    return clientX >= rect.left && clientX < rect.right && clientY >= rect.top && clientY < rect.bottom;
+  }
   if (loadState.value !== "ready") return false;
   return renderer.value?.hitTestClientPoint(clientX, clientY) ?? false;
 }
 
 function getVisibleModelBounds() {
+  if (fallbackBody.value) return fallbackBody.value.getBoundingClientRect();
   if (loadState.value !== "ready") return null;
   return renderer.value?.getVisibleModelBounds() ?? null;
 }
@@ -448,7 +455,7 @@ onBeforeUnmount(() => {
       :data-motion="props.motion"
     >
       <div class="avatar__halo"></div>
-      <div class="avatar__body">
+      <div ref="fallbackBody" class="avatar__body">
         <div class="avatar__leaf avatar__leaf--left"></div>
         <div class="avatar__leaf avatar__leaf--right"></div>
         <div class="avatar__face">

@@ -128,13 +128,16 @@ export function useDesktopRuntimeController(
 
   function schedulePresentationRecovery() {
     clearPresentationRecoveryTimers();
+    const { bubbleText, emotion, expressionKey } = store.petRuntime;
     subtitleLingerTimer = setTimeout(() => {
       subtitleLingerTimer = null;
-      store.clearLingeringSubtitle();
+      if (store.petRuntime.bubbleText === bubbleText) store.clearLingeringSubtitle();
     }, presentationTimingDefaults.subtitleLingerMs);
     expressionResetTimer = setTimeout(() => {
       expressionResetTimer = null;
-      store.resetIdleExpression();
+      if (store.petRuntime.emotion === emotion && store.petRuntime.expressionKey === expressionKey) {
+        store.resetIdleExpression();
+      }
     }, presentationTimingDefaults.expressionResetDelayMs);
   }
   // `eventSource` is the live source the controller is currently bound to.
@@ -680,13 +683,12 @@ export function useDesktopRuntimeController(
     // lastEventAt re-arms the timers when activity happens without a status
     // change (e.g. a reply playing inside chat keeps the chat session alive);
     // petTriggers re-arms them when the user edits the trigger settings.
-    () =>
-      [
-        store.petRuntime.status,
-        store.petRuntime.lastEventAt,
-      store.readingBubble?.id,
-        store.localConfig.petTriggers,
-      ] as const,
+    [
+      () => store.petRuntime.status,
+      () => store.petRuntime.lastEventAt,
+      () => store.readingBubble?.id,
+      () => store.localConfig.petTriggers,
+    ] as const,
     ([status]) => schedulePetState(status),
     { immediate: true },
   );
