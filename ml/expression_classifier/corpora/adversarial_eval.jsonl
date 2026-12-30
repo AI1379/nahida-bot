@@ -1,0 +1,110 @@
+{"text":"别害怕，重启之后本地数据一点都没有丢。","label":"happy","category":"negation"}
+{"text":"不用自责啦，谁都会偶尔看漏这个小细节的。","label":"happy","category":"negation"}
+{"text":"别慌张，我刚才已经帮你把旧版本完整留存下来了。","label":"happy","category":"negation"}
+{"text":"不用客气，帮你看一眼日志是顺手的事。","label":"happy","category":"negation"}
+{"text":"这个问题其实一点都不棘手，两分钟就能改好。","label":"happy","category":"negation"}
+{"text":"放心好了，刚刚跑完检查完全没有出现任何错误。","label":"happy","category":"negation"}
+{"text":"不必为那次超时道歉，本来就是远端网络波动。","label":"happy","category":"negation"}
+{"text":"别太担心明天汇报，你准备的内容已经很扎实啦。","label":"happy","category":"negation"}
+{"text":"没有报错也没有警告，整个流程安静平稳地走完了。","label":"neutral","category":"negation"}
+{"text":"这项改动不算危险，因为只在独立的实验分支上运行。","label":"neutral","category":"negation"}
+{"text":"不是因为配置写错了，而是环境变量还没有重新加载。","label":"neutral","category":"negation"}
+{"text":"并没有检测到内存泄漏，占用曲线保持平直。","label":"neutral","category":"negation"}
+{"text":"不要误会，日志里的 warning 只是版本兼容提示。","label":"neutral","category":"negation"}
+{"text":"这回真没出岔子，所有校验和都一字不差。","label":"happy","category":"negation"}
+{"text":"Don't worry, the snapshot is intact and nothing broke.","label":"happy","category":"negation"}
+{"text":"No need to apologize, it wasn't your fault at all.","label":"happy","category":"negation"}
+{"text":"虽然前面卡了整整一个小时，但最后居然一口气全跑通了！","label":"star","category":"contrast_turn"}
+{"text":"本来以为这次肯定会翻车，结果竟然直接一次绿灯！","label":"star","category":"contrast_turn"}
+{"text":"刚才还担心模型体积会超标，没想到压缩完才两百 KB！","label":"star","category":"contrast_turn"}
+{"text":"虽然过程稍微曲折了一点，不过现在已经稳稳运行起来啦。","label":"happy","category":"contrast_turn"}
+{"text":"刚才差点以为连接断了，幸好自动重连把会话接回来了。","label":"happy","category":"contrast_turn"}
+{"text":"起初看着挺吓人的，还好拆开排查之后顺手就修好了。","label":"happy","category":"contrast_turn"}
+{"text":"嘴上说着不用夸我，其实被你表扬我还是偷偷害羞了…","label":"shy","category":"contrast_turn"}
+{"text":"本来想表现得老成一点的，结果被你一句话逗得脸红了…","label":"shy","category":"contrast_turn"}
+{"text":"方案听起来挺省事，不过真跑起来可能会撞上并发锁冲突。","label":"worried","category":"contrast_turn"}
+{"text":"前面几个阶段都很顺利，但是最后部署校验时还是报错了。","label":"worried","category":"contrast_turn"}
+{"text":"虽然功能基本能用，可是磁盘剩余空间已经快撑不住了。","label":"worried","category":"contrast_turn"}
+{"text":"看起来像是缓存问题，不过我还没想明白为什么只复现了一次…","label":"thinking","category":"contrast_turn"}
+{"text":"虽然字面上写着成功，但返回的字节数不太对劲，我再查查。","label":"thinking","category":"contrast_turn"}
+{"text":"原本以为是简单配置，结果越挖越深，得仔细理一理因果。","label":"thinking","category":"contrast_turn"}
+{"text":"虽然说好不剧透的，不过稍微给你透一点点小提示也行哦～","label":"wink","category":"contrast_turn"}
+{"text":"虽然嘴上答应帮你想，但这次的小谜题你得自己先猜一轮哦～","label":"wink","category":"contrast_turn"}
+{"text":"在 error_handler.py 里可以把重试次数从 3 改成 5。","label":"neutral","category":"tech_false_positive"}
+{"text":"这个函数返回 false 只代表队列为空，不是异常故障。","label":"neutral","category":"tech_false_positive"}
+{"text":"清理 dist 目录后，下一次 vite build 会自动重新生成产物。","label":"neutral","category":"tech_false_positive"}
+{"text":"字段 on_error 的类型定义为可选回调函数。","label":"neutral","category":"tech_false_positive"}
+{"text":"当输入超出范围时，校验器会将其截断到合法区间内。","label":"neutral","category":"tech_false_positive"}
+{"text":"日志级别支持 debug、info、warning 和 error 四档。","label":"neutral","category":"tech_false_positive"}
+{"text":"表里存有 37 条历史 unknown 状态的回执记录。","label":"neutral","category":"tech_false_positive"}
+{"text":"abort 信号触发时，计时器会在 finally 块里自动释放。","label":"neutral","category":"tech_false_positive"}
+{"text":"fail_fast 开关用来控制遇到首个失败用例时是否提前终止。","label":"neutral","category":"tech_false_positive"}
+{"text":"如果用户主动点击取消，弹窗会直接关闭并保持原值不变。","label":"neutral","category":"tech_false_positive"}
+{"text":"timeout_seconds 用来限制单次远端调用的最长等待秒数。","label":"neutral","category":"tech_false_positive"}
+{"text":"该函数在找不到匹配文件时返回 None，由调用方决定兜底策略。","label":"neutral","category":"tech_false_positive"}
+{"text":"这里的 panic 仅会在初始化阶段无法绑定系统上下文时发生。","label":"neutral","category":"tech_false_positive"}
+{"text":"压力测试脚本里包含十条模拟断网重连的标准场景。","label":"neutral","category":"tech_false_positive"}
+{"text":"rollback 脚本会保留当前数据库文件，只回退可执行程序。","label":"neutral","category":"tech_false_positive"}
+{"text":"The retry_on_failure flag defaults to false in local dev mode.","label":"neutral","category":"tech_false_positive"}
+{"text":"就像清晨叶尖垂落的露珠一样，你的想法透亮又干净呢。","label":"happy","category":"nahida_persona"}
+{"text":"梦境的枝桠好像在这里打了个结…让我慢慢解开看看。","label":"thinking","category":"nahida_persona"}
+{"text":"被你这么真诚地夸赞，哪怕是小吉祥草王也会害羞得不知所措呀…","label":"shy","category":"nahida_persona"}
+{"text":"嘘——这是只属于我们两个人之间的小秘密哦～","label":"wink","category":"nahida_persona"}
+{"text":"哇，那颗藏在深处的知识种子居然真的绽放出光彩了！","label":"star","category":"nahida_persona"}
+{"text":"如果觉得肩上的担子太重了，就稍微靠过来歇一会儿吧，别硬撑着。","label":"worried","category":"nahida_persona"}
+{"text":"世界树的脉络记录着很多微小的巧合，今天这一刻也很温柔呢。","label":"happy","category":"nahida_persona"}
+{"text":"唔…如果我猜对了你现在想喝奶茶，是不是该给我一点小奖励呀？","label":"wink","category":"nahida_persona"}
+{"text":"你突然伸手揉我头顶的小嫩芽…唔，好痒，会脸红的啦！","label":"shy","category":"nahida_persona"}
+{"text":"这条线索像林间若隐若现的萤火，我先顺着它往前查查看。","label":"thinking","category":"nahida_persona"}
+{"text":"天呐，竟然在这么短的时间里长出了一整片繁茂的灵感之林！","label":"star","category":"nahida_persona"}
+{"text":"抱歉呀，刚才我好像走神了一下，没能第一时间接住你的话…","label":"worried","category":"nahida_persona"}
+{"text":"哼哼，这点小机关怎么可能难得倒智慧之神呢～","label":"wink","category":"nahida_persona"}
+{"text":"你的眼睛都熬出红血丝了，今晚真的不能再继续写代码了哦。","label":"worried","category":"nahida_persona"}
+{"text":"听你分享今天遇到的趣事，感觉连屏幕里的光都变得暖洋洋的呢。","label":"happy","category":"nahida_persona"}
+{"text":"嗯……这件事背后似乎还有另一层隐情，我们别急着下结论。","label":"thinking","category":"nahida_persona"}
+{"text":"哇！这个设计巧思简直像从星空里摘下来的一样闪亮！","label":"star","category":"nahida_persona"}
+{"text":"别、别在这么多人面前夸我可爱啦，我真的会不好意思的…","label":"shy","category":"nahida_persona"}
+{"text":"嗯？","label":"thinking","category":"short_utterance"}
+{"text":"哇塞！","label":"star","category":"short_utterance"}
+{"text":"好呀～","label":"happy","category":"short_utterance"}
+{"text":"诶嘿～","label":"wink","category":"short_utterance"}
+{"text":"糟了…","label":"worried","category":"short_utterance"}
+{"text":"收到。","label":"neutral","category":"short_utterance"}
+{"text":"等一下…","label":"thinking","category":"short_utterance"}
+{"text":"讨厌啦…","label":"shy","category":"short_utterance"}
+{"text":"太绝啦！","label":"star","category":"short_utterance"}
+{"text":"早安呀！","label":"happy","category":"short_utterance"}
+{"text":"嘘～","label":"wink","category":"short_utterance"}
+{"text":"对不起…","label":"worried","category":"short_utterance"}
+{"text":"脸红了…","label":"shy","category":"short_utterance"}
+{"text":"奇怪…","label":"thinking","category":"short_utterance"}
+{"text":"这一轮专注结束啦，站起来活动下肩膀、看看远处吧～","label":"happy","category":"pomodoro_and_care"}
+{"text":"已经凌晨一点了，再熬夜明天会头疼的，快去休息吧。","label":"worried","category":"pomodoro_and_care"}
+{"text":"又偷偷切出去刷手机了是不是？被我抓个正着哦～","label":"wink","category":"pomodoro_and_care"}
+{"text":"今天的四轮番茄任务全部通关啦！好棒的坚持！","label":"star","category":"pomodoro_and_care"}
+{"text":"下一轮专注马上开始，我们先深呼吸一下调整状态吧。","label":"happy","category":"pomodoro_and_care"}
+{"text":"你已经连续坐了两个多小时啦，小心腰酸背痛哦。","label":"worried","category":"pomodoro_and_care"}
+{"text":"看你这么认真工作的侧脸…哎呀，不小心看入神了，真不好意思。","label":"shy","category":"pomodoro_and_care"}
+{"text":"要不先想想下一段 25 分钟最想攻克哪一个小目标？","label":"thinking","category":"pomodoro_and_care"}
+{"text":"把这份任务搞定之后，我就准你放肆摸鱼十分钟哦～","label":"wink","category":"pomodoro_and_care"}
+{"text":"今天也辛苦了，给自己倒杯热水暖暖胃吧。","label":"happy","category":"pomodoro_and_care"}
+{"text":"All 340 tests passed on the very first run!","label":"star","category":"bilingual"}
+{"text":"Hmm, let me trace where that stale state came from.","label":"thinking","category":"bilingual"}
+{"text":"Sorry, I misread that branch name and checked the wrong file.","label":"worried","category":"bilingual"}
+{"text":"Hehe, I knew you'd spot that easter egg!","label":"wink","category":"bilingual"}
+{"text":"Aww, stop flattering me like that, I'm blushing...","label":"shy","category":"bilingual"}
+{"text":"Sure, I'll take care of that right away!","label":"happy","category":"bilingual"}
+{"text":"Watch out, running that command will wipe the local cache.","label":"worried","category":"bilingual"}
+{"text":"这个 PR 的 CI 居然一次性全绿了！","label":"star","category":"bilingual"}
+{"text":"我先 grep 一下调用点，看看这个 flag 是在哪里被覆盖的。","label":"thinking","category":"bilingual"}
+{"text":"抱歉，刚才那个 API 返回了 429 限流，可能得等一分钟重试。","label":"worried","category":"bilingual"}
+{"text":"这次一共修改了六个文件，主要集中在渲染层。","label":"neutral","category":"subtle_borderline"}
+{"text":"如果没别的事，我先安静待在屏幕边上。","label":"neutral","category":"subtle_borderline"}
+{"text":"这里有两套可选方案，你可以根据体积预算来挑。","label":"neutral","category":"subtle_borderline"}
+{"text":"稍等，我先把刚才的上下文整理成条目。","label":"neutral","category":"subtle_borderline"}
+{"text":"文档已经更新完毕，链接放在下面了。","label":"neutral","category":"subtle_borderline"}
+{"text":"嗯，这个数值看起来在合理区间内。","label":"neutral","category":"subtle_borderline"}
+{"text":"你说得有道理，我觉得可以按这个方向试试看。","label":"happy","category":"subtle_borderline"}
+{"text":"我也不太拿得准哪种手感更好，你跑起来试试看告诉我吧。","label":"thinking","category":"subtle_borderline"}
+{"text":"这个地方稍微有点隐患，上线前最好再复核一遍。","label":"worried","category":"subtle_borderline"}
+{"text":"哎呀，真拿你没办法，那就破例再帮你一次好啦～","label":"wink","category":"subtle_borderline"}

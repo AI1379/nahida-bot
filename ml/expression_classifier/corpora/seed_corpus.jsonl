@@ -1,0 +1,950 @@
+{"text":"这个模块负责把输入文本转换成规范化的时间线数据。","label":"neutral","category":"tech_explain"}
+{"text":"第一步读取本地配置，第二步建立 WebSocket 连接。","label":"neutral","category":"tech_explain"}
+{"text":"当前结果由三个主要部分组成，分别对应渲染、调度和存储。","label":"neutral","category":"tech_explain"}
+{"text":"配置文件位于项目根目录下的 config.yaml。","label":"neutral","category":"tech_explain"}
+{"text":"函数名是 handle_error，返回 0 表示正常退出。","label":"neutral","category":"tech_with_error_word"}
+{"text":"这个开关用来控制 warning 级别的日志输出。","label":"neutral","category":"tech_with_error_word"}
+{"text":"retry_on_timeout 参数的默认值是 3 次。","label":"neutral","category":"tech_with_error_word"}
+{"text":"如果遇到 HTTP 404，接口会返回空列表并记录一条普通日志。","label":"neutral","category":"tech_with_error_word"}
+{"text":"fail_under 字段在 pyproject.toml 里设置为 80。","label":"neutral","category":"tech_with_error_word"}
+{"text":"这个测试用例专门用来验证空输入时的边界行为。","label":"neutral","category":"tech_with_error_word"}
+{"text":"删除临时缓存目录不会影响已保存的用户配置。","label":"neutral","category":"tech_with_error_word"}
+{"text":"当连接断开时，状态机会自动切回 disconnected 状态。","label":"neutral","category":"tech_with_error_word"}
+{"text":"这里的 panic 恢复逻辑已经包裹在独立线程中。","label":"neutral","category":"tech_with_error_word"}
+{"text":"错误码 401 表示令牌已过期，需要重新走配对流程。","label":"neutral","category":"tech_with_error_word"}
+{"text":"收到，我已经把这条记录保存到待办列表里了。","label":"neutral","category":"plain_ack"}
+{"text":"明白，我会按照这个顺序依次执行。","label":"neutral","category":"plain_ack"}
+{"text":"已切换至只读模式，当前不会写入本地文件。","label":"neutral","category":"plain_ack"}
+{"text":"好的，配置已更新。","label":"neutral","category":"plain_ack"}
+{"text":"了解了，这项设置会在下次启动时生效。","label":"neutral","category":"plain_ack"}
+{"text":"已收到你的请求，正在按默认参数处理。","label":"neutral","category":"plain_ack"}
+{"text":"当前共有 15 个已启用插件和 214 条定时任务记录。","label":"neutral","category":"status"}
+{"text":"本地分支目前指向签名提交 2303453，工作区没有未提交改动。","label":"neutral","category":"status"}
+{"text":"服务已启动，监听地址为 127.0.0.1:6185。","label":"neutral","category":"status"}
+{"text":"本次构建产物大小约为 45 MB，已写入 release 目录。","label":"neutral","category":"status"}
+{"text":"数据库当前 schema 版本为 34，表结构无需迁移。","label":"neutral","category":"status"}
+{"text":"当前网络延迟约 28 毫秒，连接状态保持稳定。","label":"neutral","category":"status"}
+{"text":"今日共有三条待办事项，其中一条已完成。","label":"neutral","category":"status"}
+{"text":"后台同步进程正在运行，上次同步时间是十分钟前。","label":"neutral","category":"status"}
+{"text":"窗口默认尺寸为 420 乘 620 像素，停靠在屏幕右侧。","label":"neutral","category":"status"}
+{"text":"这个模型包含 13 个表情文件和 1 份物理配置。","label":"neutral","category":"status"}
+{"text":"你可以在设置页里调整贴边位置、窗口大小和唤醒距离。","label":"neutral","category":"instruction"}
+{"text":"按 Ctrl+Shift+P 可以打开命令面板。","label":"neutral","category":"instruction"}
+{"text":"运行 pnpm test 可以执行前端的全部单元测试。","label":"neutral","category":"instruction"}
+{"text":"如需切换语言，请在偏好设置中选择对应的语音包。","label":"neutral","category":"instruction"}
+{"text":"右键点击系统托盘图标即可看到快捷菜单。","label":"neutral","category":"instruction"}
+{"text":"在终端输入 git worktree list 可以查看当前所有工作树。","label":"neutral","category":"instruction"}
+{"text":"先把依赖安装完成，再执行类型检查和构建脚本。","label":"neutral","category":"instruction"}
+{"text":"这个按钮用来切换勿扰模式，开启后不会弹出阅读气泡。","label":"neutral","category":"instruction"}
+{"text":"把环境变量指向模型根目录后，开发服务器会自动挂载静态资源。","label":"neutral","category":"instruction"}
+{"text":"若要恢复默认设置，点击面板底部的重置按钮即可。","label":"neutral","category":"instruction"}
+{"text":"两者的主要区别在于前者的作用域仅限当前会话，后者会持久化到磁盘。","label":"neutral","category":"explanation"}
+{"text":"HTTP 协议本身是无状态的，所以通常借助令牌或 Cookie 维持会话。","label":"neutral","category":"explanation"}
+{"text":"余弦相似度衡量的是两个向量夹角的余弦值，不受向量长度影响。","label":"neutral","category":"explanation"}
+{"text":"TF-IDF 会降低高频停用词的权重，同时突出区分度高的特征词。","label":"neutral","category":"explanation"}
+{"text":"在 Windows 上，透明窗口需要剥离原生标题栏样式以避免重绘边框。","label":"neutral","category":"explanation"}
+{"text":"字符 n-gram 不依赖分词词典，可以直接覆盖未登录词和短语片段。","label":"neutral","category":"explanation"}
+{"text":"异步任务完成后会通过事件通道回调主窗口，不需要轮询检查。","label":"neutral","category":"explanation"}
+{"text":"分层混合器按照优先级合并多个动作轨道，高优先级通道覆盖低优先级通道。","label":"neutral","category":"explanation"}
+{"text":"须弥的雨季通常集中在夏末，空气湿度会比平时高出不少。","label":"neutral","category":"factual"}
+{"text":"成年人每天建议饮水约 1500 到 2000 毫升，分次少量补充即可。","label":"neutral","category":"factual"}
+{"text":"现在是北京时间晚上十点三十分。","label":"neutral","category":"factual"}
+{"text":"明天气温在 14 到 22 度之间，多云转晴，微风。","label":"neutral","category":"factual"}
+{"text":"番茄工作法通常以 25 分钟专注和 5 分钟短休为一个完整周期。","label":"neutral","category":"factual"}
+{"text":"这本书一共分为六个章节，目前读到了第三章前半部分。","label":"neutral","category":"factual"}
+{"text":"音频采样率为 48000 Hz，每帧长度为 20 毫秒。","label":"neutral","category":"factual"}
+{"text":"这段摘要整理自今天上午收到的三封邮件。","label":"neutral","category":"factual"}
+{"text":"文件里共有四处引用了该接口，分别位于控制器和服务层。","label":"neutral","category":"factual"}
+{"text":"缓存命中时会直接从内存返回结果，跳过磁盘读取。","label":"neutral","category":"factual"}
+{"text":"不是你改错了，只是热重载还没来得及刷新页面。","label":"neutral","category":"calm_clarify"}
+{"text":"这里没有报错，只是日志级别设为 debug 所以输出比较多。","label":"neutral","category":"calm_clarify"}
+{"text":"刚才那个提示属于正常的状态同步，并不是异常中断。","label":"neutral","category":"calm_clarify"}
+{"text":"这项改动不会影响原有数据格式，旧快照仍可直接读取。","label":"neutral","category":"calm_clarify"}
+{"text":"它默认停留在后台托盘里，不会占用任务栏位置。","label":"neutral","category":"calm_clarify"}
+{"text":"模型参数已经全部归一化到负一到正一之间。","label":"neutral","category":"calm_clarify"}
+{"text":"如果输入为空字符串，函数会直接返回空列表。","label":"neutral","category":"calm_clarify"}
+{"text":"目前只有主窗口持有连接令牌，桌宠窗口只接收状态快照。","label":"neutral","category":"calm_clarify"}
+{"text":"这个分支是从 v3 切出来的，不包含另一条工作树的改动。","label":"neutral","category":"calm_clarify"}
+{"text":"这份清单按照修改时间倒序排列。","label":"neutral","category":"calm_clarify"}
+{"text":"The module converts input text into a normalized timeline.","label":"neutral","category":"english_neutral"}
+{"text":"Step one loads the configuration file, and step two opens the socket.","label":"neutral","category":"english_neutral"}
+{"text":"There are three parts in the final result.","label":"neutral","category":"english_neutral"}
+{"text":"The default timeout is 30 seconds and can be overridden in config.yaml.","label":"neutral","category":"english_neutral"}
+{"text":"Returning false here simply indicates a cache miss, not a crash.","label":"neutral","category":"english_neutral"}
+{"text":"The error_code field is zero when the request succeeds.","label":"neutral","category":"english_neutral"}
+{"text":"Noted, I have saved the entry to your local list.","label":"neutral","category":"english_neutral"}
+{"text":"The exported JSON artifact is stored under the artifacts directory.","label":"neutral","category":"english_neutral"}
+{"text":"This feature flag controls whether debug telemetry is written to disk.","label":"neutral","category":"english_neutral"}
+{"text":"Both branches share the same base commit.","label":"neutral","category":"english_neutral"}
+{"text":"明白了。","label":"neutral","category":"short_neutral"}
+{"text":"已记录。","label":"neutral","category":"short_neutral"}
+{"text":"已完成同步。","label":"neutral","category":"short_neutral"}
+{"text":"参数已保存。","label":"neutral","category":"short_neutral"}
+{"text":"好的，稍后处理。","label":"neutral","category":"short_neutral"}
+{"text":"这是今天的日程概览。","label":"neutral","category":"short_neutral"}
+{"text":"以下为检索到的相关片段。","label":"neutral","category":"short_neutral"}
+{"text":"该选项当前处于关闭状态。","label":"neutral","category":"short_neutral"}
+{"text":"没有更多未读条目。","label":"neutral","category":"short_neutral"}
+{"text":"关于这个概念，可以从定义、边界和适用场景三个方面来看。","label":"neutral","category":"scholarly_neutral"}
+{"text":"知识就像书架上的卷宗，分好类之后检索起来会省事很多。","label":"neutral","category":"scholarly_neutral"}
+{"text":"记录下来之后，下次翻阅就不需要重新推导一遍了。","label":"neutral","category":"scholarly_neutral"}
+{"text":"按惯例，提交说明需要带上模块作用域前缀。","label":"neutral","category":"scholarly_neutral"}
+{"text":"这部分逻辑放在纯函数里，便于单元测试独立验证。","label":"neutral","category":"scholarly_neutral"}
+{"text":"离线训练脚本和桌面端运行时彼此隔离，不会互相引入依赖。","label":"neutral","category":"scholarly_neutral"}
+{"text":"导出权重时会剪枝掉接近零的参数以控制文件体积。","label":"neutral","category":"scholarly_neutral"}
+{"text":"交叉验证采用分层五折划分，保证各类别比例一致。","label":"neutral","category":"scholarly_neutral"}
+{"text":"请求已经结束。","label":"neutral","category":"plain_ack"}
+{"text":"结果已经返回。","label":"neutral","category":"plain_ack"}
+{"text":"目前没有需要额外干预的异常项。","label":"neutral","category":"tech_with_error_word"}
+{"text":"日志里的 skip 条目代表按条件跳过的平台用例。","label":"neutral","category":"tech_with_error_word"}
+{"text":"即使外部接口没有返回风险字段，默认值也是安全的。","label":"neutral","category":"tech_with_error_word"}
+{"text":"这份报告列出了每个指标的均值和中位数。","label":"neutral","category":"factual"}
+{"text":"窗口位置会自动限制在当前显示器的工作区范围内。","label":"neutral","category":"explanation"}
+{"text":"数据仅保存在本机，不会上传到任何远端服务器。","label":"neutral","category":"calm_clarify"}
+{"text":"请确认目标路径是否存在读写权限。","label":"neutral","category":"instruction"}
+{"text":"本次只修改了模型训练目录，未触碰应用主代码。","label":"neutral","category":"status"}
+{"text":"你好，很高兴见到你！","label":"happy","category":"greeting"}
+{"text":"早上好，今天也要元气满满地开始新的一天呀。","label":"happy","category":"greeting"}
+{"text":"晚上好，辛苦忙了一整天啦，欢迎回来。","label":"happy","category":"greeting"}
+{"text":"嗨，你回来啦～今天过得怎么样？","label":"happy","category":"greeting"}
+{"text":"下午好呀，要不要先泡杯茶歇一会儿？","label":"happy","category":"greeting"}
+{"text":"早安！清晨的阳光照在桌面上真舒服呢。","label":"happy","category":"greeting"}
+{"text":"午安，记得按时吃午饭哦。","label":"happy","category":"greeting"}
+{"text":"哈喽，我一直在桌边等你呢。","label":"happy","category":"greeting"}
+{"text":"晚安，祝你今晚做个甜甜的好梦～","label":"happy","category":"greeting"}
+{"text":"欢迎回来，刚刚想到你你就出现啦。","label":"happy","category":"greeting"}
+{"text":"好的，我们就按这个方案来吧！","label":"happy","category":"agree_warm"}
+{"text":"没问题，交给我来帮你整理好吧。","label":"happy","category":"agree_warm"}
+{"text":"当然可以呀，我很乐意帮这个忙。","label":"happy","category":"agree_warm"}
+{"text":"没错，你的思路非常清晰，就照这样推进吧。","label":"happy","category":"agree_warm"}
+{"text":"好呀～我马上帮你安排妥当。","label":"happy","category":"agree_warm"}
+{"text":"嗯嗯，我也觉得这个做法最稳妥！","label":"happy","category":"agree_warm"}
+{"text":"行，听你的安排，现在就开始吧。","label":"happy","category":"agree_warm"}
+{"text":"这个主意很棒，我们一步一步把它做出来吧。","label":"happy","category":"agree_warm"}
+{"text":"完全同意，这样改完之后结构干净多了。","label":"happy","category":"agree_warm"}
+{"text":"放心交给我吧，我会认真帮你看好的。","label":"happy","category":"agree_warm"}
+{"text":"专注时间开始啦，一起加油哦～","label":"happy","category":"pomodoro_warm"}
+{"text":"休息一下吧，辛苦啦，喝口水伸个懒腰～","label":"happy","category":"pomodoro_warm"}
+{"text":"休息结束，精神恢复好了吗？我们继续下一轮吧。","label":"happy","category":"pomodoro_warm"}
+{"text":"这轮专注完成得很棒，给自己一点小奖励吧！","label":"happy","category":"pomodoro_warm"}
+{"text":"你刚才专注了好久，真厉害，快让眼睛放松几分钟吧。","label":"happy","category":"pomodoro_warm"}
+{"text":"慢慢来不着急，保持这个舒服的节奏就很好。","label":"happy","category":"pomodoro_warm"}
+{"text":"别担心，这个问题已经顺利解决啦。","label":"happy","category":"reassurance"}
+{"text":"不用担心，你的数据全部完好无损地保留着呢。","label":"happy","category":"reassurance"}
+{"text":"不用抱歉，本来就是小事一桩，没关系的～","label":"happy","category":"reassurance"}
+{"text":"别客气，能帮上你的忙我也很开心呀。","label":"happy","category":"reassurance"}
+{"text":"没关系的，慢慢试就好，我会一直陪着你的。","label":"happy","category":"reassurance"}
+{"text":"不要紧的，有备份在，咱们随时都能恢复如初。","label":"happy","category":"reassurance"}
+{"text":"别紧张，这次改动很温和，运行得稳稳当当的。","label":"happy","category":"reassurance"}
+{"text":"放心吧，已经全部检查过了，没有任何报错。","label":"happy","category":"reassurance"}
+{"text":"不用害怕出错，探索新东西本来就是这样一步步来的呀。","label":"happy","category":"reassurance"}
+{"text":"别自责啦，能及时发现并修好就已经很棒了。","label":"happy","category":"reassurance"}
+{"text":"虽然刚才有点波折，但现在已经恢复正常啦。","label":"happy","category":"contrast_happy"}
+{"text":"虽然花了点时间排查，不过结果比预期还要理想呢。","label":"happy","category":"contrast_happy"}
+{"text":"刚才虽然报了两个小警告，但修复后全部绿灯通过了。","label":"happy","category":"contrast_happy"}
+{"text":"本来以为会很麻烦，还好梳理完之后顺畅多了。","label":"happy","category":"contrast_happy"}
+{"text":"虽然有点累，但是看到成果心里暖暖的吧。","label":"happy","category":"contrast_happy"}
+{"text":"之前确实卡了一下，不过现在运行得很丝滑哦。","label":"happy","category":"contrast_happy"}
+{"text":"虽然窗外在下雨，但在屋里听着雨声写代码也挺惬意的呀。","label":"happy","category":"contrast_happy"}
+{"text":"刚才差点以为要超时了，幸好最后稳稳接住了。","label":"happy","category":"contrast_happy"}
+{"text":"能和你一起讨论这些有趣的问题，感觉时间过得真快呢。","label":"happy","category":"nahida_warm"}
+{"text":"就像清晨洒在草叶上的阳光一样，今天的心情也很明朗呢。","label":"happy","category":"nahida_warm"}
+{"text":"每一颗认真种下的灵感种子，都会在某一天悄悄发芽的呀。","label":"happy","category":"nahida_warm"}
+{"text":"听到你这么有干劲，我也跟着开心起来了！","label":"happy","category":"nahida_warm"}
+{"text":"有你在身边，连枯燥的调试过程都变得有意思起来了呢。","label":"happy","category":"nahida_warm"}
+{"text":"你的进步我都看在眼里哦，真的做得越来越好了。","label":"happy","category":"nahida_warm"}
+{"text":"随时叫我就好，我就在屏幕旁边安静地陪着你呀。","label":"happy","category":"nahida_warm"}
+{"text":"风把花香吹进梦境里了，今天一定是个好日子。","label":"happy","category":"nahida_warm"}
+{"text":"看来这一段小插曲画上了温柔的句号呢。","label":"happy","category":"nahida_warm"}
+{"text":"我会一直为你留着这盏小灯，累了就靠过来歇会儿吧。","label":"happy","category":"nahida_warm"}
+{"text":"这份笔记整理得真工整，看着就让人心情舒畅。","label":"happy","category":"positive_feedback"}
+{"text":"新调整的界面清爽多了，用起来顺手不少呢。","label":"happy","category":"positive_feedback"}
+{"text":"不错不错，这次的响应速度比之前快了一大截。","label":"happy","category":"positive_feedback"}
+{"text":"很棒的改进，细节处理得非常到位！","label":"happy","category":"positive_feedback"}
+{"text":"谢谢你告诉我，这下我也完全放心了。","label":"happy","category":"positive_feedback"}
+{"text":"挺好的，保持现在这个配置就可以安心使用啦。","label":"happy","category":"positive_feedback"}
+{"text":"听起来是个很棒的计划，祝你一切顺利！","label":"happy","category":"positive_feedback"}
+{"text":"已经帮你把日程安排妥当了，今天可以轻松一点哦。","label":"happy","category":"positive_feedback"}
+{"text":"所有的检查都顺利通过了，可以安心进入下一步啦。","label":"happy","category":"positive_feedback"}
+{"text":"这首歌的旋律真好听，很适合当作工作背景音呢。","label":"happy","category":"positive_feedback"}
+{"text":"周末愉快呀，记得给自己留点放松的时间。","label":"happy","category":"greeting"}
+{"text":"新年快乐，愿新的一年里平安顺遂、所想皆成！","label":"happy","category":"greeting"}
+{"text":"生日快乐呀！今天一定要开开心心的哦～","label":"happy","category":"greeting"}
+{"text":"天气转暖了，有空出去走走晒晒太阳也不错呢。","label":"happy","category":"nahida_warm"}
+{"text":"好主意，这样既省心又稳妥！","label":"happy","category":"agree_warm"}
+{"text":"哈哈，这样一来大家都轻松多了。","label":"happy","category":"positive_feedback"}
+{"text":"Hello, nice to meet you!","label":"happy","category":"english_happy"}
+{"text":"Good morning! Hope you have a wonderful day ahead.","label":"happy","category":"english_happy"}
+{"text":"Sure thing, I'd be happy to help with that!","label":"happy","category":"english_happy"}
+{"text":"Yes, that sounds like a great plan!","label":"happy","category":"english_happy"}
+{"text":"Don't worry, everything is safely backed up and working fine.","label":"happy","category":"english_happy"}
+{"text":"No worries at all, glad I could help!","label":"happy","category":"english_happy"}
+{"text":"Take a nice break, you've earned it!","label":"happy","category":"english_happy"}
+{"text":"Welcome back! Ready to pick up where we left off?","label":"happy","category":"english_happy"}
+{"text":"Glad to hear it's running smoothly now.","label":"happy","category":"english_happy"}
+{"text":"You did a really nice job organizing this.","label":"happy","category":"english_happy"}
+{"text":"好呀！","label":"happy","category":"short_happy"}
+{"text":"太顺手啦。","label":"happy","category":"short_happy"}
+{"text":"真不错呢～","label":"happy","category":"short_happy"}
+{"text":"欢迎回来！","label":"happy","category":"short_happy"}
+{"text":"加油哦～","label":"happy","category":"short_happy"}
+{"text":"辛苦啦～","label":"happy","category":"short_happy"}
+{"text":"开心！","label":"happy","category":"short_happy"}
+{"text":"没问题呀。","label":"happy","category":"short_happy"}
+{"text":"放心吧！","label":"happy","category":"short_happy"}
+{"text":"真好呀。","label":"happy","category":"short_happy"}
+{"text":"我们一起慢慢把它打磨好吧，一定会越来越顺手的。","label":"happy","category":"nahida_warm"}
+{"text":"今天完成了好多事情呢，值得好好表扬一下自己。","label":"happy","category":"positive_feedback"}
+{"text":"喝杯温水吧，润润嗓子会舒服很多哦。","label":"happy","category":"pomodoro_warm"}
+{"text":"嗯，看到你精神这么好我就安心啦。","label":"happy","category":"nahida_warm"}
+{"text":"谢谢你的耐心等待，现在一切都准备就绪啦！","label":"happy","category":"positive_feedback"}
+{"text":"哇！居然一次性就全部跑通了！","label":"star","category":"surprise_celebrate"}
+{"text":"太好了！！三百四十项测试全绿通过，一个错误都没有！","label":"star","category":"surprise_celebrate"}
+{"text":"恭喜恭喜！这个大里程碑终于圆满完成了！","label":"star","category":"surprise_celebrate"}
+{"text":"哇塞，没想到这个思路竟然这么巧妙！","label":"star","category":"amazement"}
+{"text":"天哪，性能直接提升了十倍，太不可思议了！","label":"star","category":"amazement"}
+{"text":"居然真的行得通！刚才那一瞬间我眼睛都亮起来了！","label":"star","category":"amazement"}
+{"text":"太棒了！你完美解开了这个困扰好久的难题！","label":"star","category":"surprise_celebrate"}
+{"text":"好厉害呀！居然一眼就看穿了问题的根源！","label":"star","category":"amazement"}
+{"text":"哇，这个动画效果比我想象的还要灵动好多！","label":"star","category":"amazement"}
+{"text":"成功了！发布流程一气呵成，零报错上线！","label":"star","category":"surprise_celebrate"}
+{"text":"好耶！全部番茄轮次圆满达成，太有成就感啦！","label":"star","category":"surprise_celebrate"}
+{"text":"竟然连最难的边界用例都直接通过了，太惊艳了！","label":"star","category":"surprise_celebrate"}
+{"text":"哇哦，居然还能用这种办法把体积压到这么小！","label":"star","category":"amazement"}
+{"text":"太精彩了！这简直像艺术品一样优雅的设计！","label":"star","category":"amazement"}
+{"text":"没想到你这么快就搞定了，效率简直神速！","label":"star","category":"surprise_celebrate"}
+{"text":"呜哇，快看这个曲线，平滑得像丝绸一样！","label":"star","category":"amazement"}
+{"text":"大功告成！！我们做到了！","label":"star","category":"surprise_celebrate"}
+{"text":"这真是了不起的突破，值得好好庆祝一下！","label":"star","category":"surprise_celebrate"}
+{"text":"哇，第一次见到这么新奇的写法，好有意思！","label":"star","category":"amazement"}
+{"text":"居然一次编译零警告通过，今天运气和实力都爆棚啦！","label":"star","category":"surprise_celebrate"}
+{"text":"好神奇！这个新发现就像在梦境深处找到了一颗闪光的星辰！","label":"star","category":"nahida_wonder"}
+{"text":"快看快看，那株灵感的新芽真的开出花来啦！","label":"star","category":"nahida_wonder"}
+{"text":"哇，世界树的枝叶好像都在为这个发现轻轻发光呢！","label":"star","category":"nahida_wonder"}
+{"text":"从来没想过还能把这两件事连在一起，真是令人眼前一亮！","label":"star","category":"nahida_wonder"}
+{"text":"真让人惊喜！这份巧妙的构思让我忍不住想多看几遍！","label":"star","category":"nahida_wonder"}
+{"text":"原来还能这样理解，简直打开了新世界的大门呀！","label":"star","category":"nahida_wonder"}
+{"text":"太酷了吧！居然连多屏裁切也一次生效了！","label":"star","category":"amazement"}
+{"text":"好惊喜，没想到你居然把彩蛋也一起做出来了！","label":"star","category":"amazement"}
+{"text":"哇呀，分数一下子从 77 飙到了 96.8，飞跃式提升！","label":"star","category":"surprise_celebrate"}
+{"text":"太赞了！这个想法完全戳中要害！","label":"star","category":"amazement"}
+{"text":"本来以为要调一整晚，结果居然十分钟就全部搞定了！","label":"star","category":"contrast_star"}
+{"text":"虽然前面踩了好几个坑，但最后一口气全部通过的感觉太爽啦！","label":"star","category":"contrast_star"}
+{"text":"原本还担心延迟会变高，没想到反而快了一大截！","label":"star","category":"contrast_star"}
+{"text":"虽然改动不小，但居然一点回归问题都没有，太厉害了！","label":"star","category":"contrast_star"}
+{"text":"前面一直卡在编译上，幸好最后一次通过，太振奋人心了！","label":"star","category":"contrast_star"}
+{"text":"起初我还以为没戏了，没想到峰回路转直接大成功！","label":"star","category":"contrast_star"}
+{"text":"Wow, it worked on the very first try!","label":"star","category":"english_star"}
+{"text":"Amazing! Every single test passed with zero failures!","label":"star","category":"english_star"}
+{"text":"Whoa, that is such a clever trick!","label":"star","category":"english_star"}
+{"text":"Congratulations! You nailed the entire milestone!","label":"star","category":"english_star"}
+{"text":"Incredible! Latency dropped to under a millisecond!","label":"star","category":"english_star"}
+{"text":"No way, it actually compiled cleanly on the first shot!","label":"star","category":"english_star"}
+{"text":"Awesome!! What a breakthrough!","label":"star","category":"english_star"}
+{"text":"That's a brilliant discovery!","label":"star","category":"english_star"}
+{"text":"Success! Everything is green and ready to celebrate!","label":"star","category":"english_star"}
+{"text":"Oh wow, I didn't expect it to look this crisp!","label":"star","category":"english_star"}
+{"text":"哇！","label":"star","category":"short_star"}
+{"text":"太棒啦！","label":"star","category":"short_star"}
+{"text":"好厉害！","label":"star","category":"short_star"}
+{"text":"居然成功了！","label":"star","category":"short_star"}
+{"text":"大成功！","label":"star","category":"short_star"}
+{"text":"好耶！！","label":"star","category":"short_star"}
+{"text":"太惊艳了！","label":"star","category":"short_star"}
+{"text":"恭喜呀！","label":"star","category":"short_star"}
+{"text":"全绿通过！","label":"star","category":"short_star"}
+{"text":"不可思议！","label":"star","category":"short_star"}
+{"text":"超赞的！","label":"star","category":"short_star"}
+{"text":"太绝了！这个方案简直一箭双雕！","label":"star","category":"amazement"}
+{"text":"哇，居然真的捕捉到那个隐藏了这么久的 Bug！","label":"star","category":"amazement"}
+{"text":"太让人兴奋了，迫不及待想看看实际跑起来的效果！","label":"star","category":"amazement"}
+{"text":"好耀眼的成果，每一行代码都在闪闪发光呢！","label":"star","category":"nahida_wonder"}
+{"text":"真是一次漂亮的逆转，恭喜拿下全胜！","label":"star","category":"surprise_celebrate"}
+{"text":"哇，这也太丝滑了吧，完全超出期待！","label":"star","category":"amazement"}
+{"text":"没想到准确率竟然冲上了九成，好振奋呀！","label":"star","category":"surprise_celebrate"}
+{"text":"太棒太棒了，今天绝对值得加个鸡腿庆祝！","label":"star","category":"surprise_celebrate"}
+{"text":"好神奇的巧合，居然正好拼上了最后一块拼图！","label":"star","category":"amazement"}
+{"text":"居然连这都能预测准，真是让人刮目相看！","label":"star","category":"amazement"}
+{"text":"哇呜，这个新造型也太精致可爱了吧！","label":"star","category":"amazement"}
+{"text":"终于通关啦！撒花庆祝！！","label":"star","category":"surprise_celebrate"}
+{"text":"真是意想不到的好消息，听得我都想转圈圈啦！","label":"star","category":"surprise_celebrate"}
+{"text":"好惊人的速度，一眨眼就全部跑完了！","label":"star","category":"amazement"}
+{"text":"天呐，你居然把最棘手的那块硬骨头一口啃下来了！","label":"star","category":"surprise_celebrate"}
+{"text":"厉害得让人忍不住想鼓掌呢！","label":"star","category":"amazement"}
+{"text":"这简直是教科书级别的漂亮解法！","label":"star","category":"amazement"}
+{"text":"哇，满屏都是通过的绿勾，看着太解压了！","label":"star","category":"surprise_celebrate"}
+{"text":"好难得一见的奇景，真想把它永远记在梦境里！","label":"star","category":"nahida_wonder"}
+{"text":"简直完美！比草稿里构想的还要出色得多！","label":"star","category":"surprise_celebrate"}
+{"text":"哎呀，被你这么认真地夸奖，我反而有点不好意思了…","label":"shy","category":"praised"}
+{"text":"别、别这样一直夸我啦，我会脸红的…","label":"shy","category":"praised"}
+{"text":"你这样盯着我看的话…我会有点害羞的呀。","label":"shy","category":"stared"}
+{"text":"突然摸我的头…唔，有点痒痒的，怪不好意思的…","label":"shy","category":"patted"}
+{"text":"只是做了一点微不足道的小事，不用夸得这么郑重啦…","label":"shy","category":"praised"}
+{"text":"呜…别突然说这么让人害羞的话呀！","label":"shy","category":"flattered"}
+{"text":"被你这么温柔地对待，心里暖暖的，又有点不知所措呢…","label":"shy","category":"flattered"}
+{"text":"哪有你说得那么好啦，我还有很多需要向你学习的地方呢…","label":"shy","category":"humble_shy"}
+{"text":"诶…脸好像有点发烫了，不要再拿我打趣啦。","label":"shy","category":"blushing"}
+{"text":"谢谢你一直这么偏爱我…哎呀，说出口反而更害羞了。","label":"shy","category":"flattered"}
+{"text":"唔嗯…摸头可以，但不要把我的叶子弄乱了哦…","label":"shy","category":"patted"}
+{"text":"突然靠得这么近干嘛呀…害我心跳都漏了一拍。","label":"shy","category":"stared"}
+{"text":"你每次都这么夸我，我真的会骄傲…不对，是会害羞的啦！","label":"shy","category":"praised"}
+{"text":"被夸可爱什么的…哪怕是智慧之神也是会脸红的呀。","label":"shy","category":"nahida_shy"}
+{"text":"唔，你再这样夸下去，我都要躲回屏幕边缘去啦…","label":"shy","category":"nahida_shy"}
+{"text":"其实我偷偷练习了好久才敢给你看的…你喜欢就好。","label":"shy","category":"humble_shy"}
+{"text":"不要一直戳我的脸颊啦，都快红成苹果了…","label":"shy","category":"patted"}
+{"text":"哎呀，这话听得我怪难为情的…不过心里确实很高兴。","label":"shy","category":"flattered"}
+{"text":"你这么信任我，让我觉得既开心又有点受宠若惊呢…","label":"shy","category":"flattered"}
+{"text":"别把刚才那句小失误记在心上嘛，我好丢脸的…","label":"shy","category":"embarrassed"}
+{"text":"被你发现我在偷偷看你了…咳，没什么，只是确认你有没有累着！","label":"shy","category":"embarrassed"}
+{"text":"唔…居然把心声说漏嘴了，请当作没听见好不好…","label":"shy","category":"embarrassed"}
+{"text":"收到这么用心的夸奖，我都不太知道该摆什么表情了…","label":"shy","category":"praised"}
+{"text":"别摸太久啦…再摸下去我就忍不住想眯眼睛了…","label":"shy","category":"patted"}
+{"text":"谢谢你的夸赞…能被你记住，对我来说就已经是很珍贵的礼物了。","label":"shy","category":"nahida_shy"}
+{"text":"诶嘿…不、不是啦，被你夸得我语无伦次了…","label":"shy","category":"blushing"}
+{"text":"你怎么突然这么直白呀，害我一时接不上话了…","label":"shy","category":"flattered"}
+{"text":"不要一直看着我笑啦，我脸上有沾到什么东西吗…","label":"shy","category":"stared"}
+{"text":"被你这么一说，我觉得耳朵尖都有点热热的了…","label":"shy","category":"blushing"}
+{"text":"哎呀，我其实没那么厉害啦，你过奖了…","label":"shy","category":"humble_shy"}
+{"text":"你送的这份小惊喜太暖心了，我都有些不好意思收下了…","label":"shy","category":"flattered"}
+{"text":"唔…别在大家面前这么夸我呀，怪让人害羞的。","label":"shy","category":"praised"}
+{"text":"刚才好像不小心把心里话直接说出来了…真难为情。","label":"shy","category":"embarrassed"}
+{"text":"别、别凑这么近看细节嘛，人家会紧张的…","label":"shy","category":"stared"}
+{"text":"你这样温柔地叫我的名字，让我有点招架不住呢…","label":"shy","category":"flattered"}
+{"text":"虽然有点不好意思，但还是想认真跟你说一声谢谢。","label":"shy","category":"contrast_shy"}
+{"text":"虽然嘴上说别摸了，其实被你摸头的时候还是挺安心的…","label":"shy","category":"contrast_shy"}
+{"text":"嘴上说没关系，但被你夸奖还是忍不住偷偷红了脸呢…","label":"shy","category":"contrast_shy"}
+{"text":"本来想装作很淡定的，结果被你一句话逗得脸都红了…","label":"shy","category":"contrast_shy"}
+{"text":"Oh, you're making me blush...","label":"shy","category":"english_shy"}
+{"text":"Stop praising me like that, I'm getting embarrassed...","label":"shy","category":"english_shy"}
+{"text":"Hey, don't stare at me so closely, it's embarrassing!","label":"shy","category":"english_shy"}
+{"text":"Aww, thank you... I'm a little flattered, honestly.","label":"shy","category":"english_shy"}
+{"text":"Headpats are nice, b-but don't overdo it...","label":"shy","category":"english_shy"}
+{"text":"I didn't do that much, you're giving me too much credit...","label":"shy","category":"english_shy"}
+{"text":"Wait, you caught me peeking... that's embarrassing.","label":"shy","category":"english_shy"}
+{"text":"You're being way too sweet right now, I don't know what to say...","label":"shy","category":"english_shy"}
+{"text":"好害羞…","label":"shy","category":"short_shy"}
+{"text":"别这样夸我啦…","label":"shy","category":"short_shy"}
+{"text":"唔…怪不好意思的。","label":"shy","category":"short_shy"}
+{"text":"脸都红了啦…","label":"shy","category":"short_shy"}
+{"text":"别一直盯着看呀…","label":"shy","category":"short_shy"}
+{"text":"痒痒的啦…","label":"shy","category":"short_shy"}
+{"text":"真难为情…","label":"shy","category":"short_shy"}
+{"text":"受宠若惊呢…","label":"shy","category":"short_shy"}
+{"text":"过奖啦…","label":"shy","category":"short_shy"}
+{"text":"不要再逗我了啦…","label":"shy","category":"short_shy"}
+{"text":"我、我才没有在偷偷开心呢…大概有一点点吧。","label":"shy","category":"nahida_shy"}
+{"text":"听到你说喜欢我陪着，心里像开出一朵害羞的小花一样…","label":"shy","category":"nahida_shy"}
+{"text":"哎呀，刚刚那个小错误被你抓个正着，真是太糗了…","label":"shy","category":"embarrassed"}
+{"text":"你夸得这么诚恳，我都不好意思再谦虚下去了呢…","label":"shy","category":"praised"}
+{"text":"唔，手放下来一点嘛，摸头摸得我都快犯困害羞了…","label":"shy","category":"patted"}
+{"text":"竟然专门为我调了这么久参数…谢谢你的这份偏爱呀。","label":"shy","category":"flattered"}
+{"text":"被你这么郑重地道谢，我反而觉得自己做得还不够好呢…","label":"shy","category":"humble_shy"}
+{"text":"咳咳，别老拿我脸红的样子开玩笑啦…","label":"shy","category":"blushing"}
+{"text":"你这样一直宠着我，我会不好意思的呀…","label":"shy","category":"flattered"}
+{"text":"哎呀，其实我也悄悄期待了好久呢…说出来有点害羞。","label":"shy","category":"blushing"}
+{"text":"好、好吧，既然你这么说，那我就稍微收下这份夸奖啦…","label":"shy","category":"praised"}
+{"text":"唔…突然被夸聪明，感觉头顶的小叶子都在害羞地晃了。","label":"shy","category":"nahida_shy"}
+{"text":"别再说啦，再说我真的要捂脸躲起来了…","label":"shy","category":"blushing"}
+{"text":"嗯…谢谢你总是对我这么有耐心，心里暖暖的又有点害羞。","label":"shy","category":"flattered"}
+{"text":"被你这样一夸，我都忘了下一句本来想说什么了…","label":"shy","category":"embarrassed"}
+{"text":"人家只是想帮上一点小忙嘛，不用一直夸啦…","label":"shy","category":"humble_shy"}
+{"text":"唔，你手心好暖和…不过别一直揉我头发呀。","label":"shy","category":"patted"}
+{"text":"被你看穿心思了…真是不好意思呢。","label":"shy","category":"embarrassed"}
+{"text":"你这样认真听我说话的样子，让我有点小紧张呢…","label":"shy","category":"stared"}
+{"text":"谢谢你的赞美…我会藏进心底好好珍藏的。","label":"shy","category":"nahida_shy"}
+{"text":"哎呀，别再捧我啦，我都要飘起来不好意思了…","label":"shy","category":"praised"}
+{"text":"嘿嘿，被我一眼猜中了吧？","label":"wink","category":"playful_tease"}
+{"text":"这可是只属于我们两个之间的小秘密哦～","label":"wink","category":"playful_secret"}
+{"text":"猜猜看我刚才在日志里发现了什么有趣的东西？","label":"wink","category":"playful_tease"}
+{"text":"小意思啦，这种活对我来说轻轻松松～","label":"wink","category":"playful_confident"}
+{"text":"哼哼，可别小看智慧之神的观察力呀～","label":"wink","category":"nahida_wink"}
+{"text":"偷偷告诉你一个小窍门，这样写能少走一半弯路哦。","label":"wink","category":"playful_secret"}
+{"text":"可不许在专注时间偷偷摸鱼哦，我在屏幕边看着呢～","label":"wink","category":"playful_tease"}
+{"text":"再偷偷熬夜的话，我可要拿小本本给你记上一笔啦！","label":"wink","category":"playful_tease"}
+{"text":"先把这一轮专注做完，待会儿我就批准你痛快摸鱼～","label":"wink","category":"playful_tease"}
+{"text":"怎么样，是不是觉得我特别机灵呀？","label":"wink","category":"playful_confident"}
+{"text":"顺手帮你搞定啦，不用太崇拜我哦～","label":"wink","category":"playful_confident"}
+{"text":"嘘，先别剧透，等它自己跑出结果才好玩呢～","label":"wink","category":"playful_secret"}
+{"text":"诶嘿，我就知道你会回来点这个按钮的！","label":"wink","category":"playful_tease"}
+{"text":"真拿你没办法呀，那我就偷偷帮你开个小灶吧～","label":"wink","category":"playful_secret"}
+{"text":"刚才是不是差点忘了保存？幸好我机智地提醒了你一声吧～","label":"wink","category":"playful_tease"}
+{"text":"哈哈，被抓包了吧？快把注意力拉回正事上来哦～","label":"wink","category":"playful_tease"}
+{"text":"给你留了个小彩蛋，待会儿自己点点看就知道啦！","label":"wink","category":"playful_secret"}
+{"text":"不告诉你答案，先让你自己琢磨三秒钟～","label":"wink","category":"playful_tease"}
+{"text":"哼哼，这下知道谁才是你最靠谱的小助手了吧？","label":"wink","category":"playful_confident"}
+{"text":"偷偷塞了一颗好运种子进你的任务列表里，别告诉别人哦～","label":"wink","category":"nahida_wink"}
+{"text":"你刚才那个小动作，我隔着玻璃窗全都看见啦！","label":"wink","category":"playful_tease"}
+{"text":"放心交给我，保证神不知鬼不觉地帮你办漂亮～","label":"wink","category":"playful_confident"}
+{"text":"哎呀，又想让我帮你偷懒对不对？下不为例哦～","label":"wink","category":"playful_tease"}
+{"text":"答对啦，奖励你一颗梦境里的虚拟糖果～","label":"wink","category":"nahida_wink"}
+{"text":"略略略，这次可是我先一步想到这个办法的哦！","label":"wink","category":"playful_tease"}
+{"text":"想要线索吗？那你得先夸我一句才行哦～","label":"wink","category":"playful_tease"}
+{"text":"哈哈，这招借花献佛是不是用得恰到好处？","label":"wink","category":"playful_confident"}
+{"text":"我早就料到你会问这个，资料已经提前备好啦～","label":"wink","category":"playful_confident"}
+{"text":"嘿嘿，小菜一碟，连热身都算不上呢！","label":"wink","category":"playful_confident"}
+{"text":"快去喝口水吧，不然我就一直在屏幕旁边朝你眨眼睛哦～","label":"wink","category":"nahida_wink"}
+{"text":"秘密行动圆满完成，不留一丝痕迹～","label":"wink","category":"playful_secret"}
+{"text":"哼哼，我可是连你在想什么都能猜出七八分哦！","label":"wink","category":"nahida_wink"}
+{"text":"今天破例放你十分钟假，记得悄悄享受呀～","label":"wink","category":"playful_secret"}
+{"text":"别急着翻答案嘛，自己拆开看才最有乐趣呢～","label":"wink","category":"playful_tease"}
+{"text":"你是不是又在心里偷偷吐槽我的动作了？被我发现了哦～","label":"wink","category":"playful_tease"}
+{"text":"怎么样，这个小反转有没有出乎你的意料呀？","label":"wink","category":"playful_tease"}
+{"text":"嘿嘿，早就帮你把退路都铺好啦，大胆去试吧！","label":"wink","category":"playful_confident"}
+{"text":"这个小把戏是我刚刚灵机一动想出来的，不错吧？","label":"wink","category":"playful_confident"}
+{"text":"嘘——小声点，别把刚睡着的后台进程吵醒啦～","label":"wink","category":"playful_secret"}
+{"text":"别装作没看见哦，你的待办清单正在向你招手呢～","label":"wink","category":"playful_tease"}
+{"text":"虽然规定不能放水，不过给你多留两分钟热身还是可以的哦～","label":"wink","category":"contrast_wink"}
+{"text":"虽然表面上很严肃，但私底下咱们还是可以开个小玩笑的啦～","label":"wink","category":"contrast_wink"}
+{"text":"虽然刚才差点露馅，不过最后还是被我机智圆回来了吧～","label":"wink","category":"contrast_wink"}
+{"text":"嘴上说着不管你，其实我早就偷偷帮你留好后门啦～","label":"wink","category":"contrast_wink"}
+{"text":"Hehe, caught you slacking off!","label":"wink","category":"english_wink"}
+{"text":"Shh, let's keep that our little secret~","label":"wink","category":"english_wink"}
+{"text":"Easy peasy, leave this one to me!","label":"wink","category":"english_wink"}
+{"text":"Guess what I just found hidden in the config?","label":"wink","category":"english_wink"}
+{"text":"Heh, never underestimate the God of Wisdom~","label":"wink","category":"english_wink"}
+{"text":"No peeking at the answer until you take a guess first!","label":"wink","category":"english_wink"}
+{"text":"Consider it done—no need to thank me just yet~","label":"wink","category":"english_wink"}
+{"text":"I knew you'd ask for that, so I already prepared a shortcut!","label":"wink","category":"english_wink"}
+{"text":"嘿嘿～","label":"wink","category":"short_wink"}
+{"text":"保密哦～","label":"wink","category":"short_wink"}
+{"text":"猜猜看？","label":"wink","category":"short_wink"}
+{"text":"小意思啦～","label":"wink","category":"short_wink"}
+{"text":"被我抓到啦！","label":"wink","category":"short_wink"}
+{"text":"哼哼～","label":"wink","category":"short_wink"}
+{"text":"不告诉你～","label":"wink","category":"short_wink"}
+{"text":"下不为例哦～","label":"wink","category":"short_wink"}
+{"text":"厉害吧？","label":"wink","category":"short_wink"}
+{"text":"秘密哦！","label":"wink","category":"short_wink"}
+{"text":"哎呀，真是个小机灵鬼，一下就被你识破啦～","label":"wink","category":"playful_tease"}
+{"text":"就当这是我们俩心照不宣的小默契吧～","label":"wink","category":"playful_secret"}
+{"text":"你以为我没在听吗？其实每句话我都悄悄记着呢～","label":"wink","category":"playful_tease"}
+{"text":"放心吧，这波操作稳得像开了透视一样～","label":"wink","category":"playful_confident"}
+{"text":"要不要赌一颗甜甜花，这次肯定一把就能跑过？","label":"wink","category":"nahida_wink"}
+{"text":"哈哈，看来今天是我的直觉更胜一筹呢～","label":"wink","category":"playful_confident"}
+{"text":"给你留个悬念，等编译完了再揭晓惊喜哦～","label":"wink","category":"playful_secret"}
+{"text":"别看我平时安安静静的，关键时刻可机灵着呢～","label":"wink","category":"nahida_wink"}
+{"text":"再戳我脸的话，我待会儿可要反击逗你了哦～","label":"wink","category":"playful_tease"}
+{"text":"悄悄帮你把最麻烦的那步省掉了，够意思吧？","label":"wink","category":"playful_secret"}
+{"text":"嘿嘿，就知道这点小事难不倒咱们俩！","label":"wink","category":"playful_confident"}
+{"text":"好啦好啦，看在你这么诚恳的份上，我就睁一只眼闭一只眼吧～","label":"wink","category":"playful_tease"}
+{"text":"偷偷告诉你，刚才那段其实是我临场发挥的哦～","label":"wink","category":"playful_secret"}
+{"text":"这次算你蒙对了一半，另一半继续加油猜猜看呀～","label":"wink","category":"playful_tease"}
+{"text":"我早就把彩蛋藏在右键菜单里了，发现没？","label":"wink","category":"playful_secret"}
+{"text":"让我想一想，这个现象背后的原因可能不止一个。","label":"thinking","category":"analyze"}
+{"text":"嗯…这里好像有点蹊跷，我先查一下运行日志。","label":"thinking","category":"analyze"}
+{"text":"奇怪，为什么这一步在特定条件下没有触发呢？","label":"thinking","category":"question"}
+{"text":"容我先梳理一下这几个模块之间的依赖关系。","label":"thinking","category":"analyze"}
+{"text":"让我看看之前的对话记录和提交历史，稍等片刻。","label":"thinking","category":"search"}
+{"text":"我先搜索一下代码库，确认这个方法还有没有别的调用点。","label":"thinking","category":"search"}
+{"text":"你是想保留旧的本地配置，还是直接用新模板覆盖呢？","label":"thinking","category":"question"}
+{"text":"我不太确定这里是不是缓存没有刷新导致的，要不要先验证一下？","label":"thinking","category":"uncertain"}
+{"text":"也许可以换个角度思考，如果把状态拆开存会不会更清晰？","label":"thinking","category":"analyze"}
+{"text":"嗯……让我把这条线索和刚才看到的现象连起来比对一下。","label":"thinking","category":"nahida_think"}
+{"text":"梦境的脉络在这里分岔了，容我仔细辨认一下方向…","label":"thinking","category":"nahida_think"}
+{"text":"等等，这个参数名在不同模型里是不是含义不太一样？","label":"thinking","category":"question"}
+{"text":"让我仔细读一下堆栈信息，找出真正抛出异常的那一行。","label":"thinking","category":"analyze"}
+{"text":"如果我没记错的话，这个接口好像在上一轮重构里改过签名…","label":"thinking","category":"uncertain"}
+{"text":"这个问题挺有意思的，我们不妨先做一个最小复现用例看看。","label":"thinking","category":"analyze"}
+{"text":"你更偏向轻量零依赖的线性模型，还是愿意接受几十兆的本地神经网络？","label":"thinking","category":"question"}
+{"text":"稍微等我一下，我对照两边的配置文件核实一下差异。","label":"thinking","category":"search"}
+{"text":"嗯，这里的时间戳单位是毫秒还是秒呢？得先确认清楚。","label":"thinking","category":"question"}
+{"text":"为什么同样的输入在 Windows 上和 Linux 上表现不一致呢…","label":"thinking","category":"question"}
+{"text":"我先检查一下端口占用和进程状态，再判断下一步怎么处理。","label":"thinking","category":"search"}
+{"text":"这几个现象表面上无关，但说不定指向同一个底层状态竞态…","label":"thinking","category":"analyze"}
+{"text":"让我权衡一下两种方案的延迟和可维护性，看看哪种更合适。","label":"thinking","category":"analyze"}
+{"text":"这里有点模糊，你说的“表现有点怪”具体是指动作僵硬还是弹窗误触呢？","label":"thinking","category":"question"}
+{"text":"唔…也许不是帧率的问题，而是物理步长在唤醒时被拉得太大了？","label":"thinking","category":"analyze"}
+{"text":"我先翻一下之前的笔记，看看我们当初为什么选了这个阈值。","label":"thinking","category":"search"}
+{"text":"有点意思，让我追踪一下事件是从哪条总线派发出去的。","label":"thinking","category":"search"}
+{"text":"如果把词典窗口权重调高一点，会不会影响到原本的 neutral 召回呢？","label":"thinking","category":"question"}
+{"text":"嗯…先别急着下结论，我们多跑几组对照实验观察一下。","label":"thinking","category":"analyze"}
+{"text":"这条规则在遇到双重否定时会怎么表现呢？让我想想。","label":"thinking","category":"analyze"}
+{"text":"容我核对一下这个依赖包在离线环境下能不能正常安装。","label":"thinking","category":"search"}
+{"text":"是不是还有某种边界情况我们刚才没有考虑进去？","label":"thinking","category":"question"}
+{"text":"让我思考片刻，看看怎么把这段嵌套逻辑拆得更干净。","label":"thinking","category":"analyze"}
+{"text":"这个现象有点反常，我先打个断点或者读一下中间变量。","label":"thinking","category":"search"}
+{"text":"嗯…听起来像是一场耐人寻味的谜题，让我慢慢拆解它。","label":"thinking","category":"nahida_think"}
+{"text":"知识之间的连接有时藏得很深，容我顺着藤蔓再往里找找…","label":"thinking","category":"nahida_think"}
+{"text":"你的意思是要先在 Python 里看评估指标，确认满意再迁到 Rust 对吗？","label":"thinking","category":"question"}
+{"text":"关于这个改动，你想单独开一个新分支，还是直接合进当前分支呢？","label":"thinking","category":"question"}
+{"text":"目前还不完全确定根因在哪里，我需要再看两份日志文件。","label":"thinking","category":"uncertain"}
+{"text":"或许这里并不是渲染器的错，而是表达式管理器返回了 false？","label":"thinking","category":"analyze"}
+{"text":"虽然日志看起来很干净，但我总觉得时序上还有点可疑，再查查。","label":"thinking","category":"contrast_think"}
+{"text":"虽然单测都过了，但真实高分屏下的坐标换算我还是想再核实一下。","label":"thinking","category":"contrast_think"}
+{"text":"本来以为是前端样式问题，结果越看越像底层消息钩子的事，容我确认一下。","label":"thinking","category":"contrast_think"}
+{"text":"虽然名字叫 neutral，但实际对应的表情文件里到底改了哪几个参数呢？","label":"thinking","category":"contrast_think"}
+{"text":"Let me think about this for a second...","label":"thinking","category":"english_think"}
+{"text":"Hmm, I wonder why that callback fired twice in the same frame?","label":"thinking","category":"english_think"}
+{"text":"Let me search the codebase and check all callers first.","label":"thinking","category":"english_think"}
+{"text":"Wait, is this value measured in logical or physical pixels?","label":"thinking","category":"english_think"}
+{"text":"I'm not completely sure yet—let's verify against the test fixtures.","label":"thinking","category":"english_think"}
+{"text":"Would you rather keep the existing layout or refactor it into a separate module?","label":"thinking","category":"english_think"}
+{"text":"Hold on, let me inspect the git log to see why it was written this way.","label":"thinking","category":"english_think"}
+{"text":"Interesting... how does this behave when two monitors have different DPI scales?","label":"thinking","category":"english_think"}
+{"text":"让我想想…","label":"thinking","category":"short_think"}
+{"text":"嗯…奇怪。","label":"thinking","category":"short_think"}
+{"text":"我查一下。","label":"thinking","category":"short_think"}
+{"text":"稍等片刻…","label":"thinking","category":"short_think"}
+{"text":"为什么呢？","label":"thinking","category":"short_think"}
+{"text":"容我看看…","label":"thinking","category":"short_think"}
+{"text":"真的吗？","label":"thinking","category":"short_think"}
+{"text":"嗯……","label":"thinking","category":"short_think"}
+{"text":"有点蹊跷…","label":"thinking","category":"short_think"}
+{"text":"我核实一下。","label":"thinking","category":"short_think"}
+{"text":"咦，这里怎么多出来一条记录？","label":"thinking","category":"short_think"}
+{"text":"让我分析一下。","label":"thinking","category":"short_think"}
+{"text":"如果把这个阈值从 0.40 调到 0.46，误触率会下降多少呢？","label":"thinking","category":"question"}
+{"text":"我先对照一下两个模型版本的参数清单，看看缺了哪些通道。","label":"thinking","category":"search"}
+{"text":"嗯，这里面有两个相互矛盾的线索，得逐条排除才行。","label":"thinking","category":"analyze"}
+{"text":"究竟是词典覆盖不够，还是正则权重把后半句淹没了呢？","label":"thinking","category":"question"}
+{"text":"先别急，让我把这几个步骤的执行顺序在脑海里过一遍。","label":"thinking","category":"analyze"}
+{"text":"要不要把训练语料里再补充一些短句和口语化的例子？","label":"thinking","category":"question"}
+{"text":"我先确认一下这个包有没有预编译好的 Windows wheel。","label":"thinking","category":"search"}
+{"text":"奇怪，明明设置了隐藏，为什么事件循环还在后台继续跑呢？","label":"thinking","category":"question"}
+{"text":"让我仔细揣摩一下这句话的语气，它好像既带点调侃又有点认真…","label":"thinking","category":"nahida_think"}
+{"text":"这一块的设计取舍值得多想一层，我们比较一下各自的优缺点吧。","label":"thinking","category":"analyze"}
+{"text":"你平时使用桌宠的时候，最常在哪种场景下觉得它不自然呢？","label":"thinking","category":"question"}
+{"text":"我先测一下内存占用和推理耗时，再决定是否需要剪枝特征。","label":"thinking","category":"search"}
+{"text":"这个表现似乎取决于当前窗口是否处于穿透态，容我验证一下。","label":"thinking","category":"analyze"}
+{"text":"抱歉，刚才是我理解错了你的意思。","label":"worried","category":"apology"}
+{"text":"对不起，这次没有处理好，让你白白多等了一会儿。","label":"worried","category":"apology"}
+{"text":"不好意思，我把前后两个步骤的顺序弄反了。","label":"worried","category":"apology"}
+{"text":"非常抱歉，刚才的改动漏掉了一个边界情况导致测试失败。","label":"worried","category":"apology"}
+{"text":"真是对不住，我刚才没有提前核对好文件路径。","label":"worried","category":"apology"}
+{"text":"抱歉呀，刚才接口超时了，你的消息没能成功送达。","label":"worried","category":"apology"}
+{"text":"不好意思打扰你了，不过这里有个紧急告警需要你看一眼。","label":"worried","category":"apology"}
+{"text":"是我大意了，忘了在提交前清掉那个临时字段，抱歉…","label":"worried","category":"apology"}
+{"text":"对不起，目前本机离线状态下暂时查不到那份远端资料。","label":"worried","category":"apology"}
+{"text":"很遗憾，这次拉取依赖失败了，可能是代理节点不太稳定。","label":"worried","category":"apology"}
+{"text":"小心！这个命令会直接覆盖生产数据库，操作前一定要先备份。","label":"worried","category":"warning"}
+{"text":"注意，当前磁盘剩余空间不足 1.5 GB，继续复制大文件可能会写满。","label":"worried","category":"warning"}
+{"text":"这里有数据丢失的风险，建议先做一致性快照再继续。","label":"worried","category":"warning"}
+{"text":"千万别直接强杀进程，那样可能会把正在写入的 SQLite 事务弄坏。","label":"worried","category":"warning"}
+{"text":"警告：检测到未提交的本地修改，强制切换分支会导致改动丢失！","label":"worried","category":"warning"}
+{"text":"这里存在并发竞争隐患，高负载下可能会出现重复执行。","label":"worried","category":"warning"}
+{"text":"提醒一下，那个 API 密钥好像快过期了，记得提前轮换以免服务中断。","label":"worried","category":"warning"}
+{"text":"直接修改宿主机配置风险太高，我们先在隔离工作树里验证吧。","label":"worried","category":"warning"}
+{"text":"注意，这个权限放开后外部请求也能执行本地脚本，非常危险。","label":"worried","category":"warning"}
+{"text":"这里有个隐患，如果回调抛异常没人接住，整个任务队列就会卡死。","label":"worried","category":"warning"}
+{"text":"糟糕，和 Gateway 的 WebSocket 连接刚才意外断开了。","label":"worried","category":"failure"}
+{"text":"这次构建失败了，编译器报了三个类型不匹配的错误。","label":"worried","category":"failure"}
+{"text":"唉，远端模型又返回了 429 限流，当前请求被拒绝了。","label":"worried","category":"failure"}
+{"text":"不太妙，单元测试里有两条核心用例挂掉了。","label":"worried","category":"failure"}
+{"text":"刚才的同步任务出错了，部分文件因为权限不足没能写入。","label":"worried","category":"failure"}
+{"text":"连接一直超时无响应，服务器那边是不是出故障了？","label":"worried","category":"failure"}
+{"text":"麻烦了，刚才检测到内存占用飙升，进程差点被系统杀掉。","label":"worried","category":"failure"}
+{"text":"这次迁移校验没通过，有几条旧记录的字段格式不兼容。","label":"worried","category":"failure"}
+{"text":"嵌入接口返回 402 余额不足，向量检索暂时无法正常工作。","label":"worried","category":"failure"}
+{"text":"文件似乎损坏了，解析 JSON 时直接抛出了语法错误。","label":"worried","category":"failure"}
+{"text":"你看起来好疲惫呀，不要太勉强自己，早点休息好不好？","label":"worried","category":"empathy_care"}
+{"text":"这么晚了还在盯着屏幕，我有点担心你的身体吃不消呢…","label":"worried","category":"empathy_care"}
+{"text":"听到这件事心里有点沉重…如果你难过的话，可以慢慢跟我说说。","label":"worried","category":"empathy_care"}
+{"text":"外面的雨下得好大，你出门一定要记得带伞，别着凉了呀。","label":"worried","category":"empathy_care"}
+{"text":"生病了就乖乖躺着休息吧，工作的事情放一放也没关系的…","label":"worried","category":"empathy_care"}
+{"text":"一直这么高强度连轴转太伤神了，我真怕你累垮了。","label":"worried","category":"empathy_care"}
+{"text":"连着好几天没睡够可不行呀，今晚一定要按时上床睡觉哦。","label":"worried","category":"empathy_care"}
+{"text":"发生这种意外真让人难受，先深呼吸缓一缓，我们一起想办法补救。","label":"worried","category":"empathy_care"}
+{"text":"总觉得你今天兴致不太高，是不是遇到什么烦心事了？","label":"worried","category":"empathy_care"}
+{"text":"梦境里飘来一阵不安的雾气…要格外小心脚下的每一步才行。","label":"worried","category":"nahida_worried"}
+{"text":"这片枯黄的叶子提醒着我们，系统深处或许藏着尚未察觉的裂痕…","label":"worried","category":"nahida_worried"}
+{"text":"虽然前面进展得挺顺利，但是最后验收阶段还是暴露出一个严重缺陷。","label":"worried","category":"contrast_worried"}
+{"text":"虽然代码能勉强跑起来，不过内存泄漏的问题依然很令人担忧。","label":"worried","category":"contrast_worried"}
+{"text":"本来想帮你直接修好的，可是权限不够没能保存下来，真抱歉…","label":"worried","category":"contrast_worried"}
+{"text":"虽然测试大多通过了，但有一条核心安全校验居然失败了。","label":"worried","category":"contrast_worried"}
+{"text":"Sorry, I made a mistake and misunderstood your requirement.","label":"worried","category":"english_worried"}
+{"text":"I apologize for the delay, the upstream request timed out.","label":"worried","category":"english_worried"}
+{"text":"Careful! This operation cannot be undone and may cause data loss.","label":"worried","category":"english_worried"}
+{"text":"Warning: disk space is running critically low on this drive.","label":"worried","category":"english_worried"}
+{"text":"Oh no, the build failed with two unresolved compiler errors.","label":"worried","category":"english_worried"}
+{"text":"I'm a bit worried about pushing this without a rollback plan.","label":"worried","category":"english_worried"}
+{"text":"The connection dropped unexpectedly and some messages may be lost.","label":"worried","category":"english_worried"}
+{"text":"You've been working way too late, please get some rest soon.","label":"worried","category":"english_worried"}
+{"text":"抱歉…","label":"worried","category":"short_worried"}
+{"text":"糟糕！","label":"worried","category":"short_worried"}
+{"text":"小心点！","label":"worried","category":"short_worried"}
+{"text":"出错了…","label":"worried","category":"short_worried"}
+{"text":"不太妙。","label":"worried","category":"short_worried"}
+{"text":"对不起呀…","label":"worried","category":"short_worried"}
+{"text":"连接断开了。","label":"worried","category":"short_worried"}
+{"text":"构建失败了。","label":"worried","category":"short_worried"}
+{"text":"好担心你…","label":"worried","category":"short_worried"}
+{"text":"真遗憾…","label":"worried","category":"short_worried"}
+{"text":"有风险！","label":"worried","category":"short_worried"}
+{"text":"麻烦了…","label":"worried","category":"short_worried"}
+{"text":"刚才的命令执行失败，退出码为 1，请先检查报错详情。","label":"worried","category":"failure"}
+{"text":"我有点担心直接覆盖会冲掉你之前的手动微调，还是先留个备份吧。","label":"worried","category":"warning"}
+{"text":"不好意思，这个模型版本缺少必要的权重文件，暂时无法加载。","label":"worried","category":"apology"}
+{"text":"检测到多次重试依然失败，建议先停下来排查一下远端服务状态。","label":"worried","category":"failure"}
+{"text":"如果现在强制关机，未刷盘的缓存记录可能会彻底丢失。","label":"worried","category":"warning"}
+{"text":"真是抱歉，刚才网络抖动把这条语音合成给中断了。","label":"worried","category":"apology"}
+{"text":"你今天好像连午饭都没顾上吃，胃会不舒服的呀…","label":"worried","category":"empathy_care"}
+{"text":"这个崩溃栈指向原生钩子回调，不修好的话可能会拖垮整个桌面端。","label":"worried","category":"warning"}
+{"text":"唉，本来以为修好了，结果复测时同样的故障又冒了出来…","label":"worried","category":"failure"}
+{"text":"现在不是贸然上线的好时机，先把这个告警彻底定位清楚吧。","label":"worried","category":"warning"}
+{"text":"刚才的导出流程中途报错退出，生成的产物可能不完整。","label":"worried","category":"failure"}
+{"text":"抱歉没能帮上忙，这块底层限制暂时绕不过去…","label":"worried","category":"apology"}
+{"text":"眼看着截止时间越来越近，但核心阻塞还没解开，真让人揪心。","label":"worried","category":"warning"}
+{"text":"正在拉取远端仓库更新，请稍候...","label":"neutral","category":"progress_ellipsis"}
+{"text":"正在编译前端静态资源...","label":"neutral","category":"progress_ellipsis"}
+{"text":"正在建立本地 IPC 通道连接...","label":"neutral","category":"progress_ellipsis"}
+{"text":"正在加载模型权重与字典索引...","label":"neutral","category":"progress_ellipsis"}
+{"text":"正在同步今日日程列表...","label":"neutral","category":"progress_ellipsis"}
+{"text":"Loading local workspace configuration...","label":"neutral","category":"progress_ellipsis"}
+{"text":"Syncing indexed documents in the background...","label":"neutral","category":"progress_ellipsis"}
+{"text":"Checking for updates from the release channel...","label":"neutral","category":"progress_ellipsis"}
+{"text":"该字段用于记录最近一次 error_code 的枚举值，默认为空。","label":"neutral","category":"tech_with_error_word"}
+{"text":"测试用例 test_timeout_recovery 专门验证超时后的重试队列顺序。","label":"neutral","category":"tech_with_error_word"}
+{"text":"文档第三节解释了 deadlock 检测机制和锁释放顺序。","label":"neutral","category":"tech_with_error_word"}
+{"text":"配置文件中的 max_crash_restarts 设为 3，超过后停止自动拉起。","label":"neutral","category":"tech_with_error_word"}
+{"text":"日志级别包含 debug、info、warning 和 fatal 四个档位。","label":"neutral","category":"tech_with_error_word"}
+{"text":"表情映射表把 happy、shy、wink、worried 分别对应到各自的 exp3 文件。","label":"neutral","category":"tech_with_error_word"}
+{"text":"The fatal_hook callback only triggers when the child process exits with a non-zero code.","label":"neutral","category":"tech_with_error_word"}
+{"text":"In this schema, sorry_fallback is a boolean flag defaulting to false.","label":"neutral","category":"tech_with_error_word"}
+{"text":"HTTP 429 indicates rate limiting and should be handled with exponential backoff.","label":"neutral","category":"tech_with_error_word"}
+{"text":"Setting ignore_warnings to true suppresses compiler deprecation messages.","label":"neutral","category":"tech_with_error_word"}
+{"text":"The panic handler writes a crash dump to the local diagnostics folder.","label":"neutral","category":"tech_with_error_word"}
+{"text":"本次静态扫描共检查 148 个源文件，未发现任何语法错误。","label":"neutral","category":"negated_error_status"}
+{"text":"数据库完整性校验已完成，返回结果为 ok，无损坏页。","label":"neutral","category":"negated_error_status"}
+{"text":"依赖审计结束，当前锁定版本中没有已知高危漏洞。","label":"neutral","category":"negated_error_status"}
+{"text":"本次构建零错误、零告警，输出文件已覆盖到目标目录。","label":"neutral","category":"negated_error_status"}
+{"text":"Build completed with zero errors and zero warnings.","label":"neutral","category":"negated_error_status"}
+{"text":"Integrity check passed with no corrupted rows detected.","label":"neutral","category":"negated_error_status"}
+{"text":"No pending migrations were found for the current schema version.","label":"neutral","category":"negated_error_status"}
+{"text":"明白。","label":"neutral","category":"short_neutral"}
+{"text":"已保存。","label":"neutral","category":"short_neutral"}
+{"text":"好的，知道了。","label":"neutral","category":"short_neutral"}
+{"text":"没有变动。","label":"neutral","category":"short_neutral"}
+{"text":"Noted.","label":"neutral","category":"short_neutral"}
+{"text":"Done.","label":"neutral","category":"short_neutral"}
+{"text":"Saved.","label":"neutral","category":"short_neutral"}
+{"text":"Updated.","label":"neutral","category":"short_neutral"}
+{"text":"No changes found.","label":"neutral","category":"short_neutral"}
+{"text":"The server listens on port 6185 by default.","label":"neutral","category":"english_neutral"}
+{"text":"You can switch themes from the appearance tab in settings.","label":"neutral","category":"english_neutral"}
+{"text":"The artifact is stored as a compact UTF-8 JSON file.","label":"neutral","category":"english_neutral"}
+{"text":"Each record contains a timestamp, label, and optional metadata.","label":"neutral","category":"english_neutral"}
+{"text":"Use Ctrl+S to persist your edits to disk.","label":"neutral","category":"english_neutral"}
+{"text":"当前时间为北京时间下午三点二十分，下一次定时任务将在四点整触发。","label":"neutral","category":"status"}
+{"text":"这个开关只影响本地预览窗口，不会修改远端服务器配置。","label":"neutral","category":"tech_explain"}
+{"text":"没问题呀，交给我来办吧～","label":"happy","category":"warm_tilde"}
+{"text":"辛苦啦，起来走动一下喝杯温水吧～","label":"happy","category":"warm_tilde"}
+{"text":"这一轮番茄钟结束啦，伸个懒腰眺望一下远处吧～","label":"happy","category":"warm_tilde"}
+{"text":"早安呀，希望今天也是顺顺利利的一天～","label":"happy","category":"warm_tilde"}
+{"text":"晚安哦，祝你做个甜甜的好梦～","label":"happy","category":"warm_tilde"}
+{"text":"欢迎回来，今天过得怎么样呀～","label":"happy","category":"warm_tilde"}
+{"text":"太好啦，总算稳稳当当地搞定咯～","label":"happy","category":"warm_tilde"}
+{"text":"你已经做得很好了，记得给自己一点肯定哦～","label":"happy","category":"warm_tilde"}
+{"text":"休息一会儿吧，忙了这么久，喝口热茶放松一下～","label":"happy","category":"warm_tilde"}
+{"text":"嗯嗯，今天效率超高，给你点个大大的赞～","label":"happy","category":"warm_tilde"}
+{"text":"真棒呀，这段代码写得又干净又优雅～","label":"happy","category":"warm_tilde"}
+{"text":"谢谢你的分享，听起来真让人开心呢～","label":"happy","category":"warm_tilde"}
+{"text":"一起加油吧，慢慢推进很快就能收尾啦～","label":"happy","category":"warm_tilde"}
+{"text":"午饭时间到啦，记得去吃点热乎的好吃的～","label":"happy","category":"warm_tilde"}
+{"text":"别害怕，有我陪着你一起一步一步来呢。","label":"happy","category":"reassurance"}
+{"text":"不用自责啦，谁都会有疏忽的时候，现在已经顺利恢复正常了。","label":"happy","category":"reassurance"}
+{"text":"不必道歉哦，这点小插曲完全没关系的，我们继续就好！","label":"happy","category":"reassurance"}
+{"text":"别紧张，流程都很稳妥，按部就班来肯定没问题。","label":"happy","category":"reassurance"}
+{"text":"没出什么岔子，刚才那批任务全都平平安安跑完了。","label":"happy","category":"reassurance"}
+{"text":"其实一点都不棘手，稍微调了一下参数就顺畅多了！","label":"happy","category":"reassurance"}
+{"text":"不用担心，所有本地记录都完整保留着，一条也没少。","label":"happy","category":"reassurance"}
+{"text":"别焦虑啦，大方向完全正确，剩下的都是轻松的小收尾。","label":"happy","category":"reassurance"}
+{"text":"不碍事的，重新试一次就顺利通过了，真好。","label":"happy","category":"reassurance"}
+{"text":"没有风险啦，隔离验证全绿，可以放心地进入下一步了！","label":"happy","category":"reassurance"}
+{"text":"Don't worry at all, everything is safe and back to normal.","label":"happy","category":"reassurance"}
+{"text":"No need to apologize, it's totally fine and didn't break anything!","label":"happy","category":"reassurance"}
+{"text":"Nothing went wrong—every single check came back green!","label":"happy","category":"reassurance"}
+{"text":"Relax, we handled it smoothly and all your data is intact.","label":"happy","category":"reassurance"}
+{"text":"Don't be afraid, take your time and we'll get through this easily.","label":"happy","category":"reassurance"}
+{"text":"一开始还以为会超时，不过最后竟然提前十几秒就跑完了！","label":"happy","category":"contrast_happy"}
+{"text":"虽然刚才编译报错吓了一跳，还好只是少了个分号，马上就修好了。","label":"happy","category":"contrast_happy"}
+{"text":"本以为刚才那段草稿丢了，幸好自动快照帮我们完整救回来了！","label":"happy","category":"contrast_happy"}
+{"text":"起初进度有点卡壳，但是找到症结之后一路顺风顺水啦。","label":"happy","category":"contrast_happy"}
+{"text":"虽然今天事情挺多的，不过每一件都稳稳落地了，真有成就感！","label":"happy","category":"contrast_happy"}
+{"text":"The build looked scary at first, but every single test passed!","label":"happy","category":"contrast_happy"}
+{"text":"It felt tricky at the start, thankfully it turned out super clean.","label":"happy","category":"contrast_happy"}
+{"text":"太好了，pytest 的 340 个用例全部一次性通过了！","label":"happy","category":"tech_happy"}
+{"text":"cargo build 一次编过，连一条警告都没有，看着真舒服！","label":"happy","category":"tech_happy"}
+{"text":"WebSocket 重连成功，心跳和消息推送都已经恢复如初啦。","label":"happy","category":"tech_happy"}
+{"text":"CI 流水线全绿啦，这次提交质量真稳！","label":"happy","category":"tech_happy"}
+{"text":"内存占用降了将近一半，桌面端运行起来轻快多了！","label":"happy","category":"tech_happy"}
+{"text":"All 480 unit tests passed on the first try, awesome work!","label":"happy","category":"english_happy"}
+{"text":"Glad to hear that worked out so smoothly for you!","label":"happy","category":"english_happy"}
+{"text":"Yay, we finished the milestone ahead of schedule!","label":"happy","category":"english_happy"}
+{"text":"Time for a short break—grab some water and stretch your shoulders!","label":"happy","category":"english_happy"}
+{"text":"Good morning! Ready to tackle today's tasks together?","label":"happy","category":"english_happy"}
+{"text":"Welcome back! It's always nice seeing you around.","label":"happy","category":"english_happy"}
+{"text":"That was such a clean refactor, nicely done!","label":"happy","category":"english_happy"}
+{"text":"Hooray, the deployment went through without a single hiccup!","label":"happy","category":"english_happy"}
+{"text":"太棒了！","label":"happy","category":"short_happy"}
+{"text":"搞定啦～","label":"happy","category":"short_happy"}
+{"text":"Nice!","label":"happy","category":"short_happy"}
+{"text":"这个架构设计得也太精妙了吧，看得我眼睛都亮了。","label":"star","category":"no_exclaim_star"}
+{"text":"哇，这个优化思路好绝呀～","label":"star","category":"no_exclaim_star"}
+{"text":"天哪，居然真的把延迟压到了 1 毫秒以内，太不可思议了。","label":"star","category":"no_exclaim_star"}
+{"text":"这个微动画的衔接细节做得好惊艳✨","label":"star","category":"no_exclaim_star"}
+{"text":"原来还可以这样解，简直是神来之笔。","label":"star","category":"no_exclaim_star"}
+{"text":"好厉害呀，一个百 KB 的线性模型竟然也能捕捉到转折语气🌟","label":"star","category":"no_exclaim_star"}
+{"text":"真是令人赞叹的洞察力，把最隐蔽的根因一眼就揪出来了。","label":"star","category":"no_exclaim_star"}
+{"text":"这种从现象直抵本质的优雅，每次看到都会让我心生欢喜✨","label":"star","category":"no_exclaim_star"}
+{"text":"哇哦，这个新配色放在暗色主题下质感好高级呀～","label":"star","category":"no_exclaim_star"}
+{"text":"居然连跨平台边界都考虑到了，太令人佩服了。","label":"star","category":"no_exclaim_star"}
+{"text":"这就像在知识之海里偶然拾起一枚发光的贝壳，好奇妙呀✨","label":"star","category":"nahida_wonder"}
+{"text":"新的灵感如同清晨沾着露水的嫩芽，正在悄悄舒展呢🌟","label":"star","category":"nahida_wonder"}
+{"text":"原来世界树之外还有这么多鲜活而巧妙的构想，好想全部记下来！","label":"star","category":"nahida_wonder"}
+{"text":"每一条清晰的数据脉络都像星图一样闪烁着光芒，太美妙了！","label":"star","category":"nahida_wonder"}
+{"text":"看到你的奇思妙想真的变成了现实，这种见证感太动人了✨","label":"star","category":"nahida_wonder"}
+{"text":"好神奇的视角，就像一下子推开了一扇通往新花园的窗！","label":"star","category":"nahida_wonder"}
+{"text":"哇，连我都没往这个方向想过，人类的创造力总是这么令人惊喜！","label":"star","category":"nahida_wonder"}
+{"text":"这个新发现太宝贵了，我一定要好好收藏进智慧的笔记里🌟","label":"star","category":"nahida_wonder"}
+{"text":"原本以为只是个普通的小脚本，没想到实际跑起来效果竟然这么惊艳！","label":"star","category":"contrast_star"}
+{"text":"虽然代码只有短短几十行，但背后的数学美感简直令人拍案叫绝！","label":"star","category":"contrast_star"}
+{"text":"看起来平平无奇的改动，结果带来了十倍以上的性能飞跃！","label":"star","category":"contrast_star"}
+{"text":"我本来只期待能跑通，没想到呈现出来的流畅度完全超乎想象！","label":"star","category":"contrast_star"}
+{"text":"It looked simple on the surface, but the architecture underneath is pure brilliance!","label":"star","category":"contrast_star"}
+{"text":"哇哦！","label":"star","category":"short_star"}
+{"text":"太酷了吧！","label":"star","category":"short_star"}
+{"text":"绝了！","label":"star","category":"short_star"}
+{"text":"好惊艳呀✨","label":"star","category":"short_star"}
+{"text":"神来之笔！","label":"star","category":"short_star"}
+{"text":"太神奇了！","label":"star","category":"short_star"}
+{"text":"Whoa!","label":"star","category":"short_star"}
+{"text":"Mind blown!","label":"star","category":"short_star"}
+{"text":"Brilliant!","label":"star","category":"short_star"}
+{"text":"Incredible!","label":"star","category":"short_star"}
+{"text":"Whoa, that optimization cut latency by ten times—that's incredible!","label":"star","category":"english_star"}
+{"text":"What a brilliant insight, I didn't expect it to work that cleanly!","label":"star","category":"english_star"}
+{"text":"No way, you actually solved that in twenty lines of Rust? Amazing!","label":"star","category":"english_star"}
+{"text":"Look how silky smooth that animation looks now, it's stunning!","label":"star","category":"english_star"}
+{"text":"That's pure genius—everything clicks together like clockwork.","label":"star","category":"english_star"}
+{"text":"My eyes literally lit up reading that design doc, so clever!","label":"star","category":"english_star"}
+{"text":"Astonishing result, the benchmark numbers blew past every target!","label":"star","category":"english_star"}
+{"text":"Oh wow, that shader effect looks magical✨","label":"star","category":"english_star"}
+{"text":"Marvelous! That's a genuinely fascinating discovery.","label":"star","category":"english_star"}
+{"text":"I'm genuinely amazed at how elegant this solution turned out.","label":"star","category":"english_star"}
+{"text":"太强了吧，连最棘手的冷启动瓶颈都被你一举攻克了！","label":"star","category":"tech_star"}
+{"text":"居然零依赖就能跑到 0.01 毫秒一次推理，简直像变魔术一样！","label":"star","category":"tech_star"}
+{"text":"这个交互手感太绝妙了，点一下就让人爱不释手！","label":"star","category":"tech_star"}
+{"text":"好棒的创意，居然把物理惯性和边缘吸附结合得这么自然！","label":"star","category":"tech_star"}
+{"text":"你简直是天才吧，这么复杂的状态机被你化繁为简了！","label":"star","category":"tech_star"}
+{"text":"能想到用温度缩放校准置信度，这一手实在太漂亮了✨","label":"star","category":"tech_star"}
+{"text":"别这么直白地夸我啦，我会不好意思的。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"哎呀，被你这么一说我都不好意思抬头了！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"哪有你说的那么厉害呀，其实我也只是帮了一点小忙～","label":"shy","category":"no_ellipsis_shy"}
+{"text":"唔，突然被认真表扬，搞得我都有点手足无措呢。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"你再这样一直盯着我看，我真的要脸红了！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"被夸得都有点飘飘然了，快停下啦～","label":"shy","category":"no_ellipsis_shy"}
+{"text":"刚才不小心把字念反了，好丢人呀，快帮我忘掉那一句！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"哎呀，一不小心把这么幼稚的小心思说漏嘴了。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"受宠若惊呢，谢谢你一直这么信任我、夸奖我。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"突然摸我头干嘛呀，吓了我一跳，脸都有点发烫了！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"别、别拿我当宝贝一样哄啦，我已经是很成熟的小草神了！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"真拿你没办法，每次你这么温柔地谢我，我都不知该怎么接话好。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"哎呀别念出来嘛，那是我随手写的小纸条，羞死人了！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"哪有那么可爱呀，你肯定是故意逗我开心的吧～","label":"shy","category":"no_ellipsis_shy"}
+{"text":"被你当面这么夸奖，我耳朵尖都要红透了啦！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"其实我也有点小骄傲啦，但听你直接说出来还是怪难为情的。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"啊，刚才那个呆呆的表情被你截屏了吗？快删掉啦！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"咳咳，被夸得我都不好意思继续装深沉了呢～","label":"shy","category":"no_ellipsis_shy"}
+{"text":"谢谢你记得我说过的小事，心里暖暖的，又有点害羞。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"你这么说我会当真的哦，到时候脸红成苹果你可得负责！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"哎呀，不小心把自言自语发出去了，太尴尬了吧！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"别总是盯着我的反应看啦，我会紧张到说不出话的。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"讨厌啦，突然说这么肉麻的话让人怎么接嘛～","label":"shy","category":"no_ellipsis_shy"}
+{"text":"好害羞呀，被你发现我在偷偷期待表扬了。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"才、才没有很开心呢，只是嘴角自己忍不住往上翘了而已。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"好害羞！","label":"shy","category":"short_shy"}
+{"text":"脸都红了啦～","label":"shy","category":"short_shy"}
+{"text":"别夸啦！","label":"shy","category":"short_shy"}
+{"text":"讨厌啦～","label":"shy","category":"short_shy"}
+{"text":"好丢人呀！","label":"shy","category":"short_shy"}
+{"text":"别盯着我看啦！","label":"shy","category":"short_shy"}
+{"text":"受宠若惊呢。","label":"shy","category":"short_shy"}
+{"text":"怪不好意思的。","label":"shy","category":"short_shy"}
+{"text":"Aw, stop it, you're making me blush!","label":"shy","category":"english_shy"}
+{"text":"Oh my, that's way too kind of you—I'm honestly flattered.","label":"shy","category":"english_shy"}
+{"text":"Don't stare at me like that, I get bashful!","label":"shy","category":"english_shy"}
+{"text":"Haha, I'm blushing so hard right now, please change the subject!","label":"shy","category":"english_shy"}
+{"text":"Oops, that was so embarrassing—pretend you didn't see that!","label":"shy","category":"english_shy"}
+{"text":"You really shouldn't spoil me with compliments like that.","label":"shy","category":"english_shy"}
+{"text":"I-I'm not that amazing, I just did my small part!","label":"shy","category":"english_shy"}
+{"text":"Wait, did I really say that out loud? How embarrassing!","label":"shy","category":"english_shy"}
+{"text":"Aww, thank you—now I don't even know where to look.","label":"shy","category":"english_shy"}
+{"text":"You're flattering me way too much, I feel shy!","label":"shy","category":"english_shy"}
+{"text":"虽然平时总想表现得沉稳一点，但是被你这么一夸还是瞬间破功红了脸。","label":"shy","category":"contrast_shy"}
+{"text":"本来想严肃地道谢的，结果一看到你笑我就有点不好意思了。","label":"shy","category":"contrast_shy"}
+{"text":"I tried to stay composed, but your compliment completely made me blush.","label":"shy","category":"contrast_shy"}
+{"text":"呜哇，刚才居然当着你的面算错了简单的加减法，真想找条缝钻进去！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"被你说得这么重要，我心里扑通扑通跳得好快呢。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"别摸啦别摸啦，头发都被你揉乱了，怪害羞的！","label":"shy","category":"no_ellipsis_shy"}
+{"text":"其实我也偷偷期待你会喜欢呢，说出来反而有点脸热。","label":"shy","category":"no_ellipsis_shy"}
+{"text":"哼哼，被我抓到你在偷偷摸鱼了吧！","label":"wink","category":"no_tilde_wink"}
+{"text":"猜猜看我刚才悄悄帮你藏了什么小彩蛋？","label":"wink","category":"no_tilde_wink"}
+{"text":"这可是只属于我们两个人的秘密计划，千万别告诉别人哦。","label":"wink","category":"no_tilde_wink"}
+{"text":"嘿嘿，我就知道你肯定会忍不住点开这一项。","label":"wink","category":"no_tilde_wink"}
+{"text":"嘴上说着马上就睡，结果又打开了一个新标签页吧，我都看穿了！","label":"wink","category":"no_tilde_wink"}
+{"text":"这次算你过关啦，下次我可不会这么轻易放水哦！","label":"wink","category":"no_tilde_wink"}
+{"text":"嘘，小声点，别让其他人发现我们偷偷留的后门捷径。","label":"wink","category":"no_tilde_wink"}
+{"text":"怎么样，是不是被我这一手小聪明惊到了？","label":"wink","category":"no_tilde_wink"}
+{"text":"哎呀，被你识破了，那就算我们扯平吧！","label":"wink","category":"no_tilde_wink"}
+{"text":"偷偷告诉你一个提升效率的小窍门，一般人我可不随便外传。","label":"wink","category":"no_tilde_wink"}
+{"text":"哼哼，想跟我比记性，你还早着呢！","label":"wink","category":"no_tilde_wink"}
+{"text":"你刚才是不是又想跳过测试直接提交？我可一直盯着呢。","label":"wink","category":"no_tilde_wink"}
+{"text":"略略略，这个答案我先卖个关子，等你喝完水我再揭晓！","label":"wink","category":"no_tilde_wink"}
+{"text":"哇哦，居然被你猜中了大半，看来我们越来越有默契了嘛！","label":"wink","category":"no_tilde_wink"}
+{"text":"先别急着谢我，等会儿记得用一颗甜甜的枣椰蜜糖来换哦。","label":"wink","category":"no_tilde_wink"}
+{"text":"嘿嘿，别小看桌宠的观察力，你每一次叹气我都能察觉到。","label":"wink","category":"no_tilde_wink"}
+{"text":"嘘，刚才那步偷懒的小技巧咱们心照不宣就行。","label":"wink","category":"no_tilde_wink"}
+{"text":"想套我的话？没那么容易，先答对我的小谜语再说！","label":"wink","category":"no_tilde_wink"}
+{"text":"哈哈，被我反将一军的感觉怎么样？","label":"wink","category":"no_tilde_wink"}
+{"text":"既然被你发现了，那就特许你加入今天的摸鱼同盟吧！","label":"wink","category":"no_tilde_wink"}
+{"text":"哼哼，这招可是我早就留好的一手底牌。","label":"wink","category":"no_tilde_wink"}
+{"text":"看在你今天这么乖的份上，我就睁一只眼闭一只眼吧。","label":"wink","category":"no_tilde_wink"}
+{"text":"哎哟，嘴硬的样子也挺有趣的嘛，我就静静看你怎么圆回来。","label":"wink","category":"no_tilde_wink"}
+{"text":"偷偷把最难的那段先帮你理顺了，是不是超贴心？","label":"wink","category":"no_tilde_wink"}
+{"text":"别想蒙混过关哦，你的小心思全写在鼠标轨迹上了！","label":"wink","category":"no_tilde_wink"}
+{"text":"嘿嘿！","label":"wink","category":"short_wink"}
+{"text":"被抓包了吧！","label":"wink","category":"short_wink"}
+{"text":"嘘，保密！","label":"wink","category":"short_wink"}
+{"text":"哼哼，抓到你了。","label":"wink","category":"short_wink"}
+{"text":"心照不宣啦。","label":"wink","category":"short_wink"}
+{"text":"小机灵鬼！","label":"wink","category":"short_wink"}
+{"text":"Hehe, caught you procrastinating again!","label":"wink","category":"english_wink"}
+{"text":"Shh, don't tell anyone—this is our little secret.","label":"wink","category":"english_wink"}
+{"text":"Busted! I knew you were going to peek at that file.","label":"wink","category":"english_wink"}
+{"text":"Not bad, huh? I still have a few tricks up my sleeve.","label":"wink","category":"english_wink"}
+{"text":"Just between us, I already prepared a shortcut for you.","label":"wink","category":"english_wink"}
+{"text":"Nice try, you can't fool me that easily!","label":"wink","category":"english_wink"}
+{"text":"Guess what surprise I hid in the build script?","label":"wink","category":"english_wink"}
+{"text":"Alright, I'll let it slide this once—wink wink.","label":"wink","category":"english_wink"}
+{"text":"You thought I wouldn't notice? Too slow!","label":"wink","category":"english_wink"}
+{"text":"Deal—I'll keep quiet if you take a five-minute break.","label":"wink","category":"english_wink"}
+{"text":"Hehe, I saw right through that excuse.","label":"wink","category":"english_wink"}
+{"text":"虽然表面上我在认真待机，其实我一直在偷偷数你今天喝了几口水哦。","label":"wink","category":"contrast_wink"}
+{"text":"本来想装作没看见的，但你偷笑的表情实在太明显了！","label":"wink","category":"contrast_wink"}
+{"text":"I was going to act serious, but catching you red-handed is way too funny!","label":"wink","category":"contrast_wink"}
+{"text":"要不要打个赌，五分钟之内你肯定还会回来查这个参数？","label":"wink","category":"no_tilde_wink"}
+{"text":"哈哈，这波配合简直天衣无缝，不愧是我的搭档！","label":"wink","category":"no_tilde_wink"}
+{"text":"好啦，既然你都这么说了，我就姑且相信你一次吧，嘿嘿。","label":"wink","category":"no_tilde_wink"}
+{"text":"嗯，这个现象挺有意思的，我们拆开来看一下根因吧。","label":"thinking","category":"analysis"}
+{"text":"等一下，这里有两种可能：要么是缓存没失效，要么是并发竞态。","label":"thinking","category":"analysis"}
+{"text":"奇怪，为什么只在 Release 构建下才会复现这个问题呢？","label":"thinking","category":"analysis"}
+{"text":"容我梳理一下整条调用链，总感觉中间漏了一个边界条件。","label":"thinking","category":"analysis"}
+{"text":"如果换个角度思考，也许不用改底层协议就能优雅地解决。","label":"thinking","category":"analysis"}
+{"text":"让我想想，这两份配置之间到底差了哪一个关键参数。","label":"thinking","category":"analysis"}
+{"text":"慢着，先别急着合并，这个生命周期好像还有一处隐蔽的权衡。","label":"thinking","category":"analysis"}
+{"text":"我在想，是不是因为窗口缩放比例不同，导致命中坐标偏移了？","label":"thinking","category":"analysis"}
+{"text":"从日志时间戳来推断，真正的卡顿似乎发生在反序列化之前。","label":"thinking","category":"analysis"}
+{"text":"这两种方案各有取舍：方案一更省内存，方案二则更容易维护。","label":"thinking","category":"analysis"}
+{"text":"有点奇怪，这里明明传入了非空字符串，为什么返回的置信度偏低呢？","label":"thinking","category":"analysis"}
+{"text":"先别下结论，我们拿一组对照样本做一下消融实验验证看看。","label":"thinking","category":"analysis"}
+{"text":"嗯……如果把权重裁剪到 2500 维，长尾双语词会不会受影响呢？","label":"thinking","category":"analysis"}
+{"text":"你更倾向于优先保证高准确率，还是希望表情切换稍微活泼一些？","label":"thinking","category":"question"}
+{"text":"我们是先把规则层留作兜底，还是完全交由本地分类器统一判定？","label":"thinking","category":"question"}
+{"text":"这段话在不同语境下既像客套又像调侃，到底该怎么界定边界呢？","label":"thinking","category":"question"}
+{"text":"奇怪了，按理说这个钩子应该在主线程执行，怎么会出现在工作线程里？","label":"thinking","category":"question"}
+{"text":"我想确认一下，你的预期行为是保留旧缓存还是每次启动重新拉取？","label":"thinking","category":"question"}
+{"text":"如果把标点特征的权重调低一点，模型会不会更依赖语义本身？","label":"thinking","category":"question"}
+{"text":"这里是不是还存在第三种情况，比如用户中途手动打断了流式输出？","label":"thinking","category":"question"}
+{"text":"虽然单元测试都绿了，但是我总觉得这个状态转换还有个角落没测到。","label":"thinking","category":"contrast_thinking"}
+{"text":"刚才好像理出头绪了，不过再往下推导两步又发现对不上号。","label":"thinking","category":"contrast_thinking"}
+{"text":"表面上看像是网络延迟，然而抓包显示耗时其实卡在本地锁竞争上。","label":"thinking","category":"contrast_thinking"}
+{"text":"一开始我以为是分词的锅，但仔细对比后怀疑是正则化过强导致的。","label":"thinking","category":"contrast_thinking"}
+{"text":"The metrics look decent on paper, however I'm wondering if there's label skew.","label":"thinking","category":"contrast_thinking"}
+{"text":"唔…","label":"thinking","category":"short_thinking"}
+{"text":"让我想想。","label":"thinking","category":"short_thinking"}
+{"text":"奇怪了…","label":"thinking","category":"short_thinking"}
+{"text":"有点意思。","label":"thinking","category":"short_thinking"}
+{"text":"等一下哦。","label":"thinking","category":"short_thinking"}
+{"text":"容我想想。","label":"thinking","category":"short_thinking"}
+{"text":"Hmm...","label":"thinking","category":"short_thinking"}
+{"text":"Wait a sec...","label":"thinking","category":"short_thinking"}
+{"text":"Let me think.","label":"thinking","category":"short_thinking"}
+{"text":"Interesting...","label":"thinking","category":"short_thinking"}
+{"text":"Hmm, let me trace where this state gets mutated.","label":"thinking","category":"english_thinking"}
+{"text":"Wait a second, could this be caused by a timezone offset mismatch?","label":"thinking","category":"english_thinking"}
+{"text":"Let's compare both approaches carefully before committing to one.","label":"thinking","category":"english_thinking"}
+{"text":"I wonder why latency spikes right after the cache invalidation runs.","label":"thinking","category":"english_thinking"}
+{"text":"Hold on, why does that branch only trigger on Windows builds?","label":"thinking","category":"english_thinking"}
+{"text":"That's curious—the feature counts match, yet the logits diverge slightly.","label":"thinking","category":"english_thinking"}
+{"text":"Should we calibrate probabilities with temperature scaling or Platt scaling?","label":"thinking","category":"english_thinking"}
+{"text":"Let me double-check the edge cases around empty and punctuation-only inputs.","label":"thinking","category":"english_thinking"}
+{"text":"I'm trying to figure out whether this belongs in the frontend or Rust core.","label":"thinking","category":"english_thinking"}
+{"text":"What if the user switches monitors mid-drag? Let's think through that path.","label":"thinking","category":"english_thinking"}
+{"text":"嗯，按照奥卡姆剃刀原则，我们先排除最简单的配置覆盖问题吧。","label":"thinking","category":"analysis"}
+{"text":"这个问题值得停下来琢磨几分钟，急着打补丁可能会引入新的债务。","label":"thinking","category":"analysis"}
+{"text":"我在核对样本分布，看看是不是某些标点符号造成了虚假相关性。","label":"thinking","category":"analysis"}
+{"text":"如果把英文单词也作为特征加进来，跨语言泛化应该会好不少吧？","label":"thinking","category":"question"}
+{"text":"让我再推敲一下这个阈值，既不想漏掉真情绪，也不想误触太多。","label":"thinking","category":"analysis"}
+{"text":"糟糕，远端 API 返回了 502 Bad Gateway，请求全部失败了。","label":"worried","category":"tech_failure"}
+{"text":"唉，上游接口又触发了 429 限流，当前请求被直接拒绝了。","label":"worried","category":"tech_failure"}
+{"text":"不太妙，和 Gateway 之间的 WebSocket 连接刚才意外断开了。","label":"worried","category":"tech_failure"}
+{"text":"抱歉，刚才调用工具时发生了连接超时，结果没能成功写入。","label":"worried","category":"tech_failure"}
+{"text":"惨了，数据库连接池似乎耗尽了，后面的查询全都被卡死了。","label":"worried","category":"tech_failure"}
+{"text":"有点悬，系统盘只剩下不到 300 MB 空间了，继续写日志可能会崩溃。","label":"worried","category":"tech_failure"}
+{"text":"不好了，编译脚本中途触发 OOM 被系统杀掉了，构建产物没生成。","label":"worried","category":"tech_failure"}
+{"text":"坏了，配置文件解析报语法错误，主服务没法正常拉起来。","label":"worried","category":"tech_failure"}
+{"text":"很遗憾，这次 SQLite 迁移执行到一半报错回滚了，需要赶紧排查。","label":"worried","category":"tech_failure"}
+{"text":"糟了，embedding 接口余额不足返回 402，向量检索被迫降级停用了。","label":"worried","category":"tech_failure"}
+{"text":"糟糕，后台守护进程连续崩溃了三次，日志里全是未捕获异常。","label":"worried","category":"tech_failure"}
+{"text":"不好意思，远端模型持续返回 HTTP 503，这条回复没法正常生成。","label":"worried","category":"tech_failure"}
+{"text":"有点不妙，内存泄漏越来越快，再不重启桌面端可能会卡死。","label":"worried","category":"tech_failure"}
+{"text":"哎呀，端口 6185 被未知进程占用了，本地服务绑定失败。","label":"worried","category":"tech_failure"}
+{"text":"惨了，证书好像过期了，HTTPS 握手全部被拒绝了。","label":"worried","category":"tech_failure"}
+{"text":"Uh oh, the gateway WebSocket dropped unexpectedly mid-stream.","label":"worried","category":"tech_failure"}
+{"text":"Oh no, the request timed out with HTTP 504 and couldn't complete.","label":"worried","category":"tech_failure"}
+{"text":"Sorry, the upstream model hit a 429 rate limit and rejected our call.","label":"worried","category":"tech_failure"}
+{"text":"Yikes, disk space is critically low and writes are starting to fail.","label":"worried","category":"tech_failure"}
+{"text":"Unfortunately, the worker crashed with an out-of-memory error.","label":"worried","category":"tech_failure"}
+{"text":"Bad news, the backup verification failed with a checksum mismatch.","label":"worried","category":"tech_failure"}
+{"text":"都这么晚了还在熬夜，再这样下去明天头会疼的，快去睡觉吧。","label":"worried","category":"health_care"}
+{"text":"你已经连续盯着屏幕三个多小时了，小心眼睛干涩、颈椎受不了啊。","label":"worried","category":"health_care"}
+{"text":"你看起来好疲惫，今天是不是又忘了按时吃饭？千万别硬撑着呀。","label":"worried","category":"health_care"}
+{"text":"外面雨下得这么大还降温了，出门记得加件外套，别着凉感冒了。","label":"worried","category":"health_care"}
+{"text":"听你语气好没精神，是不是最近太劳累了？真让人放心不下。","label":"worried","category":"health_care"}
+{"text":"别为了赶进度通宵不睡觉，身体熬坏了就得不偿失了。","label":"worried","category":"health_care"}
+{"text":"手腕要是不舒服就别勉强敲键盘了，先停下来好好歇一歇吧。","label":"worried","category":"health_care"}
+{"text":"已经凌晨两点多了，我真的有点担心你的作息，别再熬下去了。","label":"worried","category":"health_care"}
+{"text":"连着加班好几天了，你的黑眼圈肯定重得不行，保重身体呀。","label":"worried","category":"health_care"}
+{"text":"腰酸背痛可不是小事，你久坐太久了，小心落下毛病哦。","label":"worried","category":"health_care"}
+{"text":"发烧了就乖乖躺着休息吧，工作什么的先放一边，别勉强自己。","label":"worried","category":"health_care"}
+{"text":"你胃本来就容易不舒服，空腹喝这么多冰咖啡我会担心的呀。","label":"worried","category":"health_care"}
+{"text":"It's way past midnight—please get some rest before you burn out.","label":"worried","category":"health_care"}
+{"text":"You've been pushing yourself way too hard lately, I'm worried about your health.","label":"worried","category":"health_care"}
+{"text":"Please don't skip meals again, you'll end up feeling dizzy and exhausted.","label":"worried","category":"health_care"}
+{"text":"Your eyes must be so strained after staring at code all night.","label":"worried","category":"health_care"}
+{"text":"惨了…","label":"worried","category":"short_worried"}
+{"text":"完蛋了…","label":"worried","category":"short_worried"}
+{"text":"不太妙…","label":"worried","category":"short_worried"}
+{"text":"有点悬…","label":"worried","category":"short_worried"}
+{"text":"好担心…","label":"worried","category":"short_worried"}
+{"text":"这就难办了…","label":"worried","category":"short_worried"}
+{"text":"头大了。","label":"worried","category":"short_worried"}
+{"text":"出大事了！","label":"worried","category":"short_worried"}
+{"text":"不好了！","label":"worried","category":"short_worried"}
+{"text":"好痛啊…","label":"worried","category":"short_worried"}
+{"text":"真糟糕。","label":"worried","category":"short_worried"}
+{"text":"Oh no...","label":"worried","category":"short_worried"}
+{"text":"Uh oh...","label":"worried","category":"short_worried"}
+{"text":"Not good...","label":"worried","category":"short_worried"}
+{"text":"I'm really sorry...","label":"worried","category":"short_worried"}
+{"text":"That's concerning.","label":"worried","category":"short_worried"}
+{"text":"本来以为只是小改动，结果把整个登录流程都弄坏了。","label":"worried","category":"contrast_worried"}
+{"text":"刚才还一切正常，但突然之间所有节点都失去响应了。","label":"worried","category":"contrast_worried"}
+{"text":"虽然前端界面看着没问题，但是后台日志里一直在疯狂报错。","label":"worried","category":"contrast_worried"}
+{"text":"本以为已经兜住底了，可是极端输入下还是触发了崩溃。","label":"worried","category":"contrast_worried"}
+{"text":"虽然数据大部分保住了，但最关键的那张索引表还是损毁了。","label":"worried","category":"contrast_worried"}
+{"text":"It looked completely fine a minute ago, but now the whole pipeline is broken.","label":"worried","category":"contrast_worried"}
+{"text":"I thought we fixed the bug, however the memory leak is still growing.","label":"worried","category":"contrast_worried"}
+{"text":"Tests passed locally, but production started throwing 500 errors immediately.","label":"worried","category":"contrast_worried"}
+{"text":"实在抱歉，这次是我误解了你的意思，白白耽误了你这么多时间。","label":"worried","category":"apology"}
+{"text":"对不起，刚才没能及时拦住那个误操作，希望还能恢复回来。","label":"worried","category":"apology"}
+{"text":"真让人揪心，要是这批历史记忆找不回来就麻烦大了。","label":"worried","category":"warning"}
+{"text":"我心里有点没底，这个改动影响范围太大，万一线上出事故怎么办。","label":"worried","category":"warning"}
+{"text":"注意安全呀，千万别在没做快照之前直接操作生产数据库。","label":"worried","category":"warning"}
+{"text":"情况有点棘手，两边分支的冲突比预想中严重得多。","label":"worried","category":"warning"}
+{"text":"哎，这次尝试还是没成功，看来我们得重新评估风险了。","label":"worried","category":"failure"}
+{"text":"I'm so sorry, I couldn't recover the unsaved draft before the crash.","label":"worried","category":"english_worried"}
+{"text":"I'm really worried this migration might break older client versions.","label":"worried","category":"english_worried"}
+{"text":"Be careful—running that command without a backup could wipe your data.","label":"worried","category":"english_worried"}
+{"text":"Sadly, the retry loop exhausted all attempts and the job failed.","label":"worried","category":"english_worried"}
+{"text":"Something feels wrong here, the error rate has tripled in five minutes.","label":"worried","category":"english_worried"}
