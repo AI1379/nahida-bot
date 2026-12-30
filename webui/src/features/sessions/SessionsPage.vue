@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   useDeliveryGroups,
   useMessageDeliveries,
@@ -54,10 +54,26 @@ const searchText = ref("");
 const searchChatAddress = ref("");
 const searchSource = ref("");
 const searchRole = ref("");
+const debouncedSearch = ref({ q: "", chat_address: "", source: "" });
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+watch([searchText, searchChatAddress, searchSource], ([q, chatAddress, source]) => {
+  if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(() => {
+    debouncedSearch.value = {
+      q: q.trim(),
+      chat_address: chatAddress.trim(),
+      source: source.trim(),
+    };
+  }, 250);
+});
+
+onBeforeUnmount(() => {
+  if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer);
+});
+
 const searchParams = computed(() => ({
-  q: searchText.value.trim(),
-  chat_address: searchChatAddress.value.trim(),
-  source: searchSource.value.trim(),
+  ...debouncedSearch.value,
   role: searchRole.value,
 }));
 const searchEnabled = computed(() => activeView.value === "search");

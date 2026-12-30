@@ -370,6 +370,8 @@ function embeddingStatusLabel(status: string) {
           <Button
             size="sm"
             variant="ghost"
+            :title="`Delete ${coll.name}`"
+            :aria-label="`Delete collection ${coll.name}`"
             @click="openDelete(coll.name)"
           >
             <Trash2 :size="14" />
@@ -596,7 +598,7 @@ function embeddingStatusLabel(status: string) {
                 class="browse-row"
               >
                 <td class="browse-title">{{ doc.title }}</td>
-                <td><Badge variant="outline" size="sm">{{ doc.node_type }}</Badge></td>
+                <td><Badge variant="outline">{{ doc.node_type }}</Badge></td>
                 <td class="browse-path"><code>{{ doc.path || '-' }}</code></td>
                 <td class="browse-source">{{ doc.source_id || '-' }}</td>
               </tr>

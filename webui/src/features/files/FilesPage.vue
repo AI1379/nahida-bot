@@ -538,7 +538,15 @@ function saveFile() {
 
       <div class="files-layout">
         <div class="file-list">
-          <div v-if="currentPath !== '.'" class="file-item dir-item" @click="navigateUp">
+          <div
+            v-if="currentPath !== '.'"
+            class="file-item dir-item"
+            role="button"
+            tabindex="0"
+            @click="navigateUp"
+            @keydown.enter.prevent="navigateUp"
+            @keydown.space.prevent="navigateUp"
+          >
             <span class="file-icon"><Folder :size="16" /></span>
             <span class="file-name">..</span>
           </div>
@@ -547,7 +555,11 @@ function saveFile() {
             :key="entry.path"
             class="file-item"
             :class="{ selected: selectedFile === entryFullPath(entry) }"
+            role="button"
+            tabindex="0"
             @click="entry.is_dir ? enterDir(entry.name) : selectFile(entry.name)"
+            @keydown.enter.prevent="entry.is_dir ? enterDir(entry.name) : selectFile(entry.name)"
+            @keydown.space.prevent="entry.is_dir ? enterDir(entry.name) : selectFile(entry.name)"
           >
             <span class="file-icon">
               <Folder v-if="entry.is_dir" :size="16" />
@@ -557,10 +569,22 @@ function saveFile() {
             <span class="file-name">{{ entry.name }}</span>
             <span v-if="!entry.is_dir" class="file-size">{{ formatBytes(entry.size) }}</span>
             <div v-if="!entry.is_dir" class="file-actions">
-              <button class="action-btn" title="Rename" @click.stop="openRename(entry.name)">
+              <button
+                type="button"
+                class="action-btn"
+                title="Rename"
+                :aria-label="`Rename ${entry.name}`"
+                @click.stop="openRename(entry.name)"
+              >
                 <Pencil :size="12" />
               </button>
-              <button class="action-btn action-btn-danger" title="Delete" @click.stop="openDelete(entry.name)">
+              <button
+                type="button"
+                class="action-btn action-btn-danger"
+                title="Delete"
+                :aria-label="`Delete ${entry.name}`"
+                @click.stop="openDelete(entry.name)"
+              >
                 <Trash2 :size="12" />
               </button>
             </div>
@@ -832,8 +856,16 @@ function saveFile() {
   flex-shrink: 0;
 }
 
-.file-item:hover .file-actions {
+.file-item:hover .file-actions,
+.file-item:focus-within .file-actions,
+.file-item.selected .file-actions {
   display: flex;
+}
+
+@media (hover: none) {
+  .file-actions {
+    display: flex;
+  }
 }
 
 .action-btn {
@@ -913,42 +945,42 @@ function saveFile() {
 
 .code-preview :deep(.hljs-comment),
 .code-preview :deep(.hljs-quote) {
-  color: color-mix(in srgb, var(--color-muted-foreground) 80%, transparent);
+  color: var(--hljs-comment);
   font-style: italic;
 }
 
 .code-preview :deep(.hljs-keyword),
 .code-preview :deep(.hljs-selector-tag),
 .code-preview :deep(.hljs-subst) {
-  color: #c678dd;
+  color: var(--hljs-keyword);
 }
 
 .code-preview :deep(.hljs-string),
 .code-preview :deep(.hljs-regexp),
 .code-preview :deep(.hljs-symbol),
 .code-preview :deep(.hljs-bullet) {
-  color: #50a14f;
+  color: var(--hljs-string);
 }
 
 .code-preview :deep(.hljs-number),
 .code-preview :deep(.hljs-literal),
 .code-preview :deep(.hljs-variable),
 .code-preview :deep(.hljs-template-variable) {
-  color: #0184bc;
+  color: var(--hljs-number);
 }
 
 .code-preview :deep(.hljs-title),
 .code-preview :deep(.hljs-section),
 .code-preview :deep(.hljs-name),
 .code-preview :deep(.hljs-function) {
-  color: #4078f2;
+  color: var(--hljs-title);
 }
 
 .code-preview :deep(.hljs-type),
 .code-preview :deep(.hljs-class .hljs-title),
 .code-preview :deep(.hljs-built_in),
 .code-preview :deep(.hljs-builtin-name) {
-  color: #c18401;
+  color: var(--hljs-type);
 }
 
 .code-preview :deep(.hljs-attr),
@@ -956,7 +988,7 @@ function saveFile() {
 .code-preview :deep(.hljs-meta),
 .code-preview :deep(.hljs-selector-id),
 .code-preview :deep(.hljs-selector-class) {
-  color: #e45649;
+  color: var(--hljs-attr);
 }
 
 .code-preview :deep(.hljs-emphasis) {

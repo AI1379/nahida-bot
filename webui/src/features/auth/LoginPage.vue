@@ -25,7 +25,9 @@ const { data: bootstrap, isLoading: bootstrapLoading } = useBootstrap();
 
 const redirectTo = computed(() => {
   const value = route.query.redirect;
-  return typeof value === "string" && value.startsWith("/") ? value : "/";
+  return typeof value === "string" && value.startsWith("/") && !value.startsWith("//")
+    ? value
+    : "/";
 });
 
 watchEffect(() => {

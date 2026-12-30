@@ -307,13 +307,26 @@ function renderedContent(raw: string): string {
   word-break: break-word;
 }
 
-/* Highlight.js theme overrides — use design tokens */
-:deep(.skill-content .hljs-keyword) { color: var(--color-primary); }
-:deep(.skill-content .hljs-string) { color: #6abf69; }
-:deep(.skill-content .hljs-comment) { color: var(--color-muted-foreground); font-style: italic; }
-:deep(.skill-content .hljs-title) { color: #dcdcaa; }
+/* Highlight.js theme overrides — use theme-aware design tokens */
+:deep(.skill-content .hljs-keyword) { color: var(--hljs-keyword); }
+:deep(.skill-content .hljs-string) { color: var(--hljs-string); }
+:deep(.skill-content .hljs-comment) { color: var(--hljs-comment); font-style: italic; }
+:deep(.skill-content .hljs-title) { color: var(--hljs-title); }
 :deep(.skill-content .hljs-section) { color: var(--color-primary); font-weight: 600; }
-:deep(.skill-content .hljs-attr) { color: #9cdcfe; }
+:deep(.skill-content .hljs-attr) { color: var(--hljs-attr); }
 :deep(.skill-content .hljs-bullet) { color: var(--color-primary); }
-:deep(.skill-content .hljs-code) { color: #ce9178; }
+:deep(.skill-content .hljs-code) { color: var(--hljs-code); }
+
+@media (max-width: 768px) {
+  .skills-workspace {
+    flex-direction: column;
+  }
+
+  .skills-sidebar {
+    width: 100%;
+    max-height: 220px;
+    border-right: none;
+    border-bottom: 1px solid var(--color-border);
+  }
+}
 </style>

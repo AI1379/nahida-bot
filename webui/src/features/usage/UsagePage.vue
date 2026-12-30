@@ -1,21 +1,37 @@
 <script setup lang="ts">
-import { ref, computed } from "vue";
+import { ref, computed, watch } from "vue";
 import { useTokenStats, useTokenEvents, useTokenClear } from "@/api/queries";
 import Card from "@/components/ui/Card.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Alert from "@/components/ui/Alert.vue";
 import Button from "@/components/ui/Button.vue";
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
-import { formatNumber, formatTime } from "@/lib/utils";
+import Spinner from "@/components/ui/Spinner.vue";
+import { formatDateTime, formatNumber, formatTime } from "@/lib/utils";
 
 const days = ref(7);
 const selectedProvider = ref("");
+const knownProviders = ref<string[]>([]);
 
 const { data: stats, isLoading: statsLoading, error: statsError } = useTokenStats(
   computed(() => ({
     days: days.value,
     provider_id: selectedProvider.value || undefined,
   })),
+);
+
+watch(
+  () => stats.value?.by_provider,
+  (rows) => {
+    if (!rows) return;
+    const seen = new Set(selectedProvider.value ? knownProviders.value : []);
+    for (const row of rows) {
+      if (row.provider_id) seen.add(row.provider_id);
+    }
+    if (selectedProvider.value) seen.add(selectedProvider.value);
+    knownProviders.value = [...seen].sort();
+  },
+  { immediate: true },
 );
 
 const { data: eventsData, isLoading: eventsLoading } = useTokenEvents(
@@ -43,14 +59,36 @@ const clearMutation = useTokenClear();
 
 function executeClear() {
   clearMutation.mutate(undefined, {
+    onSuccess: () => {
+      selectedProvider.value = "";
+      knownProviders.value = [];
+    },
     onSettled: () => { showClearDialog.value = false; },
   });
 }
 
+const dailyRows = computed(() => {
+  const byDate = new Map<string, { date: string; input_tokens: number; output_tokens: number }>();
+  for (const row of stats.value?.daily ?? []) {
+    const existing = byDate.get(row.date);
+    if (existing) {
+      existing.input_tokens += row.input_tokens;
+      existing.output_tokens += row.output_tokens;
+    } else {
+      byDate.set(row.date, {
+        date: row.date,
+        input_tokens: row.input_tokens,
+        output_tokens: row.output_tokens,
+      });
+    }
+  }
+  return [...byDate.values()];
+});
+
 const maxDailyTokens = computed(() => {
-  if (!stats.value?.daily?.length) return 1;
+  if (!dailyRows.value.length) return 1;
   return Math.max(
-    ...stats.value.daily.map((d) => Math.max(d.input_tokens, d.output_tokens)),
+    ...dailyRows.value.map((d) => d.input_tokens + d.output_tokens),
     1,
   );
 });
@@ -79,11 +117,11 @@ const maxDailyTokens = computed(() => {
           <select v-model="selectedProvider" class="filter-select">
             <option value="">All Providers</option>
             <option
-              v-for="p in stats?.by_provider ?? []"
-              :key="p.provider_id"
-              :value="p.provider_id"
+              v-for="providerId in knownProviders"
+              :key="providerId"
+              :value="providerId"
             >
-              {{ p.provider_id }}
+              {{ providerId }}
             </option>
           </select>
         </div>
@@ -101,7 +139,7 @@ const maxDailyTokens = computed(() => {
     </section>
 
     <!-- Loading -->
-    <div v-if="statsLoading && !stats" class="loading">Loading...</div>
+    <div v-if="statsLoading && !stats" class="loading"><Spinner size="sm" /> Loading...</div>
 
     <template v-if="stats">
       <!-- Aggregate totals -->
@@ -171,23 +209,25 @@ const maxDailyTokens = computed(() => {
       </section>
 
       <!-- Daily chart (simple bar chart) -->
-      <section v-if="stats.daily.length > 0" class="section">
+      <section v-if="dailyRows.length > 0" class="section">
         <h2 class="section-title">Daily Usage</h2>
         <Card>
           <div class="chart-container">
             <div class="chart-bars">
               <div
-                v-for="d in stats.daily"
+                v-for="d in dailyRows"
                 :key="d.date"
                 class="chart-bar-group"
                 :title="`${d.date}: in=${formatTokens(d.input_tokens)} out=${formatTokens(d.output_tokens)}`"
               >
                 <div class="bar-stack">
                   <div
+                    v-if="d.input_tokens > 0"
                     class="bar bar-input"
                     :style="{ height: `${(d.input_tokens / maxDailyTokens) * 100}%` }"
                   ></div>
                   <div
+                    v-if="d.output_tokens > 0"
                     class="bar bar-output"
                     :style="{ height: `${(d.output_tokens / maxDailyTokens) * 100}%` }"
                   ></div>
@@ -236,7 +276,9 @@ const maxDailyTokens = computed(() => {
                   v-for="(ev, i) in eventsData.events"
                   :key="ev.id ?? i"
                 >
-                  <td class="time-cell">{{ formatTime(ev.timestamp) }}</td>
+                  <td class="time-cell">
+                    {{ days > 1 ? formatDateTime(ev.timestamp) : formatTime(ev.timestamp) }}
+                  </td>
                   <td>{{ ev.provider_id }}</td>
                   <td class="model-cell">{{ ev.model }}</td>
                   <td class="num">{{ formatTokens(ev.input_tokens) }}</td>
@@ -272,6 +314,9 @@ const maxDailyTokens = computed(() => {
 }
 
 .loading {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
   color: var(--color-muted-foreground);
   font-size: 0.8125rem;
 }
@@ -288,7 +333,8 @@ const maxDailyTokens = computed(() => {
 /* Filters */
 .filters-row {
   display: flex;
-  gap: 1rem;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
   align-items: flex-end;
 }
 

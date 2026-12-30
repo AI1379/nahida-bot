@@ -2,11 +2,11 @@
 import { computed, ref, watch } from "vue";
 import {
   Archive,
-  Play,
   Power,
   PowerOff,
   RefreshCw,
   Search,
+  Unplug,
 } from "lucide-vue-next";
 import { usePluginAction, usePluginList } from "@/api/queries";
 import type {
@@ -332,7 +332,7 @@ function runtimeEntries(plugin: PluginSummary) {
               :disabled="actionDisabled(selectedPlugin, 'unload')"
               @click="runAction(selectedPlugin, 'unload')"
             >
-              <Play :size="14" />
+              <Unplug :size="14" />
               {{ isPending(selectedPlugin, "unload") ? "Unloading" : "Unload" }}
             </Button>
           </div>

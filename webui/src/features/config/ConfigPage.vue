@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, toRaw, watch } from "vue";
+import { computed, onBeforeUnmount, ref, toRaw, watch } from "vue";
 import {
   useConfigDocument,
   useConfigPatchSave,
@@ -564,17 +564,26 @@ watch(
 );
 
 let validateTimer: number | undefined;
+let validateRequestId = 0;
 watch(
   draft,
   () => {
     if (!configDoc.value) return;
     if (validateTimer !== undefined) window.clearTimeout(validateTimer);
     validateTimer = window.setTimeout(() => {
-      validateDraft();
+      validateTimer = undefined;
+      void validateDraft();
     }, 350);
   },
   { deep: true },
 );
+
+onBeforeUnmount(() => {
+  if (validateTimer !== undefined) {
+    window.clearTimeout(validateTimer);
+    validateTimer = undefined;
+  }
+});
 
 function isRecord(value: unknown): value is ConfigMap {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -826,8 +835,25 @@ function updateProviderModelTag(
       ? model.tags.map((tag) => String(tag))
       : [];
     tags[tagIndex] = value;
-    model.tags = tags.filter((tag) => tag.trim() !== "");
+    model.tags = tags;
   });
+}
+
+function sanitizeDraftForSubmit(value: ConfigMap): ConfigMap {
+  const cloned = cloneConfig(value);
+  if (isRecord(cloned.providers)) {
+    for (const provider of Object.values(cloned.providers)) {
+      if (!isRecord(provider) || !Array.isArray(provider.models)) continue;
+      for (const model of provider.models) {
+        if (isRecord(model) && Array.isArray(model.tags)) {
+          model.tags = model.tags
+            .map((tag) => String(tag).trim())
+            .filter((tag) => tag !== "");
+        }
+      }
+    }
+  }
+  return cloned;
 }
 
 function addProviderModelTag(providerId: string, modelIndex: number) {
@@ -1032,7 +1058,7 @@ function fieldIssueCount(path: string) {
 
 function buildChanges() {
   const changes: ConfigPatchChange[] = [];
-  diffConfig("", original.value, draft.value, changes);
+  diffConfig("", original.value, sanitizeDraftForSubmit(draft.value), changes);
   return changes;
 }
 
@@ -1071,16 +1097,22 @@ function diffConfig(
 
 async function validateDraft() {
   if (!configDoc.value) return;
+  const requestId = ++validateRequestId;
   validating.value = true;
   try {
-    validation.value = await api.post<ConfigValidateResponse>(
+    const result = await api.post<ConfigValidateResponse>(
       "/config/validate",
-      { data: draft.value },
+      { data: sanitizeDraftForSubmit(draft.value) },
     );
+    if (requestId === validateRequestId) {
+      validation.value = result;
+    }
   } catch {
     /* Keep the previous validation result while the server reports transport errors. */
   } finally {
-    validating.value = false;
+    if (requestId === validateRequestId) {
+      validating.value = false;
+    }
   }
 }
 
@@ -1188,7 +1220,7 @@ function confirmSave() {
         </aside>
 
         <main class="section-panel">
-          <template v-if="activeSection !== 'providers' && activeSection !== 'channels'">
+          <template v-if="activeSection !== 'providers' && activeSection !== 'channels' && !isPluginSection(activeSection)">
             <div class="section-heading">
               <h2>{{ activeSectionTitle }}</h2>
               <p>{{ activeSectionDescription }}</p>
@@ -1777,6 +1809,7 @@ function confirmSave() {
       </div>
 
       <div v-if="mode === 'schema' && schemaData" class="schema-view">
+        <div class="schema-table-wrap">
         <table class="config-table">
           <thead>
             <tr>
@@ -1805,6 +1838,7 @@ function confirmSave() {
             </tr>
           </tbody>
         </table>
+        </div>
       </div>
     </template>
 
@@ -2271,6 +2305,10 @@ select:focus {
   word-break: break-word;
 }
 
+.schema-table-wrap {
+  overflow-x: auto;
+}
+
 .config-table {
   width: 100%;
   border-collapse: collapse;
@@ -2331,7 +2369,12 @@ select:focus {
   .section-nav {
     position: static;
     flex-direction: row;
-    overflow-x: auto;
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+
+  .nav-group {
+    width: 100%;
   }
 
   .section-button {
