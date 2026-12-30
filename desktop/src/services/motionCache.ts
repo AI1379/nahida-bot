@@ -109,16 +109,36 @@ function trimmedEntries(
 
 export class PersistentMotionCache implements MotionCache {
   private writeQueue: Promise<void> = Promise.resolve();
+  private memoryCache: PersistedMotionCache | null = null;
+  private loadPromise: Promise<PersistedMotionCache> | null = null;
+
+  private async ensureLoaded(): Promise<PersistedMotionCache> {
+    if (this.memoryCache) return this.memoryCache;
+    this.loadPromise ??= readCache()
+      .then((cache) => {
+        this.memoryCache = cache;
+        return cache;
+      })
+      .finally(() => {
+        this.loadPromise = null;
+      });
+    return this.loadPromise;
+  }
 
   async get(key: string): Promise<MotionCacheEntry | null> {
-    return (await readCache()).entries[key] ?? null;
+    const cache = await this.ensureLoaded();
+    return cache.entries[key] ?? null;
   }
 
   set(entry: MotionCacheEntry): Promise<void> {
     this.writeQueue = this.writeQueue.catch(() => undefined).then(async () => {
-      const cache = await readCache();
-      cache.entries = trimmedEntries({ ...cache.entries, [entry.key]: entry });
-      await writeCache(cache);
+      const cache = await this.ensureLoaded();
+      const next: PersistedMotionCache = {
+        version: 1,
+        entries: trimmedEntries({ ...cache.entries, [entry.key]: entry }),
+      };
+      this.memoryCache = next;
+      await writeCache(next);
     });
     return this.writeQueue;
   }
@@ -126,7 +146,11 @@ export class PersistentMotionCache implements MotionCache {
   clear(): Promise<void> {
     this.writeQueue = this.writeQueue
       .catch(() => undefined)
-      .then(() => writeCache(emptyCache()));
+      .then(async () => {
+        const next = emptyCache();
+        this.memoryCache = next;
+        await writeCache(next);
+      });
     return this.writeQueue;
   }
 }

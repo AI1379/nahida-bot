@@ -30,7 +30,22 @@ const live2dStage = ref<{
   replayNormalizedClip: (
     clip: MotionPlaybackSummary["normalizedClip"],
   ) => boolean;
+  setGazeTarget: (x: number | null, y: number | null) => void;
 } | null>(null);
+
+function handleStagePointerMove(event: PointerEvent) {
+  const host = event.currentTarget as HTMLElement | null;
+  if (!host || !live2dStage.value) return;
+  const rect = host.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const nx = Math.max(-1, Math.min(1, ((event.clientX - rect.left) / rect.width) * 2 - 1));
+  const ny = Math.max(-1, Math.min(1, 1 - ((event.clientY - rect.top) / rect.height) * 2));
+  live2dStage.value.setGazeTarget(nx, ny);
+}
+
+function handleStagePointerLeave() {
+  live2dStage.value?.setGazeTarget(null, null);
+}
 
 const activeSegment = computed(
   () => store.activePlan?.segments[store.currentSegmentIndex] ?? null,
@@ -69,7 +84,12 @@ function replayMotion(playback: MotionPlaybackSummary): void {
 </script>
 
 <template>
-  <section class="pet-runtime" aria-label="桌宠运行界面">
+  <section
+    class="pet-runtime"
+    aria-label="桌宠运行界面"
+    @pointermove="handleStagePointerMove"
+    @pointerleave="handleStagePointerLeave"
+  >
     <Live2DStage
       ref="live2dStage"
       :emotion="store.currentEmotion"
@@ -81,6 +101,7 @@ function replayMotion(playback: MotionPlaybackSummary): void {
       :speaking="store.speaking"
       :motion-duration-ms="store.petRuntime.segmentDurationMs"
       :segment-playback="store.petRuntime.segmentPlayback"
+      :lip-sync-energy="props.runtime.lipSyncEnergy.value"
       :motion-data-collection-enabled="store.localConfig.motionDataCollectionEnabled"
       :motion-telemetry-enabled="recordsLocalStage"
       playback-surface="runtime"

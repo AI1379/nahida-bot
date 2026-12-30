@@ -233,6 +233,53 @@
   height: 100%;
   overflow: hidden;
   background: transparent;
+  user-select: none;
+}
+
+.pet-window[data-dragging="true"] {
+  cursor: ns-resize;
+}
+
+.pet-window__context-menu {
+  position: absolute;
+  z-index: 14;
+  display: grid;
+  gap: 2px;
+  min-width: 148px;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  border: 1px solid rgb(167 195 174 / 82%);
+  border-radius: 12px;
+  background: rgb(250 253 249 / 96%);
+  box-shadow: 0 14px 32px rgb(22 32 26 / 22%);
+  backdrop-filter: blur(12px);
+}
+
+.pet-window__context-menu button {
+  width: 100%;
+  min-height: 30px;
+  border: 0;
+  border-radius: 8px;
+  padding: 4px 10px;
+  background: transparent;
+  color: #21372a;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pet-window__context-menu button:hover,
+.pet-window__context-menu button:focus-visible {
+  background: #e1f2e6;
+  color: #164e2f;
+}
+
+.pet-window__context-divider {
+  height: 1px;
+  margin: 3px 4px;
+  background: rgb(167 195 174 / 45%);
 }
 
 .pet-window .stage {

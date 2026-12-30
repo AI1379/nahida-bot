@@ -4,13 +4,19 @@ import {
   nextTick,
   onBeforeUnmount,
   onMounted,
+  ref,
   watch,
+  type Ref,
 } from "vue";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauri } from "@tauri-apps/api/core";
 
-import { desktopWindowDefaults, motionPlaybackTimingDefaults } from "@/config/desktopRuntimeDefaults";
+import {
+  desktopWindowDefaults,
+  motionPlaybackTimingDefaults,
+  presentationTimingDefaults,
+} from "@/config/desktopRuntimeDefaults";
 import type {
   DesktopRuntimeSnapshot,
   PetWindowCommand,
@@ -31,6 +37,7 @@ import { segmentMotionSync, waitForSegmentStart } from "@/services/segmentMotion
 import {
   listenForPetCommands,
   publishLipSyncEnergy,
+  publishPluginSurfaces,
   publishRuntimeSnapshot,
 } from "@/services/desktopWindowBridge";
 import { GatewayAudioAdapter } from "@/services/gatewayAudioAdapter";
@@ -67,6 +74,7 @@ export interface DesktopRuntimeActions {
   submitUserMessage(text: string): Promise<MessageSubmitResult>;
   submitMockLlmResult(rawOutput: string): void;
   desktopPlugins: DesktopPluginHost;
+  lipSyncEnergy: Readonly<Ref<number | null>>;
 }
 
 function clearTimer(timer: ReturnType<typeof setTimeout> | null) {
@@ -77,6 +85,9 @@ export function useDesktopRuntimeController(
   store: DesktopStore,
   initialEventSource?: DesktopEventSource,
 ): DesktopRuntimeActions {
+  // High-frequency plugin surfaces (e.g. 1s Pomodoro countdown ticks) travel on
+  // a dedicated lightweight event channel instead of re-serializing the whole
+  // runtime snapshot, conversation history, and config on every tick.
   const runtimeSnapshot = computed<DesktopRuntimeSnapshot>(() => ({
     readingBubble: store.readingBubble,
     readingInbox: store.readingInbox,
@@ -91,15 +102,41 @@ export function useDesktopRuntimeController(
     motionMapVersion: store.motionMapVersion,
     turns: store.turns,
     activeMotionFeedbackPlaybackId: store.activeMotionFeedbackPlaybackId,
-    pluginSurfaces: store.pluginSurfaces,
-    pluginSurfaceRevision: store.pluginSurfaceRevision,
   }));
 
+  const fullRuntimeSnapshot = (): DesktopRuntimeSnapshot => ({
+    ...runtimeSnapshot.value,
+    pluginSurfaces: store.pluginSurfaces,
+    pluginSurfaceRevision: store.pluginSurfaceRevision,
+  });
+
   const receiveReadingNotification = useReadingNotifications(store);
+  const lipSyncEnergy = ref<number | null>(null);
 
   let transitionTimer: ReturnType<typeof setTimeout> | null = null;
   let autoRetreatTimer: ReturnType<typeof setTimeout> | null = null;
+  let subtitleLingerTimer: ReturnType<typeof setTimeout> | null = null;
+  let expressionResetTimer: ReturnType<typeof setTimeout> | null = null;
   let unlistenPetCommands: UnlistenFn | null = null;
+
+  function clearPresentationRecoveryTimers() {
+    clearTimer(subtitleLingerTimer);
+    clearTimer(expressionResetTimer);
+    subtitleLingerTimer = null;
+    expressionResetTimer = null;
+  }
+
+  function schedulePresentationRecovery() {
+    clearPresentationRecoveryTimers();
+    subtitleLingerTimer = setTimeout(() => {
+      subtitleLingerTimer = null;
+      store.clearLingeringSubtitle();
+    }, presentationTimingDefaults.subtitleLingerMs);
+    expressionResetTimer = setTimeout(() => {
+      expressionResetTimer = null;
+      store.resetIdleExpression();
+    }, presentationTimingDefaults.expressionResetDelayMs);
+  }
   // `eventSource` is the live source the controller is currently bound to.
   // It starts as the injected one (legacy path) or whatever the persisted
   // connection mode requires, and gets swapped whenever the user changes
@@ -117,7 +154,10 @@ export function useDesktopRuntimeController(
     () => store.gatewayConnection.adminBearerToken,
     () => store.localConfig.ttsSettings,
     () => store.gatewayConnection.gatewayWsUrl,
-    (energy) => void publishLipSyncEnergy(energy),
+    (energy) => {
+      lipSyncEnergy.value = energy;
+      void publishLipSyncEnergy(energy);
+    },
   );
 
   const speechPlaybackAdapter: AudioPlaybackAdapter = {
@@ -158,11 +198,13 @@ export function useDesktopRuntimeController(
     speechPlaybackAdapter,
     {
       onPresentationStart(presentation) {
+        clearPresentationRecoveryTimers();
         store.startPresentation(presentation);
       },
       async onSegmentStart(presentation, index, _segment, mode, durationMs, signal) {
         if (signal.aborted) throw new AudioPlaybackAbortedError();
         if (store.activePresentation?.id !== presentation.id) return;
+        clearPresentationRecoveryTimers();
         store.setSegment(index, mode === "audio", durationMs);
         store.markPresentationTurn(presentation.id, "playing");
         const requestId = crypto.randomUUID();
@@ -188,16 +230,22 @@ export function useDesktopRuntimeController(
       },
       onPresentationComplete(presentation) {
         if (store.activePresentation?.id !== presentation.id) return;
+        lipSyncEnergy.value = 0;
         store.markPresentationTurn(presentation.id, "completed");
-        store.finishPresentation();
+        store.finishPresentation({ lingerSubtitle: true });
+        schedulePresentationRecovery();
       },
       onPresentationInterrupted(presentation) {
+        lipSyncEnergy.value = 0;
+        clearPresentationRecoveryTimers();
         store.markPresentationTurn(presentation.id, "completed");
         if (store.activePresentation?.id === presentation.id) {
           store.finishPresentation();
         }
       },
       onPresentationError(presentation, error) {
+        lipSyncEnergy.value = 0;
+        clearPresentationRecoveryTimers();
         store.markPresentationTurn(
           presentation.id,
           "failed",
@@ -567,7 +615,7 @@ export function useDesktopRuntimeController(
         segmentMotionSync.acknowledge(command.requestId);
         break;
       case "request_state":
-        void publishRuntimeSnapshot(runtimeSnapshot.value);
+        void publishRuntimeSnapshot(fullRuntimeSnapshot());
         break;
       case "peek":
         store.requestPetPeek();
@@ -598,6 +646,13 @@ export function useDesktopRuntimeController(
         break;
       case "toggle_pomodoro":
         desktopPlugins.invokeAction(POMODORO_PLUGIN_ID, "toggle");
+        break;
+      case "update_window_anchor":
+        store.updateDesktopWindowState({
+          ...(command.x !== undefined ? { x: command.x } : {}),
+          ...(command.y !== undefined ? { y: command.y } : {}),
+          ...(command.edge !== undefined ? { edge: command.edge } : {}),
+        });
         break;
       case "transition_done":
         if (command.phase === "emerge") {
@@ -644,6 +699,14 @@ export function useDesktopRuntimeController(
     { deep: true, immediate: true },
   );
 
+  watch(
+    () => [store.pluginSurfaces, store.pluginSurfaceRevision] as const,
+    ([surfaces, revision]) => {
+      void publishPluginSurfaces({ surfaces, revision });
+    },
+    { deep: true, immediate: true },
+  );
+
   onMounted(async () => {
     unlistenPetCommands = await listenForPetCommands(handlePetCommand);
     if (store.gatewayConnection.mode === "mock") {
@@ -664,6 +727,7 @@ export function useDesktopRuntimeController(
     gatewayTtsAdapter.dispose();
     desktopPlugins.dispose();
     clearPetStateTimers();
+    clearPresentationRecoveryTimers();
     unlistenPetCommands?.();
     stopEventSource();
   });
@@ -679,5 +743,6 @@ export function useDesktopRuntimeController(
     submitUserMessage,
     submitMockLlmResult,
     desktopPlugins,
+    lipSyncEnergy,
   };
 }

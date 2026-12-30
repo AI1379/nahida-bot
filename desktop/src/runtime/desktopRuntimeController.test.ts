@@ -10,6 +10,8 @@ import { useDesktopRuntimeController } from "./desktopRuntimeController";
 
 const bridgeState = vi.hoisted(() => ({
   petCommandHandler: null as ((command: PetWindowCommand) => void) | null,
+  publishRuntimeSnapshot: vi.fn(async () => {}),
+  publishPluginSurfaces: vi.fn(async () => {}),
 }));
 
 vi.mock("@/services/desktopWindowBridge", () => ({
@@ -20,7 +22,8 @@ vi.mock("@/services/desktopWindowBridge", () => ({
     };
   }),
   publishLipSyncEnergy: vi.fn(async () => {}),
-  publishRuntimeSnapshot: vi.fn(async () => {}),
+  publishRuntimeSnapshot: bridgeState.publishRuntimeSnapshot,
+  publishPluginSurfaces: bridgeState.publishPluginSurfaces,
 }));
 
 interface HostNode {
@@ -51,6 +54,8 @@ const hostRenderer = createRenderer<HostNode, HostNode>({
 afterEach(() => {
   vi.useRealTimers();
   bridgeState.petCommandHandler = null;
+  bridgeState.publishRuntimeSnapshot.mockClear();
+  bridgeState.publishPluginSurfaces.mockClear();
 });
 
 describe("useDesktopRuntimeController pet commands", () => {
@@ -101,6 +106,17 @@ describe("useDesktopRuntimeController pet commands", () => {
             surface.id === "timer",
         ),
       ).toBe(true);
+      await vi.waitFor(() => {
+        expect(bridgeState.publishPluginSurfaces).toHaveBeenCalled();
+      });
+
+      // Persisting a dragged pet anchor updates windowState without losing size.
+      bridgeState.petCommandHandler!({
+        type: "update_window_anchor",
+        x: null,
+        y: 180,
+      });
+      expect(store.localConfig.windowState.y).toBe(180);
 
       bridgeState.petCommandHandler!({ type: "toggle_pomodoro" });
       expect(pomodoroRuntime.state.value.phase).toBe("idle");

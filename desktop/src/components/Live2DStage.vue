@@ -352,7 +352,41 @@ function replayNormalizedClip(clip: NormalizedMotionClip): boolean {
   return renderer.value?.playNormalizedMotion(clip) ?? false;
 }
 
-defineExpose({ replayNormalizedClip });
+function setGazeTarget(x: number | null, y: number | null): void {
+  renderer.value?.setGazeTarget(x, y);
+}
+
+function hitTestClientPoint(clientX: number, clientY: number): boolean {
+  if (loadState.value !== "ready") return false;
+  return renderer.value?.hitTestClientPoint(clientX, clientY) ?? false;
+}
+
+function getVisibleModelBounds() {
+  if (loadState.value !== "ready") return null;
+  return renderer.value?.getVisibleModelBounds() ?? null;
+}
+
+function playMicroReaction(
+  primitive: MotionPrimitiveName,
+  options?: {
+    intensity?: number;
+    expressionKey?: string;
+    restoreExpressionMs?: number;
+  },
+): Promise<boolean> {
+  if (loadState.value !== "ready" || !controller.value) {
+    return Promise.resolve(false);
+  }
+  return controller.value.playMicroReaction(primitive, options);
+}
+
+defineExpose({
+  replayNormalizedClip,
+  setGazeTarget,
+  hitTestClientPoint,
+  getVisibleModelBounds,
+  playMicroReaction,
+});
 
 onMounted(() => {
   document.addEventListener("visibilitychange", handleVisibilityChange);
