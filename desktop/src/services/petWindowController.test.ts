@@ -144,4 +144,55 @@ describe("PetWindowController", () => {
     expect(settled).not.toHaveBeenCalled();
     controller.dispose();
   });
+
+  it("skips redundant native resize/style calls when state changes without geometry change", async () => {
+    const controller = new PetWindowController();
+    const emerged = transitionPetRuntime(
+      transitionPetRuntime(createInitialPetRuntimeState(), "emerge", "balanced"),
+      "emerged",
+      "balanced",
+    );
+    const speaking = transitionPetRuntime(emerged, "speak", "balanced");
+
+    controller.schedule(emerged, windowState);
+    await vi.waitFor(() => {
+      expect(windowMock.show).toHaveBeenCalledTimes(1);
+    });
+    expect(windowMock.setSize).toHaveBeenCalledTimes(1);
+    expect(windowMock.setAlwaysOnTop).toHaveBeenCalledTimes(1);
+
+    controller.schedule(speaking, windowState);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(windowMock.setSize).toHaveBeenCalledTimes(1);
+    expect(windowMock.setAlwaysOnTop).toHaveBeenCalledTimes(1);
+    controller.dispose();
+  });
+
+  it("glides smoothly between hidden and peek without firing emerge/retreat settlement", async () => {
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => {
+      now += 40;
+      return now;
+    });
+    const controller = new PetWindowController();
+    const hidden = createInitialPetRuntimeState();
+    const peek = transitionPetRuntime(hidden, "peek", "balanced");
+    const settled = vi.fn();
+    controller.onSlideSettled = settled;
+
+    controller.schedule(hidden, windowState);
+    await vi.waitFor(() => {
+      expect(windowMock.state.position).toEqual({ x: 1878, y: 460 });
+    });
+
+    windowMock.setPosition.mockClear();
+    controller.schedule(peek, windowState);
+    await vi.waitFor(() => {
+      expect(windowMock.state.position).toEqual({ x: 1794, y: 460 });
+    });
+    expect(windowMock.setPosition.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(settled).not.toHaveBeenCalled();
+    controller.dispose();
+  });
 });
