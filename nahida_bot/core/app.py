@@ -923,6 +923,7 @@ class Application:
             context_config=self.settings.context,
             multimodal_config=multimodal,
             memory_retrieval_config=self.settings.memory.retrieval,
+            memory_working_profile_config=self.settings.memory.working_profile,
             memory_embedding_provider=self._memory_embedding_provider,
             memory_vector_index=self._memory_vector_index,
             memory_embed_after_consolidation=(

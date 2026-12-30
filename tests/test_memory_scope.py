@@ -121,6 +121,21 @@ async def test_store_search_isolates_chat_scopes(memory_store: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+class _DreamStub:
+    def __init__(self, additions: list[dict[str, Any]]) -> None:
+        self._additions = additions
+
+    async def chat(self, **kwargs: Any) -> Any:
+        import json
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            content=json.dumps(
+                {"add": self._additions, "archive": []}, ensure_ascii=False
+            )
+        )
+
+
 @pytest.mark.asyncio
 async def test_consolidator_writes_preference_to_chat_scope(memory_store: Any) -> None:
     """A typed chat session must file personal memory under its chat scope."""
@@ -132,6 +147,9 @@ async def test_consolidator_writes_preference_to_chat_scope(memory_store: Any) -
     applied = await consolidator.consolidate_turn(
         session_id="milky:private:10001",
         user_message="我喜欢吃辣的食物，每顿都要有辣椒",
+        dream_provider=_DreamStub(
+            [{"kind": "preference", "content": "我喜欢吃辣的食物，每顿都要有辣椒"}]
+        ),
     )
     assert applied >= 1
 
@@ -158,6 +176,9 @@ async def test_consolidator_keeps_decisions_in_current_chat_by_default(
     await consolidator.consolidate_turn(
         session_id="milky:private:10001",
         user_message="项目决定使用 Python 作为主语言",
+        dream_provider=_DreamStub(
+            [{"kind": "decision", "content": "项目决定使用 Python 作为主语言"}]
+        ),
     )
 
     chat_hits = await memory_store.search_items(
@@ -177,6 +198,9 @@ async def test_consolidator_legacy_session_stays_global(memory_store: Any) -> No
     await consolidator.consolidate_turn(
         session_id="legacy-session",
         user_message="我喜欢吃辣的食物，每顿都要有辣椒",
+        dream_provider=_DreamStub(
+            [{"kind": "preference", "content": "我喜欢吃辣的食物，每顿都要有辣椒"}]
+        ),
     )
     global_hits = await memory_store.search_items(
         "", scope_type="global", scope_id="__global__", limit=10
@@ -187,17 +211,22 @@ async def test_consolidator_legacy_session_stays_global(memory_store: Any) -> No
 @pytest.mark.asyncio
 async def test_dedup_is_scope_scoped(memory_store: Any) -> None:
     """A duplicate is skipped within the same chat but written across chats."""
+    provider = _DreamStub([{"kind": "preference", "content": "I prefer spicy food"}])
     consolidator_a = MemoryConsolidator(
         memory_store,
         default_scope_type="chat",
         default_scope_id="milky:private:10001",
     )
     await consolidator_a.consolidate_turn(
-        session_id="milky:private:10001", user_message="I prefer spicy food"
+        session_id="milky:private:10001",
+        user_message="I prefer spicy food",
+        dream_provider=provider,
     )
     # Same preference again in the same chat → deduped (no new item).
     second = await consolidator_a.consolidate_turn(
-        session_id="milky:private:10001", user_message="I prefer spicy food"
+        session_id="milky:private:10001",
+        user_message="I prefer spicy food",
+        dream_provider=provider,
     )
     assert second == 0
 
@@ -208,7 +237,9 @@ async def test_dedup_is_scope_scoped(memory_store: Any) -> None:
         default_scope_id="milky:private:10002",
     )
     third = await consolidator_b.consolidate_turn(
-        session_id="milky:private:10002", user_message="I prefer spicy food"
+        session_id="milky:private:10002",
+        user_message="I prefer spicy food",
+        dream_provider=provider,
     )
     assert third >= 1
 
@@ -233,6 +264,9 @@ async def test_consolidator_writes_personal_to_person_scope_when_linked(
         user_message="我喜欢吃辣的食物，每顿都要有辣椒",
         person_id="owner",
         sender_account_key="milky:user:10001",
+        dream_provider=_DreamStub(
+            [{"kind": "preference", "content": "我喜欢吃辣的食物，每顿都要有辣椒"}]
+        ),
     )
     assert applied >= 1
 
@@ -264,6 +298,9 @@ async def test_consolidator_writes_personal_to_account_scope_when_unlinked(
         session_id="milky:private:10001",
         user_message="我喜欢吃辣的食物，每顿都要有辣椒",
         sender_account_key="milky:user:10001",
+        dream_provider=_DreamStub(
+            [{"kind": "preference", "content": "我喜欢吃辣的食物，每顿都要有辣椒"}]
+        ),
     )
     assert applied >= 1
 
@@ -291,6 +328,9 @@ async def test_consolidator_contextual_kind_uses_chat_when_linked(
         session_id="milky:private:10001",
         user_message="项目决定使用 Python 作为主语言",
         person_id="owner",
+        dream_provider=_DreamStub(
+            [{"kind": "decision", "content": "项目决定使用 Python 作为主语言"}]
+        ),
     )
 
     chat_hits = await memory_store.search_items(
@@ -337,6 +377,20 @@ async def test_group_local_self_alias_stays_in_chat_with_subject_metadata(
         person_id="owner",
         sender_account_key="milky:user:10001",
         records=await memory_store.get_turns_by_ids([turn_id]),
+        dream_provider=_DreamStub(
+            [
+                {
+                    "kind": "fact",
+                    "title": "群内称呼：老王",
+                    "content": "在当前群聊中，当前发送者被称为“老王”。",
+                    "relation": "alias",
+                    "alias": "老王",
+                    "portable": False,
+                    "subject": {"kind": "account", "id": "milky:user:10001"},
+                    "evidence_turn_ids": [turn_id],
+                }
+            ]
+        ),
     )
 
     assert applied == 1
@@ -374,6 +428,18 @@ async def test_contextual_alias_without_turn_actor_is_not_persisted(
     applied = await consolidator.consolidate_turn(
         session_id=group_chat,
         user_message="请记住：在这个群里大家都叫我老王。",
+        dream_provider=_DreamStub(
+            [
+                {
+                    "kind": "fact",
+                    "title": "群内称呼：老王",
+                    "content": "在当前群聊中，当前发送者被称为“老王”。",
+                    "relation": "alias",
+                    "alias": "老王",
+                    "portable": False,
+                }
+            ]
+        ),
     )
 
     assert applied == 0
@@ -388,6 +454,7 @@ async def test_contextual_alias_without_turn_actor_is_not_persisted(
 @pytest.mark.asyncio
 async def test_consolidator_dedup_is_person_scoped(memory_store: Any) -> None:
     """A duplicate is deduped within a person; independent across persons."""
+    provider = _DreamStub([{"kind": "preference", "content": "I prefer spicy food"}])
     consolidator = MemoryConsolidator(
         memory_store,
         default_scope_type="chat",
@@ -397,6 +464,7 @@ async def test_consolidator_dedup_is_person_scoped(memory_store: Any) -> None:
         session_id="milky:private:10001",
         user_message="I prefer spicy food",
         person_id="owner",
+        dream_provider=provider,
     )
     assert first >= 1
     # Same preference, same person → deduped.
@@ -404,6 +472,7 @@ async def test_consolidator_dedup_is_person_scoped(memory_store: Any) -> None:
         session_id="milky:private:10001",
         user_message="I prefer spicy food",
         person_id="owner",
+        dream_provider=provider,
     )
     assert second == 0
 
@@ -417,6 +486,7 @@ async def test_consolidator_dedup_is_person_scoped(memory_store: Any) -> None:
         session_id="milky:private:10002",
         user_message="I prefer spicy food",
         person_id="bob",
+        dream_provider=provider,
     )
     assert third >= 1
 

@@ -336,7 +336,7 @@ async def test_read_chat_turns_spans_derived_sessions_and_supports_cursor(
     ranged = await store.read_chat_turns(
         chat_address="milky:group:1",
         since=inserted_after,
-        until=datetime.now(UTC) + timedelta(seconds=1),
+        until=now + timedelta(seconds=5),
         limit=10,
     )
     assert [row.turn.content for row in ranged] == ["first", "second", "third"]

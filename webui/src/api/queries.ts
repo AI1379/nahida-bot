@@ -38,10 +38,12 @@ import type {
   FileWriteRequest,
   FileWriteResponse,
   LogsResponse,
+  MemoryCandidateActionResponse,
   MemoryCandidateListResponse,
   MemoryCreateRequest,
   MemoryItemActionResponse,
   MemoryItemListResponse,
+  MemoryPinRequest,
   MemoryProjectRequest,
   MemoryProjectResponse,
   MemoryTurnSearchResponse,
@@ -494,6 +496,71 @@ export function useMemoryArchive() {
     },
     onError(err) {
       toast.add(`Archive failed: ${toApiError(err).detail}`, "error");
+    },
+  });
+}
+
+export function useMemoryPin() {
+  const qc = useQueryClient();
+  const toast = useToastStore();
+
+  return useMutation<
+    MemoryItemActionResponse,
+    Error,
+    { itemId: string; pinned: boolean }
+  >({
+    mutationFn: ({ itemId, pinned }) =>
+      api.patch<MemoryItemActionResponse>(
+        `/memory/items/${encodeURIComponent(itemId)}/pin`,
+        { pinned } satisfies MemoryPinRequest,
+      ),
+    onSuccess(data) {
+      qc.invalidateQueries({ queryKey: ["memory"] });
+      toast.add(`Memory item ${data.item_id} ${data.status}.`, "success");
+    },
+    onError(err) {
+      toast.add(`Pin update failed: ${toApiError(err).detail}`, "error");
+    },
+  });
+}
+
+export function useMemoryCandidateApprove() {
+  const qc = useQueryClient();
+  const toast = useToastStore();
+
+  return useMutation<MemoryCandidateActionResponse, Error, string>({
+    mutationFn: (candidateId) =>
+      api.post<MemoryCandidateActionResponse>(
+        `/memory/candidates/${encodeURIComponent(candidateId)}/approve`,
+      ),
+    onSuccess(data) {
+      qc.invalidateQueries({ queryKey: ["memory"] });
+      toast.add(
+        `Candidate ${data.candidate_id} approved (${data.action}).`,
+        "success",
+      );
+    },
+    onError(err) {
+      toast.add(`Approve failed: ${toApiError(err).detail}`, "error");
+    },
+  });
+}
+
+export function useMemoryCandidateReject() {
+  const qc = useQueryClient();
+  const toast = useToastStore();
+
+  return useMutation<MemoryCandidateActionResponse, Error, string>({
+    mutationFn: (candidateId) =>
+      api.post<MemoryCandidateActionResponse>(
+        `/memory/candidates/${encodeURIComponent(candidateId)}/reject`,
+      ),
+    onSuccess(data) {
+      qc.invalidateQueries({ queryKey: ["memory"] });
+      toast.add(`Candidate ${data.candidate_id} rejected.`, "success");
+    },
+    onError(err) {
+      toast.add(`Reject failed: ${toApiError(err).detail}`, "error");
     },
   });
 }

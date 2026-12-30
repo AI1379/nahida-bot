@@ -456,7 +456,7 @@ async def test_group_facts_remain_available_without_cross_scope_recall(memory):
     assert item_subject(results[0].raw).id == "milky:user:alice"
 
 
-async def test_rule_consolidation_preserves_the_original_message_evidence(memory):
+async def test_llm_consolidation_preserves_the_original_message_evidence(memory):
     from nahida_bot.agent.memory.consolidation import MemoryConsolidator
 
     store, _ = memory
@@ -469,6 +469,9 @@ async def test_rule_consolidation_preserves_the_original_message_evidence(memory
         user_message=records[0].turn.content,
         records=records,
         sender_account_key="milky:user:alice",
+        dream_provider=provider(
+            [claim("alice", [first], "我喜欢咖啡，不要替我换成茶。")]
+        ),
     )
     items = await store.search_items(
         "咖啡", scope_type="chat", scope_id="milky:group:100"

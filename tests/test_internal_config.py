@@ -237,7 +237,7 @@ class TestSettingsSubConfigs:
         s = Settings()
         assert isinstance(s.memory, MemoryConfig)
         assert isinstance(s.memory.consolidation, MemoryConsolidationConfig)
-        assert s.memory.consolidation.rule_based_enabled is True
+        assert s.memory.consolidation.rule_based_enabled is False
 
     def test_agent_from_dict(self) -> None:
         s = Settings.model_validate({"agent": {"max_steps": 16}})

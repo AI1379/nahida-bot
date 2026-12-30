@@ -33,6 +33,10 @@ from nahida_bot.agent.memory.scope import (
     SCOPE_TYPE_GLOBAL,
 )
 from nahida_bot.agent.memory.store import StructuredMemoryStore
+from nahida_bot.agent.memory.visibility import (
+    MemoryViewer,
+    item_visible_to_viewer,
+)
 from nahida_bot.agent.memory.write_policy import resolve_write_sensitivity
 
 if TYPE_CHECKING:
@@ -125,6 +129,48 @@ class MemoryService:
         """Whether cross-scope public recall supplements the read cascade."""
         return self._soft_scope
 
+    async def resolve_viewer(
+        self,
+        ctx: SessionContext | None,
+        session_id: str = "",
+        *,
+        automatic: bool = False,
+        allow_cross_chat_shared: bool | None = None,
+    ) -> MemoryViewer:
+        """Resolve the authenticated V3 ``MemoryViewer`` for one read or edit."""
+        from nahida_bot.identity.policy import memory_read_request_from_context
+
+        request = memory_read_request_from_context(ctx, session_id)
+        is_private = request.target_type == "private"
+        person_id = ""
+        accounts: list[str] = []
+        if is_private:
+            if request.sender_account_key:
+                accounts.append(request.sender_account_key)
+            identity = getattr(self._store, "memory_identity", None)
+            if request.person_id and request.sender_account_key and callable(identity):
+                confirmed_person, confirmed_accounts = await cast(Any, identity)(
+                    request.sender_account_key
+                )
+                person_id = str(confirmed_person or "")
+                for key in confirmed_accounts:
+                    if key and key not in accounts:
+                        accounts.append(key)
+            elif request.person_id and not request.sender_account_key:
+                person_id = request.person_id
+        return MemoryViewer(
+            chat_id=request.chat_scope_id,
+            is_private=is_private,
+            person_id=person_id,
+            account_keys=tuple(accounts),
+            allow_cross_chat_shared=(
+                self._soft_scope
+                if allow_cross_chat_shared is None
+                else allow_cross_chat_shared
+            ),
+            automatic=automatic,
+        )
+
     async def retrieve(
         self,
         query: str,
@@ -139,10 +185,17 @@ class MemoryService:
         hybrid_enabled: bool = True,
         automatic: bool = False,
     ) -> list[RetrievalResult]:
-        """Resolve conversation policy once, then delegate ranking to retrieval."""
-        from nahida_bot.agent.retrieval.adapters import MemoryStoreRetrievalAdapter
+        """Resolve conversation visibility once, then delegate ranking to retrieval."""
+        from dataclasses import replace
+
+        from nahida_bot.agent.memory.assessment import rank_memory_versions
+        from nahida_bot.agent.retrieval.adapters import (
+            MemoryStoreRetrievalAdapter,
+            _memory_item_to_retrieval,
+        )
         from nahida_bot.agent.retrieval.models import RetrievalRequest, RetrievalScope
 
+        viewer = await self.resolve_viewer(ctx, session_id, automatic=automatic)
         scopes = await self.read_scopes(ctx, session_id)
         adapter = MemoryStoreRetrievalAdapter(
             memory_store=self._store,
@@ -152,7 +205,8 @@ class MemoryService:
             automatic=automatic,
             allow_empty_query=not automatic,
             account_owner=ctx.sender_account_key if ctx else "",
-            chat_owner=ctx.chat_address.chat_key if ctx and ctx.chat_address else "",
+            chat_owner=viewer.chat_id,
+            viewer=viewer,
         )
         results = await adapter.retrieve(
             RetrievalRequest(
@@ -165,15 +219,42 @@ class MemoryService:
                 hybrid_enabled=hybrid_enabled,
             )
         )
+        # One-hop visible successor enrichment: if a retrieved memory has a
+        # newer active replacement visible to this viewer, pull it in before
+        # version ranking even when the newer phrasing did not match the query.
+        related_fn = getattr(self._store, "related_items", None)
+        if results and callable(related_fn):
+            score_by_id = {result.result_id: result.score for result in results}
+            existing_ids = set(score_by_id)
+            linked = await cast(Any, related_fn)(list(existing_ids)[:20])
+            for candidate in linked:
+                prev_id = candidate.metadata.get("replaces_item_id")
+                if (
+                    candidate.item_id in existing_ids
+                    or candidate.status != "active"
+                    or prev_id not in score_by_id
+                    or not item_visible_to_viewer(candidate, viewer)
+                ):
+                    continue
+                boosted_score = max(score_by_id[prev_id], 0.01) * 1.15
+                wrapped = _memory_item_to_retrieval(
+                    replace(candidate, score=boosted_score), mode="fts"
+                )
+                results.append(replace(wrapped, score=boosted_score))
+                existing_ids.add(candidate.item_id)
+
         if ctx and ctx.sender_account_key:
-            from dataclasses import replace
             from nahida_bot.agent.memory.attribution import with_present_accounts
 
-            matches = {
+            matches: dict[tuple[str, str], list[str]] = {
                 scope: [ctx.sender_account_key]
                 for scope in scopes
                 if scope[0] in {"account", "person"}
             }
+            if viewer.person_id:
+                matches[("person", viewer.person_id)] = [ctx.sender_account_key]
+            for key in viewer.account_keys:
+                matches[("account", key)] = [ctx.sender_account_key]
             matches[("account", ctx.sender_account_key)] = [ctx.sender_account_key]
             results = [
                 replace(result, raw=with_present_accounts(result.raw, matches))
@@ -181,7 +262,6 @@ class MemoryService:
                 else result
                 for result in results
             ]
-        from nahida_bot.agent.memory.assessment import rank_memory_versions
 
         return rank_memory_versions(results, limit)
 
@@ -250,6 +330,7 @@ class MemoryService:
             or not ctx.chat_address.is_typed
         ):
             return {}
+        viewer = await self.resolve_viewer(ctx, ctx.session_id)
         scopes = await self.read_scopes(ctx, ctx.session_id)
         subjects = [
             ("account", key)
@@ -287,6 +368,7 @@ class MemoryService:
                 account_owner=ctx.sender_account_key,
                 chat_owner=ctx.chat_address.chat_key,
                 preference_key=preference_key,
+                viewer=viewer,
             )
             result[name] = [
                 with_present_accounts(item, matches) for item in result[name]
@@ -301,6 +383,154 @@ class MemoryService:
                 )
         return result
 
+    async def load_working_profile(
+        self,
+        *,
+        ctx: SessionContext | None,
+        session_id: str = "",
+        participants: list[str] | None = None,
+        max_chars: int = 800,
+        max_addresses: int = 6,
+        max_pinned_items: int = 5,
+    ) -> str:
+        """Deterministically load a compact Working Profile card (常驻名片).
+
+        Uses only indexed SQL lookups through the unified 4-value visibility
+        predicate (no vector search, no FTS, no LLM calls). Returns ``""`` when
+        no visible address preferences or pinned cards exist for present actors.
+        """
+        from nahida_bot.agent.memory.address_preferences import (
+            rank_address_preferences,
+        )
+        from nahida_bot.agent.memory.attribution import (
+            item_subject,
+            with_present_accounts,
+        )
+        from nahida_bot.agent.memory.rendering import format_working_profile
+
+        if max_chars <= 0 or (max_addresses <= 0 and max_pinned_items <= 0):
+            return ""
+        selector = getattr(self._store, "select_working_profile", None)
+        if not callable(selector):
+            return ""
+
+        viewer = await self.resolve_viewer(ctx, session_id)
+        present_accounts: list[str] = []
+        if ctx and ctx.sender_account_key:
+            present_accounts.append(ctx.sender_account_key)
+        for account in participants or []:
+            if account and account not in present_accounts:
+                present_accounts.append(account)
+        present_accounts = present_accounts[:12]
+
+        if not viewer.chat_id and not present_accounts and not viewer.all_identity_ids:
+            return ""
+
+        subject_pairs: list[tuple[str, str]] = [
+            ("account", key) for key in present_accounts
+        ]
+        matches: dict[tuple[str, str], list[str]] = {
+            ("account", key): [key] for key in present_accounts
+        }
+        identity = getattr(self._store, "memory_identity", None)
+        if callable(identity):
+            for account in present_accounts:
+                person_id, linked_accounts = await cast(Any, identity)(account)
+                if person_id:
+                    subject_pairs.append(("person", person_id))
+                    matches[("person", person_id)] = [account]
+                    for linked in linked_accounts:
+                        subject_pairs.append(("account", linked))
+                        matches[("account", linked)] = [account]
+        if viewer.person_id and ("person", viewer.person_id) not in subject_pairs:
+            subject_pairs.append(("person", viewer.person_id))
+        for key in viewer.account_keys:
+            if ("account", key) not in subject_pairs:
+                subject_pairs.append(("account", key))
+        if viewer.chat_id:
+            subject_pairs.append(("chat", viewer.chat_id))
+
+        addr_items, pinned_items = await cast(Any, selector)(
+            viewer=viewer,
+            subject_pairs=subject_pairs,
+            limit_addresses=max(max_addresses * 3, 12) if max_addresses > 0 else 0,
+            limit_pinned=max(max_pinned_items * 2, 10) if max_pinned_items > 0 else 0,
+        )
+        addr_items = [
+            item for item in addr_items if item_visible_to_viewer(item, viewer)
+        ]
+        pinned_items = [
+            item for item in pinned_items if item_visible_to_viewer(item, viewer)
+        ]
+
+        # Exclude items superseded by a visible active replacement.
+        all_ids = list(
+            dict.fromkeys(
+                [item.item_id for item in addr_items]
+                + [item.item_id for item in pinned_items]
+            )
+        )
+        superseded_ids: set[str] = {
+            str(item.metadata.get("replaces_item_id") or "")
+            for item in [*addr_items, *pinned_items]
+            if item.metadata.get("replaces_item_id")
+        }
+        related_fn = getattr(self._store, "related_items", None)
+        if all_ids and callable(related_fn):
+            related = await cast(Any, related_fn)(all_ids)
+            for rel in related:
+                prev_id = rel.metadata.get("replaces_item_id")
+                if (
+                    rel.status == "active"
+                    and isinstance(prev_id, str)
+                    and prev_id
+                    and item_visible_to_viewer(rel, viewer)
+                ):
+                    superseded_ids.add(prev_id)
+
+        active_addrs = [
+            with_present_accounts(item, matches)
+            for item in addr_items
+            if item.item_id not in superseded_ids
+        ]
+        ranked_addrs = rank_address_preferences(active_addrs, viewer.chat_id)
+        # Keep the single winning address preference per logical person/account.
+        selected_addrs: list[MemoryItem] = []
+        seen_addr_owners: set[str] = set()
+        for item in ranked_addrs:
+            correspondence = item.metadata.get("present_subject_accounts")
+            if isinstance(correspondence, dict) and correspondence:
+                present_list = next(iter(correspondence.values()), None)
+                owner_key = (
+                    str(present_list[0])
+                    if isinstance(present_list, list) and present_list
+                    else item_subject(item).label()
+                )
+            else:
+                owner_key = item_subject(item).label()
+            if owner_key in seen_addr_owners:
+                continue
+            seen_addr_owners.add(owner_key)
+            selected_addrs.append(item)
+            if len(selected_addrs) >= max_addresses:
+                break
+
+        selected_pinned: list[MemoryItem] = []
+        seen_pin_ids: set[str] = set()
+        for item in pinned_items:
+            if item.item_id in superseded_ids or item.item_id in seen_pin_ids:
+                continue
+            seen_pin_ids.add(item.item_id)
+            selected_pinned.append(with_present_accounts(item, matches))
+            if len(selected_pinned) >= max_pinned_items:
+                break
+
+        return format_working_profile(
+            selected_addrs,
+            selected_pinned,
+            max_chars=max_chars,
+        )
+
     async def get_items_for_context(
         self,
         item_ids: list[str],
@@ -308,15 +538,15 @@ class MemoryService:
         ctx: SessionContext | None,
         include_related: bool = True,
     ) -> list[MemoryItem]:
-        """Read explicit IDs and one link hop, applying visibility to every endpoint."""
-        from nahida_bot.agent.memory.relations import item_links, annotate_visible_links
+        """Read explicit IDs and one link hop, applying unified visibility to every endpoint."""
+        from nahida_bot.agent.memory.relations import annotate_visible_links, item_links
 
         ids = list(dict.fromkeys(item_ids))[:20]
-        scopes = set(await self.read_scopes(ctx, ctx.session_id if ctx else ""))
+        viewer = await self.resolve_viewer(ctx, ctx.session_id if ctx else "")
         primary = [
             item
             for item in await self._store.get_items_by_ids(ids)
-            if self._visible_item(item, ctx, scopes)
+            if item_visible_to_viewer(item, viewer)
         ]
         items = list(primary)
         if include_related and primary:
@@ -335,33 +565,30 @@ class MemoryService:
                     await cast(Any, reverse)([item.item_id for item in primary])
                 )
             items.extend(
-                [item for item in linked if self._visible_item(item, ctx, scopes)]
+                [item for item in linked if item_visible_to_viewer(item, viewer)]
             )
         return annotate_visible_links(items)[:100]
 
     def _visible_item(
         self, item: MemoryItem, ctx: SessionContext | None, scopes: set[tuple[str, str]]
     ) -> bool:
-        from nahida_bot.agent.memory.attribution import secret_visible_in_chat
-
-        scoped = (item.scope_type, item.scope_id) in scopes
-        portable = normalize_portable(item.metadata.get("portable"))
-        if not scoped and not (
-            self._soft_scope and item.sensitivity == "public" and portable
-        ):
-            return False
-        if item.scope_type == "global" and item.sensitivity != "public":
-            return False
-        if (
-            item.scope_type == "account"
-            and ctx
-            and item.scope_id != ctx.sender_account_key
-            and (item.sensitivity == "secret_like" or not portable)
-        ):
-            return False
-        return secret_visible_in_chat(
-            item, ctx.chat_address.chat_key if ctx and ctx.chat_address else ""
+        """Legacy helper kept for direct callers; delegates to V3 visibility rules."""
+        chat_id = ctx.chat_address.chat_key if ctx and ctx.chat_address else ""
+        is_private = (
+            ctx.chat_address.target_type == "private"
+            if ctx and ctx.chat_address
+            else ":private:" in chat_id
         )
+        person_id = next((sid for st, sid in scopes if st == "person"), "")
+        accounts = tuple(sid for st, sid in scopes if st == "account")
+        viewer = MemoryViewer(
+            chat_id=chat_id,
+            is_private=is_private,
+            person_id=person_id,
+            account_keys=accounts,
+            allow_cross_chat_shared=self._soft_scope,
+        )
+        return item_visible_to_viewer(item, viewer)
 
     def prepare_item(
         self,
@@ -480,6 +707,12 @@ class MemoryService:
                 "node_type",
                 "path",
                 "source_id",
+                "visibility",
+                "about_type",
+                "about_id",
+                "origin_chat_id",
+                "trust_tier",
+                "pinned",
             ):
                 fields.pop(key, None)
             assigned_id = await self._store.append_item(**fields)
@@ -497,6 +730,129 @@ class MemoryService:
     async def archive_item(self, item_id: str) -> bool:
         """Archive (soft-delete) a durable memory item."""
         return await self._store.archive_item(item_id)
+
+    async def set_item_pinned(self, item_id: str, pinned: bool) -> bool:
+        """Toggle Working Profile pin state on an active durable memory item."""
+        setter = getattr(self._store, "set_item_pinned", None)
+        if not callable(setter):
+            return False
+        return bool(await cast(Any, setter)(item_id, bool(pinned)))
+
+    async def approve_candidate(
+        self,
+        candidate_id: str,
+        *,
+        overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Operator approval of a pending consolidation candidate.
+
+        - If ``candidate.kind == 'archive'``, executes the operator-approved
+          archive of ``candidate.evidence['item_id']``.
+        - Otherwise promotes the candidate into ``memory_items`` with
+          ``source='webui'`` (``trust_tier='operator'``).
+        """
+        getter = getattr(self._store, "get_candidate", None)
+        apply = getattr(self._store, "apply_memory_changes", None)
+        if not callable(getter) or not callable(apply):
+            raise RuntimeError("memory store does not support candidate approval")
+        candidate: MemoryCandidate | None = await cast(Any, getter)(candidate_id)
+        if candidate is None:
+            raise KeyError(f"Memory candidate not found: {candidate_id}")
+        if candidate.status != "pending":
+            raise ValueError(
+                f"Candidate {candidate_id} cannot be approved (status={candidate.status})"
+            )
+
+        if candidate.kind == "dream_batch":
+            raise ValueError("Dream batch diagnostics require manual review")
+
+        if candidate.kind == "archive":
+            target_id = str(candidate.evidence.get("item_id") or "").strip()
+            if not target_id:
+                raise ValueError("Archive candidate is missing target item_id")
+            archived = await cast(Any, apply)(
+                MemoryChanges(archives=[target_id]),
+                approval_id=candidate_id,
+            )
+            return {
+                "candidate_id": candidate_id,
+                "status": "accepted",
+                "action": "archived" if archived else "already_archived",
+                "item_id": target_id,
+            }
+
+        patch = dict(overrides or {})
+        base_meta = {
+            k: v
+            for k, v in candidate.metadata.items()
+            if k not in {"rejection_reason", "batch_turn_ids"}
+        }
+        scope_type = str(patch.pop("scope_type", "") or candidate.scope_type).strip()
+        scope_id = str(patch.pop("scope_id", "") or candidate.scope_id).strip()
+        title = str(patch.pop("title", "") or candidate.title or candidate.kind).strip()
+        content = str(patch.pop("content", "") or candidate.content).strip()
+        kind = str(patch.pop("kind", "") or candidate.kind).strip()
+
+        merged_meta: dict[str, Any] = {
+            **base_meta,
+            **patch,
+            "kind": kind,
+            "scope_type": scope_type,
+            "scope_id": scope_id,
+            "source": "webui",
+            "confidence": candidate.confidence,
+            "evidence": {
+                **candidate.evidence,
+                "approved_candidate_id": candidate_id,
+            },
+            "approved_candidate_id": candidate_id,
+        }
+        from nahida_bot.identity.policy import MemoryWriteRequest
+
+        write_request = MemoryWriteRequest(
+            chat_scope_id=scope_id if scope_type == "chat" else "",
+            person_id=scope_id if scope_type == "person" else None,
+            sender_account_key=scope_id if scope_type == "account" else "",
+        )
+        item = self.prepare_item(
+            title,
+            content,
+            metadata=merged_meta,
+            write_request=write_request,
+        )
+        changes = MemoryChanges(additions=[item])
+        await cast(Any, apply)(changes, approval_id=candidate_id)
+        return {
+            "candidate_id": candidate_id,
+            "status": "accepted",
+            "action": "created",
+            "item_id": changes.additions[0].item_id,
+        }
+
+    async def reject_candidate(self, candidate_id: str) -> dict[str, Any]:
+        """Operator rejection of a pending consolidation candidate."""
+        getter = getattr(self._store, "get_candidate", None)
+        updater = getattr(self._store, "update_candidate_status", None)
+        if not callable(getter) or not callable(updater):
+            raise RuntimeError("memory store does not support candidate rejection")
+        candidate: MemoryCandidate | None = await cast(Any, getter)(candidate_id)
+        if candidate is None:
+            raise KeyError(f"Memory candidate not found: {candidate_id}")
+        if candidate.status != "pending":
+            raise ValueError(
+                f"Candidate {candidate_id} cannot be rejected (status={candidate.status})"
+            )
+        claimed = await cast(Any, updater)(
+            candidate_id, "rejected", expected_status="pending"
+        )
+        if not claimed:
+            raise ValueError(f"Candidate {candidate_id} is no longer pending")
+        return {
+            "candidate_id": candidate_id,
+            "status": "rejected",
+            "action": "rejected",
+            "item_id": "",
+        }
 
     async def archive_item_for_context(
         self,
@@ -566,9 +922,10 @@ class MemoryService:
         # moving storage scope cannot silently reassign somebody else's fact.
         updates.pop("attribution", None)
         updates.pop("subject", None)
+        changed_sensitivity = "sensitivity" in updates
         sensitivity, sensitivity_source = (
             resolve_write_sensitivity(updates)
-            if "sensitivity" in updates
+            if changed_sensitivity
             else (old.sensitivity, old.sensitivity_source)
         )
         values = {
@@ -579,11 +936,20 @@ class MemoryService:
             "sensitivity": sensitivity,
             "confidence": updates.get("confidence", old.confidence),
             "importance": updates.get("importance", old.importance),
+            "pinned": updates.get("pinned", old.pinned),
             "evidence": {"previous_item_id": old.item_id},
             "replaces_item_id": old.item_id,
             "updated_via": "memory_update",
             "_subject_accounts": confirmed_accounts,
         }
+        if (
+            "visibility" not in updates
+            and not changed_sensitivity
+            and "portable" not in updates
+            and "audience" not in updates
+            and "address_scope" not in updates
+        ):
+            values["visibility"] = old.visibility
         target_type = str(values.pop("target_scope_type", "") or "")
         target_id = str(values.pop("target_scope_id", "") or "")
         if target_type and target_id:
@@ -639,29 +1005,13 @@ class MemoryService:
         if not items:
             return None
         item = items[0]
-        # Old restricted-global rows remain operator-visible for later cleanup,
-        # but are intentionally unavailable to ordinary bot recall/mutation.
-        if item.scope_type == SCOPE_TYPE_GLOBAL and item.sensitivity != "public":
-            return None
-
-        allowed = set(await self.read_scopes(ctx, session_id))
-        if (item.scope_type, item.scope_id) not in allowed:
-            return None
-        from nahida_bot.agent.memory.attribution import secret_visible_in_chat
-
-        if not secret_visible_in_chat(
-            item, ctx.chat_address.chat_key if ctx and ctx.chat_address else ""
-        ):
-            return None
-        if (
-            item.scope_type == "account"
-            and ctx
-            and item.scope_id != ctx.sender_account_key
-            and (
-                item.sensitivity == "secret_like"
-                or not normalize_portable(item.metadata.get("portable"), default=True)
-            )
-        ):
+        # Mutations stay bounded to items visible within the current chat,
+        # confirmed personal identity, or shared global scope — never an
+        # unrelated chat's cross-recalled memory.
+        viewer = await self.resolve_viewer(
+            ctx, session_id, allow_cross_chat_shared=False
+        )
+        if not item_visible_to_viewer(item, viewer):
             return None
         return item
 

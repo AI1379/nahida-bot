@@ -48,10 +48,10 @@ _MEMORY_READ_TOOLS = frozenset({"memory_read", "memory_get", "recall_cross_chat"
 
 
 def memory_safe_history(messages: list[ContextMessage]) -> list[ContextMessage]:
-    """Keep tool pairs while preventing old memory results from becoming automatic recall."""
+    """Keep tool pairs while preventing old memory/profile results from becoming stale recall."""
     result = []
     for message in messages:
-        if message.source == "long_term_memory":
+        if message.source in {"long_term_memory", "working_profile"}:
             continue
         tool = str((message.metadata or {}).get("tool_name", ""))
         if message.role == "tool" and tool == READ_OUTPUT:

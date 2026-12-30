@@ -21,10 +21,23 @@ from nahida_bot.agent.memory.models import (
     normalize_sensitivity,
     normalize_sensitivity_source,
 )
+from nahida_bot.agent.memory.portability import normalize_portable
 from nahida_bot.agent.memory.scope import SCOPE_ID_GLOBAL, SCOPE_TYPE_GLOBAL
 from nahida_bot.agent.memory.store import MemoryStore
+from nahida_bot.agent.memory.visibility import (
+    MemoryViewer,
+    derive_about,
+    derive_origin_chat_id,
+    derive_trust_tier,
+    derive_visibility,
+    item_visible_to_viewer,
+    normalize_about_type,
+    normalize_trust_tier,
+    normalize_visibility,
+)
 from nahida_bot.agent.storage.embedding import (
     EmbeddingProvider,
+    memory_embedding_text,
     memory_text_hash,
     stable_embedding_id,
 )
@@ -88,23 +101,57 @@ def _row_to_item(row: dict[str, Any]) -> MemoryItem:
     )
     evidence = row.get("evidence")
     metadata = row.get("metadata")
+    meta_dict = metadata if isinstance(metadata, dict) else {}
+    scope_type = str(row.get("scope_type", ""))
+    scope_id = str(row.get("scope_id", ""))
+    sensitivity = normalize_sensitivity(row.get("sensitivity", "public"))
+    source = str(row.get("source", "plugin"))
+    origin_chat_id = str(row.get("origin_chat_id", "") or "")
+    if not origin_chat_id and "origin_chat_id" not in row:
+        origin_chat_id = derive_origin_chat_id(
+            scope_type=scope_type, scope_id=scope_id, metadata=meta_dict
+        )
+    if "visibility" in row and row.get("visibility"):
+        visibility = normalize_visibility(row.get("visibility"))
+    else:
+        visibility = derive_visibility(
+            scope_type=scope_type,
+            scope_id=scope_id,
+            sensitivity=sensitivity,
+            portable=normalize_portable(meta_dict.get("portable"), default=True),
+            origin_chat_id=origin_chat_id,
+            relation=str(meta_dict.get("relation", "") or ""),
+            address_scope=str(meta_dict.get("address_scope", "") or ""),
+        )
+    if "about_type" in row and row.get("about_type"):
+        about_type = normalize_about_type(row.get("about_type"))
+        about_id = str(row.get("about_id", "") or "")
+    else:
+        about_type, about_id = derive_about(metadata=meta_dict)
+    if "trust_tier" in row and row.get("trust_tier"):
+        trust_tier = normalize_trust_tier(row.get("trust_tier"))
+    else:
+        trust_tier = derive_trust_tier(
+            source=source,
+            confidence_basis=str(meta_dict.get("confidence_basis", "") or ""),
+        )
     return MemoryItem(
         item_id=str(row.get("item_id", "")),
-        scope_type=str(row.get("scope_type", "")),
-        scope_id=str(row.get("scope_id", "")),
+        scope_type=scope_type,
+        scope_id=scope_id,
         kind=str(row.get("kind", "")),
         title=str(row.get("title", "")),
         content=str(row.get("content", "")),
         status=str(row.get("status", "active")),
         confidence=float(row.get("confidence", 1.0)),
         importance=float(row.get("importance", 0.5)),
-        sensitivity=normalize_sensitivity(row.get("sensitivity", "public")),
+        sensitivity=sensitivity,
         sensitivity_source=normalize_sensitivity_source(
             row.get("sensitivity_source", "default")
         ),
-        source=str(row.get("source", "plugin")),
+        source=source,
         evidence=evidence if isinstance(evidence, dict) else {},
-        metadata=metadata if isinstance(metadata, dict) else {},
+        metadata=meta_dict,
         created_at=created_at,
         updated_at=updated_at,
         score=float(row.get("score", 0.0)),
@@ -113,6 +160,12 @@ def _row_to_item(row: dict[str, Any]) -> MemoryItem:
         node_type=str(row.get("node_type", "leaf") or "leaf"),
         path=str(row.get("path", "") or ""),
         source_id=str(row.get("source_id", "") or ""),
+        visibility=visibility,
+        about_type=about_type,
+        about_id=about_id,
+        origin_chat_id=origin_chat_id,
+        trust_tier=trust_tier,
+        pinned=bool(row.get("pinned", False)),
     )
 
 
@@ -168,12 +221,6 @@ def _row_to_candidate(row: dict[str, Any]) -> MemoryCandidate:
         created_at=created_at,
         updated_at=updated_at,
     )
-
-
-def _item_embedding_text(item: MemoryItem) -> str:
-    """Build the text payload embedded for a durable memory item."""
-    parts = [item.title.strip(), item.content.strip()]
-    return "\n".join(part for part in parts if part)
 
 
 class SQLiteMemoryStore(MemoryStore):
@@ -297,6 +344,11 @@ class SQLiteMemoryStore(MemoryStore):
     async def append_turn(self, session_id: str, turn: ConversationTurn) -> int:
         """Store a conversation turn with auto-extracted keywords."""
         keywords = extract_keywords(turn.content)
+        created_at = (
+            turn.created_at.astimezone(UTC).isoformat()
+            if turn.created_at.tzinfo is not None
+            else turn.created_at.replace(tzinfo=UTC).isoformat()
+        )
         return await self._repo.append_turn(
             session_id,
             role=turn.role,
@@ -304,6 +356,7 @@ class SQLiteMemoryStore(MemoryStore):
             source=turn.source,
             metadata=turn.metadata,
             keywords=keywords,
+            created_at=created_at,
         )
 
     async def commit_turns(
@@ -529,13 +582,49 @@ class SQLiteMemoryStore(MemoryStore):
         node_type: str = "leaf",
         path: str = "",
         source_id: str = "",
+        visibility: str | None = None,
+        about_type: str | None = None,
+        about_id: str | None = None,
+        origin_chat_id: str | None = None,
+        trust_tier: str | None = None,
+        pinned: bool | None = None,
     ) -> str:
         """Store a durable structured memory item and update the FTS index."""
         memory_id = item_id or f"mem_{uuid4().hex}"
-        # Normalize at the write boundary so the DB only ever holds canonical
-        # lowercase values — the soft-scope SQL filter matches
-        # ``sensitivity='public'`` exactly, so a stray casing/typo here would
-        # either leak or silently under-recall.
+        norm_sens = normalize_sensitivity(sensitivity)
+        meta = dict(metadata or {})
+        resolved_origin = derive_origin_chat_id(
+            explicit_origin=origin_chat_id or "",
+            scope_type=scope_type,
+            scope_id=scope_id,
+            metadata=meta,
+        )
+        resolved_about_type, resolved_about_id = derive_about(
+            explicit_type=about_type or "",
+            explicit_id=about_id or "",
+            metadata=meta,
+        )
+        resolved_visibility = derive_visibility(
+            explicit_visibility=visibility,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            sensitivity=norm_sens,
+            portable=normalize_portable(meta.get("portable"), default=True),
+            origin_chat_id=resolved_origin,
+            relation=str(meta.get("relation", "") or ""),
+            address_scope=str(meta.get("address_scope", "") or ""),
+        )
+        resolved_trust = (
+            normalize_trust_tier(trust_tier)
+            if trust_tier
+            else derive_trust_tier(
+                source=source,
+                confidence_basis=str(meta.get("confidence_basis", "") or ""),
+            )
+        )
+        resolved_pinned = (
+            bool(pinned) if pinned is not None else bool(meta.get("pinned", False))
+        )
         await self._repo.append_memory_item(
             item_id=memory_id,
             scope_type=scope_type,
@@ -546,7 +635,7 @@ class SQLiteMemoryStore(MemoryStore):
             status="active",
             confidence=confidence,
             importance=importance,
-            sensitivity=normalize_sensitivity(sensitivity),
+            sensitivity=norm_sens,
             sensitivity_source=normalize_sensitivity_source(sensitivity_source),
             source=source,
             evidence=evidence,
@@ -558,6 +647,12 @@ class SQLiteMemoryStore(MemoryStore):
             node_type=node_type,
             path=path,
             source_id=source_id,
+            visibility=resolved_visibility,
+            about_type=resolved_about_type,
+            about_id=resolved_about_id,
+            origin_chat_id=resolved_origin,
+            trust_tier=resolved_trust,
+            pinned=resolved_pinned,
         )
         return memory_id
 
@@ -581,6 +676,9 @@ class SQLiteMemoryStore(MemoryStore):
         session_id: str = "",
         expected_turn_id: int | None = None,
         last_turn_id: int = 0,
+        expected_reset_at: str | None = None,
+        required_turn_ids: list[int] | None = None,
+        approval_id: str | None = None,
         guard: Callable[[], None] | None = None,
     ) -> int:
         from dataclasses import asdict
@@ -597,6 +695,7 @@ class SQLiteMemoryStore(MemoryStore):
         items = []
         for item in changes.additions:
             row = fields(item)
+            row["pinned"] = int(bool(item.pinned))
             row.update(
                 title_index=tokenize_for_fts(item.title),
                 content_index=tokenize_for_fts(item.content),
@@ -609,8 +708,32 @@ class SQLiteMemoryStore(MemoryStore):
             session_id=session_id,
             expected_turn_id=expected_turn_id,
             last_turn_id=last_turn_id,
+            expected_reset_at=expected_reset_at,
+            required_turn_ids=required_turn_ids,
+            approval_id=approval_id,
             guard=guard,
         )
+
+    async def list_sessions_pending_dream(
+        self, *, limit: int = 20
+    ) -> list[SessionSummary]:
+        """List sessions with turns waiting past their dreaming watermark."""
+        rows = await self._repo.list_sessions_pending_dream(limit=limit)
+        results: list[SessionSummary] = []
+        for row in rows:
+            raw_meta = row.get("metadata")
+            meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+            results.append(
+                SessionSummary(
+                    session_id=str(row.get("session_id", "")),
+                    workspace_id=row.get("workspace_id"),
+                    created_at=str(row.get("created_at", "")),
+                    last_active_at=str(row.get("last_active_at", "")),
+                    turn_count=int(row.get("turn_count", 0)),
+                    metadata=meta,
+                )
+            )
+        return results
 
     async def search_items(
         self,
@@ -745,6 +868,137 @@ class SQLiteMemoryStore(MemoryStore):
             )
         return [_row_to_item(row) for row in rows]
 
+    async def search_items_for_viewer(
+        self,
+        query: str = "",
+        *,
+        viewer: MemoryViewer,
+        limit: int = 10,
+    ) -> list[MemoryItem]:
+        """Search durable items using the unified V3 4-value SQL visibility predicate."""
+        fts_query = build_fts_query(query)
+        if fts_query:
+            rows = await self._repo.search_memory_items_for_viewer(
+                fts_query, viewer=viewer, limit=limit
+            )
+        else:
+            rows = await self._repo.list_memory_items_for_viewer(
+                viewer=viewer, limit=limit
+            )
+        if query.strip() and (not fts_query or not rows):
+            rows = await self._repo.search_memory_literal_for_viewer(
+                query.strip(), viewer=viewer, limit=limit
+            )
+        return [_row_to_item(row) for row in rows]
+
+    async def search_items_vector_for_viewer(
+        self,
+        query: str,
+        provider: EmbeddingProvider,
+        *,
+        viewer: MemoryViewer,
+        limit: int = 10,
+        vector_index: VectorIndex | None = None,
+    ) -> list[MemoryItem]:
+        """Search embeddings visible to *viewer* with model/dimension isolation."""
+        embedded = await provider.embed_texts([query])
+        if not embedded or not embedded[0].embedding:
+            return []
+        query_embedding = embedded[0].embedding
+        active_provider_id = embedded[0].provider_id
+        active_model = embedded[0].model
+        active_dim = len(query_embedding)
+
+        if vector_index is not None:
+            hits = await vector_index.search(query_embedding, limit=max(limit * 4, 24))
+            hit_emb_ids = [hit.embedding_id for hit in hits if hit.embedding_id]
+            if hit_emb_ids:
+                valid_emb_ids = await self._repo.filter_embedding_ids_for_model(
+                    hit_emb_ids,
+                    provider_id=active_provider_id,
+                    model=active_model,
+                    dimensions=active_dim,
+                )
+                hits = [
+                    hit
+                    for hit in hits
+                    if not hit.embedding_id or hit.embedding_id in valid_emb_ids
+                ]
+            score_by_id = {hit.item_id: hit.score for hit in hits}
+            rows = await self._repo.get_memory_items_by_ids(
+                [hit.item_id for hit in hits]
+            )
+            items = [
+                replace(item, score=score_by_id.get(item.item_id, 0.0))
+                for row in rows
+                if item_visible_to_viewer((item := _row_to_item(row)), viewer)
+            ]
+            if len(items) >= limit:
+                return items[:limit]
+
+        rows = await self._repo.list_memory_embeddings_for_viewer(
+            provider_id=active_provider_id,
+            model=active_model,
+            dimensions=active_dim,
+            viewer=viewer,
+        )
+        embeddings = [_row_to_embedding(row) for row in rows]
+        ranked = rank_by_cosine(
+            query_embedding,
+            ((embedding.item_id, embedding.embedding) for embedding in embeddings),
+            limit=limit,
+        )
+        rows_by_rank = await self._repo.get_memory_items_by_ids(
+            [item_id for item_id, _score in ranked]
+        )
+        score_by_id = {item_id: score for item_id, score in ranked}
+        return [
+            replace(item, score=score_by_id.get(item.item_id, 0.0))
+            for row in rows_by_rank
+            if item_visible_to_viewer((item := _row_to_item(row)), viewer)
+        ]
+
+    async def select_working_profile(
+        self,
+        *,
+        viewer: MemoryViewer,
+        subject_pairs: list[tuple[str, str]],
+        limit_addresses: int = 20,
+        limit_pinned: int = 10,
+    ) -> tuple[list[MemoryItem], list[MemoryItem]]:
+        """Return deterministic ``(address_items, pinned_items)`` for Working Profile."""
+        addr_rows, pin_rows = await self._repo.select_working_profile_items(
+            viewer=viewer,
+            subject_pairs=subject_pairs,
+            limit_addresses=limit_addresses,
+            limit_pinned=limit_pinned,
+        )
+        return (
+            [_row_to_item(row) for row in addr_rows],
+            [_row_to_item(row) for row in pin_rows],
+        )
+
+    async def set_item_pinned(self, item_id: str, pinned: bool) -> bool:
+        """Toggle Working Profile pin state on an active memory item."""
+        return await self._repo.update_memory_item_pinned(item_id, pinned)
+
+    async def get_candidate(self, candidate_id: str) -> MemoryCandidate | None:
+        """Fetch a single consolidation candidate by id."""
+        row = await self._repo.get_memory_candidate(candidate_id)
+        return _row_to_candidate(row) if row is not None else None
+
+    async def update_candidate_status(
+        self,
+        candidate_id: str,
+        status: str,
+        *,
+        expected_status: str | None = None,
+    ) -> bool:
+        """Update a consolidation candidate status."""
+        return await self._repo.update_memory_candidate_status(
+            candidate_id, status, expected_status=expected_status
+        )
+
     async def search_items_public_attributed_all_scopes(
         self, query: str = "", *, limit: int = 10
     ) -> list[MemoryItem]:
@@ -818,7 +1072,7 @@ class SQLiteMemoryStore(MemoryStore):
             item_id,
             provider_id,
             model,
-            content_hash,
+            f"{len(embedding)}:{content_hash}",
             prefix="emb",
         )
         await self._repo.upsert_memory_embedding(
@@ -829,6 +1083,7 @@ class SQLiteMemoryStore(MemoryStore):
             dimensions=len(embedding),
             content_hash=content_hash,
             embedding=embedding,
+            indexed=False,
         )
         if vector_index is not None:
             await vector_index.upsert(
@@ -840,7 +1095,42 @@ class SQLiteMemoryStore(MemoryStore):
                     )
                 ]
             )
+            await self._repo.mark_memory_embeddings_indexed([embedding_id])
         return embedding_id
+
+    async def reconcile_vector_index(
+        self,
+        provider: EmbeddingProvider,
+        vector_index: VectorIndex | None,
+        *,
+        limit: int = 100,
+    ) -> int:
+        """Repair a bounded set of local vectors without contacting the provider."""
+        if vector_index is None:
+            return 0
+        dimensions = int(getattr(provider, "dimensions", 0) or 0)
+        unindexed_rows = await self._repo.list_unindexed_memory_embeddings(
+            provider_id=provider.provider_id,
+            model=provider.model,
+            dimensions=dimensions,
+            limit=limit,
+        )
+        records = [
+            VectorRecord(
+                embedding_id=emb.embedding_id,
+                item_id=emb.item_id,
+                embedding=emb.embedding,
+            )
+            for row in unindexed_rows
+            if (emb := _row_to_embedding(row)).embedding
+        ]
+        if not records:
+            return 0
+        await vector_index.upsert(records)
+        await self._repo.mark_memory_embeddings_indexed(
+            [record.embedding_id for record in records]
+        )
+        return len(records)
 
     async def embed_items(
         self,
@@ -851,18 +1141,18 @@ class SQLiteMemoryStore(MemoryStore):
         limit: int = 100,
         vector_index: VectorIndex | None = None,
     ) -> int:
-        """Embed active memory items lacking a current embedding for this scope.
-
-        Items whose current content already has a persisted vector for this
-        provider+model are skipped, so the scheduled refresh only embeds new
-        items instead of re-embedding the whole scope every run.
-        """
-        items = await self.search_items(
-            "",
+        """Embed active memory items lacking a current embedding for this scope."""
+        dimensions = int(getattr(provider, "dimensions", 0) or 0)
+        await self.reconcile_vector_index(provider, vector_index, limit=limit)
+        rows = await self._repo.list_memory_items_needing_embedding(
+            provider_id=provider.provider_id,
+            model=provider.model,
+            dimensions=dimensions,
             scope_type=scope_type,
             scope_id=scope_id,
             limit=limit,
         )
+        items = [_row_to_item(row) for row in rows]
         return await self._embed_pending_items(provider, items, vector_index)
 
     async def embed_items_all_scopes(
@@ -872,14 +1162,15 @@ class SQLiteMemoryStore(MemoryStore):
         limit: int = 100,
         vector_index: VectorIndex | None = None,
     ) -> int:
-        """Embed active memory items lacking a current embedding across all scopes.
-
-        Covers chat-scoped items so vector/hybrid search over non-global scopes
-        returns matches. Embeddings are scope-agnostic (derived from text), so a
-        single pass over all active items is sufficient. Already-embedded items
-        are skipped via ``content_hash`` dedup.
-        """
-        rows = await self._repo.list_memory_items_all_scopes(limit=limit)
+        """Embed active memory items lacking a current embedding across all scopes."""
+        dimensions = int(getattr(provider, "dimensions", 0) or 0)
+        await self.reconcile_vector_index(provider, vector_index, limit=limit)
+        rows = await self._repo.list_memory_items_needing_embedding(
+            provider_id=provider.provider_id,
+            model=provider.model,
+            dimensions=dimensions,
+            limit=limit,
+        )
         items = [_row_to_item(row) for row in rows]
         return await self._embed_pending_items(provider, items, vector_index)
 
@@ -889,24 +1180,10 @@ class SQLiteMemoryStore(MemoryStore):
         items: list[MemoryItem],
         vector_index: VectorIndex | None,
     ) -> int:
-        """Embed only items lacking a current vector for this provider+model.
-
-        Returns the number of new embeddings written this call. ``content_hash``
-        dedup against ``list_memory_embedding_keys`` makes this idempotent across
-        refreshes: items embedded in a previous run are skipped (no provider
-        call), and a model switch re-embeds because the new model's keys are
-        absent.
-        """
-        existing = await self._repo.list_memory_embedding_keys(
-            provider_id=provider.provider_id,
-            model=provider.model,
-        )
-        pending: list[tuple[MemoryItem, str]] = []
-        for item in items:
-            text = _item_embedding_text(item)
-            if (item.item_id, memory_text_hash(text)) in existing:
-                continue
-            pending.append((item, text))
+        """SQL has already filtered out current hashes before applying LIMIT."""
+        pending = [
+            (item, memory_embedding_text(item.title, item.content)) for item in items
+        ]
         if not pending:
             return 0
         results = await provider.embed_texts([text for _, text in pending])
@@ -940,11 +1217,27 @@ class SQLiteMemoryStore(MemoryStore):
         if not embedded or not embedded[0].embedding:
             return []
         query_embedding = embedded[0].embedding
+        active_provider_id = embedded[0].provider_id
+        active_model = embedded[0].model
+        active_dim = len(query_embedding)
 
         if vector_index is not None:
             hits = await vector_index.search(
                 query_embedding, limit=max(limit * 3, limit)
             )
+            hit_emb_ids = [hit.embedding_id for hit in hits if hit.embedding_id]
+            if hit_emb_ids:
+                valid_emb_ids = await self._repo.filter_embedding_ids_for_model(
+                    hit_emb_ids,
+                    provider_id=active_provider_id,
+                    model=active_model,
+                    dimensions=active_dim,
+                )
+                hits = [
+                    hit
+                    for hit in hits
+                    if not hit.embedding_id or hit.embedding_id in valid_emb_ids
+                ]
             score_by_id = {hit.item_id: hit.score for hit in hits}
             rows = await self._repo.get_memory_items_by_ids(
                 [hit.item_id for hit in hits]

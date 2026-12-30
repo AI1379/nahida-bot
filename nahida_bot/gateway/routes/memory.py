@@ -11,9 +11,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, model_validator
 
 from nahida_bot.agent.memory.models import MemoryCandidate, MemoryItem, MemoryRecord
-from nahida_bot.agent.memory.scope import SCOPE_ID_GLOBAL, SCOPE_TYPE_GLOBAL
+from nahida_bot.agent.memory.scope import (
+    SCOPE_ID_GLOBAL,
+    SCOPE_TYPE_CHAT,
+    SCOPE_TYPE_GLOBAL,
+)
 from nahida_bot.agent.memory.service import MemoryService
 from nahida_bot.agent.memory.store import StructuredMemoryStore
+from nahida_bot.agent.memory.visibility import legacy_fields_for_visibility
+from nahida_bot.identity.policy import memory_write_request_from_context
 from nahida_bot.gateway.deps import get_application
 from nahida_bot.gateway.services import audit_log
 from nahida_bot.workspace.exceptions import WorkspaceError
@@ -60,6 +66,12 @@ class MemoryItemResponse(BaseModel):
     importance: float = 0.5
     sensitivity: Literal["public", "private", "secret_like"] = "public"
     sensitivity_source: Literal["default", "dream", "explicit"] = "default"
+    visibility: Literal["secret", "private_person", "chat_local", "shared"] = "shared"
+    about_type: str = "unknown"
+    about_id: str = ""
+    origin_chat_id: str = ""
+    trust_tier: Literal["direct", "reported", "operator"] = "reported"
+    pinned: bool = False
     source: str = "plugin"
     evidence: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -89,6 +101,10 @@ class MemoryCreateRequest(BaseModel):
     scope_type: str = SCOPE_TYPE_GLOBAL
     scope_id: str = SCOPE_ID_GLOBAL
     sensitivity: Literal["public", "private", "secret_like"] = "public"
+    visibility: Literal["secret", "private_person", "chat_local", "shared"] | None = (
+        None
+    )
+    pinned: bool = False
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     importance: float = Field(default=0.5, ge=0.0, le=1.0)
     source: str = "webui"
@@ -105,17 +121,54 @@ class MemoryCreateRequest(BaseModel):
             raise ValueError("scope_type cannot be empty")
         if not self.scope_id.strip():
             raise ValueError("scope_id cannot be empty")
-        if (
-            self.scope_type.strip() == SCOPE_TYPE_GLOBAL
-            and self.sensitivity != "public"
+        if self.scope_type.strip() == SCOPE_TYPE_GLOBAL:
+            if self.sensitivity != "public":
+                raise ValueError("global memory must be public")
+            if self.visibility is not None and self.visibility != "shared":
+                raise ValueError("global memory must have shared visibility")
+        if self.scope_type.strip() == SCOPE_TYPE_CHAT:
+            chat = self.scope_id.strip()
+            if memory_write_request_from_context(None, chat).chat_scope_id != chat:
+                raise ValueError("chat scope requires a typed chat key")
+        elif (
+            self.visibility in {"chat_local", "secret"}
+            or self.sensitivity == "secret_like"
         ):
-            raise ValueError("global memory must be public")
+            raise ValueError("context-bound memory requires chat scope")
+        if self.visibility is not None and "sensitivity" in self.model_fields_set:
+            if self.sensitivity != legacy_fields_for_visibility(self.visibility)[0]:
+                raise ValueError("sensitivity conflicts with visibility")
+        if {"visibility", "sensitivity", "origin_chat_id"}.intersection(self.metadata):
+            raise ValueError("Use top-level visibility and scope fields")
         return self
 
 
 class MemoryItemActionResponse(BaseModel):
     item_id: str
     status: str
+
+
+class MemoryPinRequest(BaseModel):
+    pinned: bool
+
+
+class MemoryCandidateApproveRequest(BaseModel):
+    title: str | None = None
+    content: str | None = None
+    kind: str | None = None
+    visibility: Literal["secret", "private_person", "chat_local", "shared"] | None = (
+        None
+    )
+    pinned: bool | None = None
+    scope_type: str | None = None
+    scope_id: str | None = None
+
+
+class MemoryCandidateActionResponse(BaseModel):
+    candidate_id: str
+    status: str
+    action: str
+    item_id: str = ""
 
 
 class MemoryCandidateResponse(BaseModel):
@@ -222,6 +275,12 @@ def _item_response(item: MemoryItem) -> MemoryItemResponse:
         importance=item.importance,
         sensitivity=item.sensitivity,
         sensitivity_source=item.sensitivity_source,
+        visibility=item.visibility,
+        about_type=item.about_type,
+        about_id=item.about_id,
+        origin_chat_id=item.origin_chat_id,
+        trust_tier=item.trust_tier,
+        pinned=item.pinned,
         source=item.source,
         evidence=item.evidence,
         metadata=item.metadata,
@@ -363,17 +422,25 @@ async def create_memory_item(
             "kind": body.kind.strip() or "fact",
             "scope_type": body.scope_type.strip(),
             "scope_id": body.scope_id.strip(),
-            "sensitivity": body.sensitivity,
+            "sensitivity": legacy_fields_for_visibility(body.visibility)[0]
+            if body.visibility
+            else body.sensitivity,
+            "pinned": bool(body.pinned),
             "source": body.source.strip() or "webui",
             "confidence": body.confidence,
             "importance": body.importance,
             "evidence": body.evidence,
         }
     )
+    if body.visibility is not None:
+        metadata["visibility"] = body.visibility
     title = body.title.strip() or body.kind.strip() or "memory"
     item_id = await service.store_item(
         title,
         body.content.strip(),
+        session_id=body.scope_id.strip()
+        if body.scope_type.strip() == SCOPE_TYPE_CHAT
+        else "",
         metadata=metadata,
     )
     audit_log.audit("memory.item_created", detail=item_id)
@@ -417,6 +484,29 @@ async def archive_memory_item(
     return MemoryItemActionResponse(item_id=item_id, status="archived")
 
 
+@router.patch(
+    "/api/memory/items/{item_id}/pin",
+    response_model=MemoryItemActionResponse,
+)
+async def set_memory_item_pinned(
+    item_id: str,
+    body: MemoryPinRequest,
+    app=Depends(get_application),
+) -> MemoryItemActionResponse:
+    service = _memory_service(app)
+    async with _operator_mutation(app):
+        updated = await service.set_item_pinned(item_id, body.pinned)
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active memory item not found",
+        )
+    state = "pinned" if body.pinned else "unpinned"
+    audit_log.audit(f"memory.item_{state}", detail=item_id)
+    logger.info("webapi.memory_item_pin_updated", item_id=item_id, pinned=body.pinned)
+    return MemoryItemActionResponse(item_id=item_id, status=state)
+
+
 @router.get("/api/memory/candidates", response_model=MemoryCandidateListResponse)
 async def list_memory_candidates(
     candidate_status: str = Query(default="", alias="status"),
@@ -443,6 +533,69 @@ async def list_memory_candidates(
         scope_id=scope_id,
         limit=limit,
     )
+
+
+@router.post(
+    "/api/memory/candidates/{candidate_id}/approve",
+    response_model=MemoryCandidateActionResponse,
+)
+async def approve_memory_candidate(
+    candidate_id: str,
+    body: MemoryCandidateApproveRequest | None = None,
+    app=Depends(get_application),
+) -> MemoryCandidateActionResponse:
+    service = _memory_service(app)
+    overrides = (
+        {k: v for k, v in body.model_dump().items() if v is not None}
+        if body is not None
+        else None
+    )
+    try:
+        async with _operator_mutation(app):
+            result = await service.approve_candidate(candidate_id, overrides=overrides)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    except ValueError as exc:
+        detail = str(exc)
+        code = (
+            status.HTTP_409_CONFLICT
+            if "cannot be approved" in detail or "no longer pending" in detail
+            else status.HTTP_422_UNPROCESSABLE_ENTITY
+        )
+        raise HTTPException(status_code=code, detail=detail) from exc
+    audit_log.audit(
+        "memory.candidate_approved",
+        detail=f"{candidate_id} -> {result['action']}:{result['item_id']}",
+    )
+    logger.info("webapi.memory_candidate_approved", **result)
+    return MemoryCandidateActionResponse(**result)
+
+
+@router.post(
+    "/api/memory/candidates/{candidate_id}/reject",
+    response_model=MemoryCandidateActionResponse,
+)
+async def reject_memory_candidate(
+    candidate_id: str,
+    app=Depends(get_application),
+) -> MemoryCandidateActionResponse:
+    service = _memory_service(app)
+    try:
+        async with _operator_mutation(app):
+            result = await service.reject_candidate(candidate_id)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
+    audit_log.audit("memory.candidate_rejected", detail=candidate_id)
+    logger.info("webapi.memory_candidate_rejected", candidate_id=candidate_id)
+    return MemoryCandidateActionResponse(**result)
 
 
 @router.get("/api/memory/turns", response_model=MemoryTurnSearchResponse)

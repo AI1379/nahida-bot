@@ -26,12 +26,12 @@ def assess_write(
     confirmed_accounts: list[str] | None = None,
 ) -> float:
     """Constrain a model's proposed confidence using the recorded evidence type."""
+    from nahida_bot.agent.memory.attribution import is_human_evidence
+
     source = values.get("source", "plugin")
     requested = values.pop("confidence", None)
     authors = {
-        ref.account_key
-        for ref in attribution.evidence
-        if ref.role == "user" and ref.account_key
+        ref.account_key for ref in attribution.evidence if is_human_evidence(ref)
     }
     subject = attribution.subject
     if source == "webui":
@@ -52,7 +52,7 @@ def assess_write(
         basis, ceiling = "unverified", 0.65
     values["confidence_basis"] = basis
     values["evidence_count"] = len(
-        {(ref.session_id, ref.turn_id, ref.message_id) for ref in attribution.evidence}
+        {ref.canonical_key() for ref in attribution.evidence}
     )
     defaults = {
         "self_report": 0.9,

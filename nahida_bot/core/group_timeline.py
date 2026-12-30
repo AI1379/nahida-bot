@@ -279,7 +279,8 @@ def _from_record(
     turn = record.turn
     if (
         turn.role not in {"user", "assistant"}
-        or turn.source in {"node", "steer"}
+        or turn.source
+        in {"node", "steer", "cron_trigger", "scheduler", "internal_system"}
         or turn.created_at > window.snapshot_at
     ):
         return None

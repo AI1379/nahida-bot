@@ -1,11 +1,12 @@
-"""One pure policy for attribution, placement and sensitivity of memory writes."""
+"""One pure policy for attribution, placement and visibility of memory writes."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+
 from nahida_bot.agent.memory.attribution import (
-    MemoryAttribution,
     EvidenceRef,
+    MemoryAttribution,
 )
 from nahida_bot.agent.memory.models import (
     MemoryItem,
@@ -18,6 +19,15 @@ from nahida_bot.agent.memory.scope import (
     MEMORY_KINDS,
     SCOPE_TYPE_CHAT,
     SCOPE_TYPE_GLOBAL,
+)
+from nahida_bot.agent.memory.visibility import (
+    VALID_VISIBILITIES,
+    derive_about,
+    derive_origin_chat_id,
+    derive_trust_tier,
+    derive_visibility,
+    legacy_fields_for_visibility,
+    normalize_visibility,
 )
 
 if TYPE_CHECKING:
@@ -56,6 +66,9 @@ def prepare_memory_item(
 ) -> MemoryItem:
     """The shared write policy for tools, operators and consolidation."""
     from uuid import uuid4
+
+    from nahida_bot.agent.memory.address_preferences import normalize_address_preference
+    from nahida_bot.agent.memory.assessment import assess_write
     from nahida_bot.agent.memory.markdown import validate_memory_content
     from nahida_bot.identity.policy import (
         memory_write_request_from_context,
@@ -67,14 +80,43 @@ def prepare_memory_item(
     kind = str(values.pop("kind", "fact")).strip().casefold()
     if kind not in MEMORY_KINDS:
         kind = "fact"
+
+    raw_visibility = values.pop("visibility", None)
+    explicit_visibility_str = str(raw_visibility or "").strip().casefold()
+    has_explicit_visibility = explicit_visibility_str in VALID_VISIBILITIES
+    pinned = bool(values.pop("pinned", False))
+    explicit_origin = str(values.pop("origin_chat_id", "") or "").strip()
+
+    if explicit_visibility_str and not has_explicit_visibility:
+        raise ValueError("Invalid memory visibility")
     sensitivity, sensitivity_source = resolve_write_sensitivity(values)
     if "portable" in values:
         values["portable"] = normalize_portable(values["portable"], default=True)
+
+    # When explicit V3 visibility is provided, keep legacy sensitivity/portable
+    # coherent without ever downgrading an explicit secret_like restriction.
+    if has_explicit_visibility:
+        chosen_vis = normalize_visibility(explicit_visibility_str)
+        if sensitivity == "secret_like" and chosen_vis != "secret":
+            raise ValueError("secret_like memory requires secret visibility")
+        if sensitivity == "private" and chosen_vis == "shared":
+            raise ValueError("private memory cannot be shared")
+        legacy_sens, legacy_portable = legacy_fields_for_visibility(chosen_vis)
+        if sensitivity == "public" or chosen_vis == "secret":
+            sensitivity = normalize_sensitivity(legacy_sens)
+            if sensitivity in {"private", "secret_like"}:
+                sensitivity_source = "explicit"
+        if legacy_portable and values.get("portable") is False:
+            raise ValueError(
+                "non-portable memory requires chat_local or secret visibility"
+            )
+        values["portable"] = legacy_portable
+
     if values.pop("sensitivity_inferred", False) and sensitivity_source != "default":
         sensitivity_source = "dream"
+
     request = write_request or memory_write_request_from_context(ctx, session_id)
     attribution = _write_attribution(values, ctx, request)
-    from nahida_bot.agent.memory.address_preferences import normalize_address_preference
 
     confirmed_accounts = values.pop("_subject_accounts", [])
     if normalize_address_preference(values, attribution, confirmed_accounts):
@@ -86,7 +128,6 @@ def prepare_memory_item(
             and values.get("address_scope") == "person"
         ):
             values.update(scope_type="account", scope_id=attribution.subject.id)
-    from nahida_bot.agent.memory.assessment import assess_write
 
     confidence = assess_write(values, attribution, kind, confirmed_accounts)
     values["attribution"] = attribution.to_dict()
@@ -96,6 +137,34 @@ def prepare_memory_item(
     values.pop("scope_type", None)
     values.pop("scope_id", None)
     values["audience"] = "global" if scope_type == SCOPE_TYPE_GLOBAL else "current"
+
+    source = str(values.pop("source", "plugin"))
+    origin_chat_id = derive_origin_chat_id(
+        explicit_origin=explicit_origin or request.chat_scope_id,
+        scope_type=scope_type,
+        scope_id=scope_id,
+        metadata=values,
+    )
+    about_type, about_id = derive_about(metadata=values)
+    portable = normalize_portable(values.get("portable"), default=True)
+    visibility = derive_visibility(
+        explicit_visibility=explicit_visibility_str
+        if has_explicit_visibility
+        else None,
+        scope_type=scope_type,
+        scope_id=scope_id,
+        sensitivity=sensitivity,
+        portable=portable,
+        audience=str(values.get("audience", "current")),
+        origin_chat_id=origin_chat_id,
+        relation=str(values.get("relation", "") or ""),
+        address_scope=str(values.get("address_scope", "") or ""),
+    )
+    trust_tier = derive_trust_tier(
+        source=source,
+        confidence_basis=str(values.get("confidence_basis", "") or ""),
+    )
+
     return MemoryItem(
         item_id=f"mem_{uuid4().hex}",
         title=key,
@@ -103,13 +172,19 @@ def prepare_memory_item(
         scope_type=str(scope_type),
         scope_id=str(scope_id),
         kind=kind,
-        source=str(values.pop("source", "plugin")),
+        source=source,
         confidence=confidence,
         importance=float(values.pop("importance", 0.5)),
         sensitivity=sensitivity,
         sensitivity_source=sensitivity_source,
         evidence=values.pop("evidence", None) or {},
         metadata=values,
+        visibility=visibility,
+        about_type=about_type,
+        about_id=about_id,
+        origin_chat_id=origin_chat_id,
+        trust_tier=trust_tier,
+        pinned=pinned,
     )
 
 

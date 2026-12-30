@@ -60,9 +60,11 @@ def _address_names(values: dict[str, Any]) -> tuple[str, list[str]]:
 def _require_self_evidence(
     attribution: MemoryAttribution, confirmed_accounts: list[str]
 ) -> None:
+    from nahida_bot.agent.memory.attribution import is_human_evidence
+
     subject = attribution.subject
     if subject.kind != "account" or not any(
-        ref.role == "user"
+        is_human_evidence(ref)
         and (ref.account_key == subject.id or ref.account_key in confirmed_accounts)
         for ref in attribution.evidence
     ):

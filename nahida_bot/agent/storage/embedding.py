@@ -78,6 +78,15 @@ class HashEmbeddingProvider:
         return [value / norm for value in vector]
 
 
+def memory_embedding_text(title: str, content: str) -> str:
+    """Canonical input shared by embedding generation and SQLite filtering."""
+    return "\n".join(part for part in (title.strip(), content.strip()) if part)
+
+
+def memory_embedding_hash(title: str, content: str) -> str:
+    return memory_text_hash(memory_embedding_text(title, content))
+
+
 def memory_text_hash(text: str) -> str:
     """Return a stable content hash for embedded text."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()

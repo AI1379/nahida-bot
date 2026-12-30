@@ -97,6 +97,7 @@ export const sidebar: DefaultTheme.Sidebar = {
       text: "设计文档",
       items: [
         { text: "V3 架构与 Rust 迁移", link: "/design/nahida-v3-architecture" },
+        { text: "V3 记忆与知识库重构", link: "/design/memory-kb-v3-redesign" },
         { text: "V3 命令执行状态与 Cron 恢复", link: "/design/execution-state" },
         { text: "WebUI 设计", link: "/design/webui-design" },
         { text: "Desktop 桌宠", link: "/design/desktop-app" },

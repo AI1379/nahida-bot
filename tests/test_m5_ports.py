@@ -280,7 +280,6 @@ async def test_kb_split_storage_and_vector_index_stay_inside_host(host, tmp_path
 
 
 async def test_kb_preparation_cannot_start_jobs_and_shutdown_drains_overlaps(host):
-    host.manager.apply_config(KB, dict(dream_promotion=dict(enabled=True)))
     await host.manager.load(KB)
     record = host.manager.get_record(KB)
     api = record.api_bridge
@@ -289,18 +288,19 @@ async def test_kb_preparation_cannot_start_jobs_and_shutdown_drains_overlaps(hos
         await collections.get_or_create("not_persisted")
     assert not host.docs.list_collections()
     plugin = record.instance
+    deferred_ran: list[bool] = []
+    api.defer_until_active(lambda: deferred_ran.append(True))
     original = plugin.on_enable
     observed = []
 
     async def before_commit():
-        observed.append(plugin._dream_promotion_task)
+        observed.append(list(deferred_ran))
         await original()
 
     plugin.on_enable = before_commit
     await enable(host, KB)
-    assert observed == [None]
-    dream = plugin._dream_promotion_task
-    assert dream and not dream.done()
+    assert observed == [[]]
+    assert deferred_ran == [True]
     started = asyncio.Event()
     seen = []
 
@@ -321,5 +321,5 @@ async def test_kb_preparation_cannot_start_jobs_and_shutdown_drains_overlaps(hos
     jobs = tuple(plugin._embedding_tasks)
     assert len(jobs) == 2 and seen == [None, None]
     await host.manager.disable(KB)
-    assert dream.done() and all(job.done() for job in jobs)
+    assert all(job.done() for job in jobs)
     assert not plugin._embedding_tasks

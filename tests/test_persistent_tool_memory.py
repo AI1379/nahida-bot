@@ -400,7 +400,10 @@ async def test_tool_search_uses_semantic_channel_and_embeds_query_once(
     memory, tmp_path
 ):
     from tests.test_api_bridge import _api
-    from nahida_bot.agent.storage.embedding import EmbeddingResult
+    from nahida_bot.agent.storage.embedding import (
+        EmbeddingResult,
+        memory_embedding_hash,
+    )
     from nahida_bot.core.config import MemoryConfig, MemoryRetrievalConfig
 
     store, _ = memory
@@ -411,7 +414,11 @@ async def test_tool_search_uses_semantic_channel_and_embeds_query_once(
         scope_id="milky:group:100",
     )
     await store.upsert_item_embedding(
-        semantic, [1.0, 0.0], provider_id="test", model="test", content_hash="test"
+        semantic,
+        [1.0, 0.0],
+        provider_id="test",
+        model="test",
+        content_hash=memory_embedding_hash("饮品", "偏好乌龙茶"),
     )
     provider = SimpleNamespace(
         embed_texts=AsyncMock(
@@ -490,13 +497,26 @@ async def test_schema_31_upgrade_keeps_memories_and_adds_revision_tracking(
     monkeypatch.setattr(engine_module, "_SCHEMA_MIGRATIONS", migrations[:31])
     before = DatabaseEngine(path)
     await before.initialize()
-    key = await SQLiteMemoryStore(before).append_item(
-        content="Keep this formed memory forever"
-    )
-    assert (await before.fetch_one("SELECT version FROM schema_version"))[
-        "version"
-    ] == 31
-    await before.close()
+    # Seed through the actual v31 columns. A current writer also needs
+    # the v34 columns, which must not exist until the upgrade commits.
+    key = "legacy"
+    try:
+        async with before.write_transaction():
+            await before.execute(
+                "INSERT INTO memory_items(item_id, scope_type, scope_id, kind, content, "
+                "sensitivity, created_at, updated_at) VALUES "
+                "(?, 'global', '__global__', 'fact', ?, 'public', '2026-01-01', '2026-01-01')",
+                (key, "Keep this formed memory forever"),
+            )
+        assert (await before.fetch_one("SELECT version FROM schema_version"))[
+            "version"
+        ] == 31
+        assert "visibility" not in {
+            row["name"]
+            for row in await before.fetch_all("PRAGMA table_info(memory_items)")
+        }
+    finally:
+        await before.close()
     monkeypatch.setattr(engine_module, "_SCHEMA_MIGRATIONS", migrations)
     after = DatabaseEngine(path)
     await after.initialize()

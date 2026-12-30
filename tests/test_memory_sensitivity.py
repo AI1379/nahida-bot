@@ -123,6 +123,17 @@ def test_classify_normal_content_is_public() -> None:
 # --- A3/A5: real consolidation path (not just the helper) --------------------
 
 
+class _StubDreamProvider:
+    def __init__(self, payload: dict[str, object]) -> None:
+        self._payload = payload
+
+    async def chat(self, **kwargs: object) -> object:
+        import json
+        from types import SimpleNamespace
+
+        return SimpleNamespace(content=json.dumps(self._payload, ensure_ascii=False))
+
+
 @pytest.mark.asyncio
 async def test_consolidation_skips_english_secret_marked_content(
     store: SQLiteMemoryStore,
@@ -138,6 +149,18 @@ async def test_consolidation_skips_english_secret_marked_content(
         session_id="test-session",
         user_message="记住: the api_key is abc123",
         assistant_message="",
+        dream_provider=_StubDreamProvider(
+            {
+                "add": [
+                    {
+                        "kind": "fact",
+                        "title": "api key",
+                        "content": "the api_key is abc123",
+                    }
+                ],
+                "archive": [],
+            }
+        ),
     )
     assert applied == 0
 
@@ -157,6 +180,18 @@ async def test_consolidation_tags_secret_signal_that_passes_validation(
         session_id="milky:private:10001",
         user_message="记住: 这是数据库的密钥 千万别丢",
         assistant_message="",
+        dream_provider=_StubDreamProvider(
+            {
+                "add": [
+                    {
+                        "kind": "fact",
+                        "title": "数据库密钥",
+                        "content": "这是数据库的密钥 千万别丢",
+                    }
+                ],
+                "archive": [],
+            }
+        ),
     )
     assert applied >= 1
     items = await store.search_items(

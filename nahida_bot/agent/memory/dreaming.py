@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -23,12 +24,29 @@ from nahida_bot.agent.providers.errors import ProviderInputRejectedError
 logger = structlog.get_logger(__name__)
 
 
+def dream_failure(error: str) -> dict[str, str]:
+    """Delay a failed session without advancing its successful turn cursor."""
+    return {
+        "memory_dream_error": error[:500] or "dreaming failed",
+        "memory_dream_retry_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+    }
+
+
+def _record_event_sort_key(record: MemoryRecord) -> tuple[str, int, int]:
+    """Order batch records by event time so questions precede acknowledged replies."""
+    ref = EvidenceRef.from_record(record)
+    # When platform timestamps tie (e.g. second-granularity acks), present
+    # user input before assistant delivery.
+    role_rank = 0 if record.turn.role == "user" else 1
+    return (ref.timestamp, role_rank, record.turn_id)
+
+
 def build_dream_batch(
     records: list[MemoryRecord], *, max_chars: int
 ) -> tuple[list[MemoryRecord], str]:
-    """Preserve entire records and identity; unconsumed records remain pending."""
+    """Preserve entire records and identity in event order; unconsumed records stay pending."""
     selected: list[MemoryRecord] = []
-    lines: list[str] = []
+    encoded: list[tuple[MemoryRecord, str]] = []
     size = 0
     for record in records:
         line = json.dumps(
@@ -38,9 +56,10 @@ def build_dream_batch(
         if size + len(line) + 1 > max_chars:
             break
         selected.append(record)
-        lines.append(line)
+        encoded.append((record, line))
         size += len(line) + 1
-    return selected, "\n".join(lines)
+    encoded.sort(key=lambda pair: _record_event_sort_key(pair[0]))
+    return selected, "\n".join(line for _, line in encoded)
 
 
 class MemoryDreamingService:
@@ -113,6 +132,7 @@ class MemoryDreamingService:
     ) -> ConsolidationOutcome:
         meta = await self._memory.get_session_meta(session_id)
         last_id = int(meta.get("memory_dream_last_turn_id") or 0)
+        reset_at = str(meta.get("history_reset_at") or "")
         try:
             records = await self._memory.get_turns_after(
                 session_id, last_id, limit=turn_limit
@@ -123,6 +143,8 @@ class MemoryDreamingService:
             if not batch:
                 # Keep an oversized leading record intact for operator review.
                 batch = records[:1]
+            batch_max_turn_id = max(r.turn_id for r in batch)
+            batch_turn_ids = [r.turn_id for r in batch]
             logger.debug(
                 "scheduler.memory_dreaming_session_start",
                 session_id=session_id,
@@ -142,7 +164,9 @@ class MemoryDreamingService:
                 changes,
                 session_id=session_id,
                 expected_turn_id=last_id,
-                last_turn_id=batch[-1].turn_id,
+                last_turn_id=batch_max_turn_id,
+                expected_reset_at=reset_at,
+                required_turn_ids=batch_turn_ids,
             )
             if applied < 0:
                 return ConsolidationOutcome("stale", last_turn_id=last_id)
@@ -151,22 +175,22 @@ class MemoryDreamingService:
                     "memory_dreaming.batch_deferred",
                     session_id=session_id,
                     first_turn_id=batch[0].turn_id,
-                    last_turn_id=batch[-1].turn_id,
+                    last_turn_id=batch_max_turn_id,
                     turn_count=len(batch),
                     reason=deferred_reason,
                 )
                 return ConsolidationOutcome(
-                    "deferred", last_turn_id=batch[-1].turn_id, error=deferred_reason
+                    "deferred", last_turn_id=batch_max_turn_id, error=deferred_reason
                 )
             logger.debug(
                 "scheduler.memory_dreaming_session_done",
                 session_id=session_id,
                 applied=applied,
-                max_turn_id=batch[-1].turn_id,
+                max_turn_id=batch_max_turn_id,
                 deferred=sum(c.status == "pending" for c in changes.candidates),
             )
             return ConsolidationOutcome(
-                "applied", applied=applied, last_turn_id=batch[-1].turn_id
+                "applied", applied=applied, last_turn_id=batch_max_turn_id
             )
         except Exception as exc:
             logger.warning(
@@ -175,7 +199,5 @@ class MemoryDreamingService:
                 last_turn_id=last_id,
                 error=str(exc),
             )
-            await self._memory.update_session_meta(
-                session_id, {"memory_dream_error": str(exc)[:500]}
-            )
+            await self._memory.update_session_meta(session_id, dream_failure(str(exc)))
             return ConsolidationOutcome("failed", last_turn_id=last_id, error=str(exc))

@@ -6,11 +6,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-# Canonical sensitivity domain (Piece A). The soft-scope retrieval filter
-# matches ``sensitivity='public'`` at the SQL layer, so values MUST be the
-# exact lowercase canonical strings — a typo or different casing would either
-# leak (treated as non-public when it should be public) or silently under-recall.
-# Use the normalizers below at every write/read boundary.
+from nahida_bot.agent.memory.visibility import (
+    MemoryVisibility,
+    TrustTier,
+)
+
+# Canonical sensitivity domain (legacy compatibility; V3 visibility is the
+# primary disclosure boundary in ``nahida_bot.agent.memory.visibility``).
 Sensitivity = Literal["public", "private", "secret_like"]
 SensitivitySource = Literal["default", "dream", "explicit"]
 
@@ -108,6 +110,13 @@ class MemoryItem:
     node_type: str = "leaf"
     path: str = ""
     source_id: str = ""
+    # V3 converged memory fields (schema 034).
+    visibility: MemoryVisibility = "shared"
+    about_type: str = "unknown"
+    about_id: str = ""
+    origin_chat_id: str = ""
+    trust_tier: TrustTier = "reported"
+    pinned: bool = False
 
 
 @dataclass(slots=True, frozen=True)

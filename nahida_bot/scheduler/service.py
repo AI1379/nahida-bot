@@ -771,13 +771,26 @@ class SchedulerService:
         memory = self._runner.memory
         if memory is None:
             return 0
-        provider_manager = self._runner.provider_manager
-        if provider_manager is None:
+        repair = getattr(memory, "reconcile_vector_index", None)
+        provider = getattr(self._runner, "memory_embedding_provider", None)
+        index = getattr(self._runner, "memory_vector_index", None)
+        if callable(repair) and provider is not None and index is not None:
+            try:
+                await cast(Any, repair)(provider, index, limit=100)
+            except Exception as exc:
+                logger.warning("scheduler.memory_index_repair_failed", error=str(exc))
+        if self._runner.provider_manager is None:
             return 0
 
-        sessions = await memory.list_sessions(
-            limit=self._config.memory_dreaming_session_limit
-        )
+        pending_lister = getattr(memory, "list_sessions_pending_dream", None)
+        if callable(pending_lister):
+            sessions = await cast(Any, pending_lister)(
+                limit=self._config.memory_dreaming_session_limit
+            )
+        else:
+            sessions = await memory.list_sessions(
+                limit=self._config.memory_dreaming_session_limit
+            )
         logger.debug(
             "scheduler.memory_dreaming_run_start",
             session_count=len(sessions),
@@ -795,11 +808,19 @@ class SchedulerService:
                     processed_sessions += 1
                 applied_total += applied
             except Exception as exc:
+                from nahida_bot.agent.memory.dreaming import dream_failure
+
                 logger.warning(
                     "scheduler.memory_dreaming_session_failed",
                     session_id=session.session_id,
                     error=str(exc),
                 )
+                try:
+                    await memory.update_session_meta(
+                        session.session_id, dream_failure(str(exc))
+                    )
+                except Exception:
+                    logger.exception("scheduler.memory_dreaming_retry_failed")
         logger.info(
             "scheduler.memory_dreaming_completed",
             applied=applied_total,
@@ -818,6 +839,11 @@ class SchedulerService:
 
         resolved = await self._resolve_memory_dream_provider(session_id)
         if resolved is None:
+            from nahida_bot.agent.memory.dreaming import dream_failure
+
+            await memory.update_session_meta(
+                session_id, dream_failure("No dreaming provider")
+            )
             return 0
         provider_slot, selected_model, _reason = resolved
         from nahida_bot.agent.memory.dreaming import MemoryDreamingService

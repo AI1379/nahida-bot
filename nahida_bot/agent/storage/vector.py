@@ -34,6 +34,7 @@ class VectorHit:
 
     item_id: str
     score: float
+    embedding_id: str = ""
 
 
 class VectorIndex(Protocol):
@@ -215,7 +216,7 @@ class SQLiteVecIndex:
     ) -> list[VectorHit]:
         self._require_ready()
         rows = await self._engine.fetch_all(
-            f"SELECT m.item_id, v.distance FROM {self._table_name} v "
+            f"SELECT m.embedding_id, m.item_id, v.distance FROM {self._table_name} v "
             f"JOIN {self._map_table} m ON m.vec_rowid = v.rowid "
             "WHERE v.embedding MATCH ? AND k = ? "
             "ORDER BY v.distance",
@@ -225,6 +226,7 @@ class SQLiteVecIndex:
             VectorHit(
                 item_id=str(row["item_id"]),
                 score=1.0 / (1.0 + float(row["distance"])),
+                embedding_id=str(row["embedding_id"]),
             )
             for row in rows
         ]

@@ -92,7 +92,12 @@ if TYPE_CHECKING:
     from nahida_bot.agent.providers.manager import ProviderManager
     from nahida_bot.agent.providers.router import ModelRouter
     from nahida_bot.core.channel_registry import ChannelRegistry
-    from nahida_bot.core.config import MemoryRetrievalConfig, MultimodalConfig
+    from nahida_bot.core.context import SessionContext
+    from nahida_bot.core.config import (
+        MemoryRetrievalConfig,
+        MultimodalConfig,
+        WorkingProfileConfig,
+    )
     from nahida_bot.plugins.base import (
         InboundAttachment,
         InboundMessage,
@@ -159,6 +164,42 @@ def _metadata_message_id(metadata: dict[str, Any] | None) -> str:
         return ""
     message_id = message_context.get("message_id")
     return message_id if isinstance(message_id, str) else ""
+
+
+def _consume_replayed_message(
+    pending: list[tuple[str, ContextMessage]],
+    *,
+    run_id: str,
+    message_id: str,
+    raw_text: str,
+    rendered: ContextMessage,
+) -> bool:
+    """Consume one replay entry. A known ID mismatch always beats text."""
+    fallback: int | None = None
+    for index, (replay_run, message) in enumerate(pending):
+        if message.role != rendered.role or (
+            run_id and replay_run and run_id != replay_run
+        ):
+            continue
+        replay_id = _metadata_message_id(message.metadata)
+        if message_id and replay_id:
+            if message_id == replay_id:
+                pending.pop(index)
+                return True
+            continue
+        if run_id and run_id == replay_run:
+            pending.pop(index)
+            return True
+        if fallback is None:
+            fallback = index
+    # Legacy rows without comparable IDs may consume only the next entry
+    # of the same role, never a substring of a later request.
+    if fallback is not None:
+        text = pending[fallback][1].content.strip()
+        if text and text in (raw_text.strip(), rendered.content.strip()):
+            pending.pop(fallback)
+            return True
+    return False
 
 
 def _history_contains_message_id(
@@ -405,10 +446,11 @@ class SessionRunner:
         context_config: ContextConfig | None = None,
         multimodal_config: MultimodalConfig | None = None,
         memory_retrieval_config: MemoryRetrievalConfig | None = None,
+        memory_working_profile_config: WorkingProfileConfig | None = None,
         memory_embedding_provider: EmbeddingProvider | None = None,
         memory_vector_index: VectorIndex | None = None,
         memory_embed_after_consolidation: bool = False,
-        memory_consolidation_rule_based_enabled: bool = True,
+        memory_consolidation_rule_based_enabled: bool = False,
         group_context_max_messages: int = 20,
         group_context_ttl_seconds: int = 900,
         group_context_max_chars: int = 4000,
@@ -441,6 +483,7 @@ class SessionRunner:
         self._context_config = context_config or ContextConfig()
         self._multimodal_config = multimodal_config
         self._memory_retrieval_config = memory_retrieval_config
+        self._memory_working_profile_config = memory_working_profile_config
         self._memory_embedding_provider = memory_embedding_provider
         self._memory_vector_index = memory_vector_index
         self._memory_embed_after_consolidation = memory_embed_after_consolidation
@@ -1233,6 +1276,14 @@ class SessionRunner:
                         metadata={"ephemeral": True},
                     )
                 )
+        working_profile = await self._load_working_profile(runtime)
+        if working_profile is not None:
+            runtime.history.append(working_profile)
+            logger.debug(
+                "session_runner.working_profile_added",
+                session_id=request.session_id,
+                working_profile_chars=len(working_profile.content),
+            )
         if request.source_tag == "proactive_join" and request.agent_instruction.strip():
             runtime.history.append(
                 ContextMessage(
@@ -1982,36 +2033,115 @@ class SessionRunner:
         projector = self._transcript_projector
         replayed = False
         if projector is not None:
-            # These rows are written outside the AgentLoop, so no run transcript
-            # contains them. User/assistant run projections must not be duplicated.
-            events = [
-                (record.turn.created_at, await self._history_record_message(record))
-                for record in eligible
-                if record.turn.role == "system"
-                or record.turn.source.startswith("subagent_")
-            ]
-            try:
-                messages = await projector.project(
-                    session_id,
-                    capabilities=capabilities,
-                    since=history_cutoff,
-                    events=events,
-                    **(
-                        {
-                            "limit": max(20, min(self._max_history_turns, 200)),
-                            "include_timestamps": True,
-                        }
-                        if model_compaction
-                        else {}
-                    ),
-                )
-            except Exception:
-                logger.warning(
-                    "session_runner.transcript_replay_failed",
-                    session_id=session_id,
-                    exc_info=True,
-                )
-            replayed = bool(messages)
+            replay_limit = (
+                max(20, min(self._max_history_turns, 200)) if model_compaction else 20
+            )
+            project_runs = getattr(projector, "project_runs", None)
+            if callable(project_runs):
+                try:
+                    run_blocks = await cast(Any, project_runs)(
+                        session_id,
+                        capabilities=capabilities,
+                        limit=replay_limit,
+                        since=history_cutoff,
+                    )
+                except Exception:
+                    logger.warning(
+                        "session_runner.transcript_replay_failed",
+                        session_id=session_id,
+                        exc_info=True,
+                    )
+                    run_blocks = []
+                if run_blocks:
+                    replayed = True
+                    replay_window_floor = (
+                        run_blocks[0][1] if len(run_blocks) >= replay_limit else None
+                    )
+                    unmatched_replay_msgs = [
+                        (run_id, msg)
+                        for run_id, _, block in run_blocks
+                        for msg in block
+                        if msg.role in {"user", "assistant"}
+                    ]
+                    dated_blocks: list[tuple[datetime, int, list[ContextMessage]]] = [
+                        (started, idx, block)
+                        for idx, (_, started, block) in enumerate(run_blocks)
+                    ]
+                    seq = len(dated_blocks)
+                    for record in eligible:
+                        turn = record.turn
+                        meta = turn.metadata if isinstance(turn.metadata, dict) else {}
+                        is_external = turn.role == "system" or turn.source.startswith(
+                            "subagent_"
+                        )
+                        if (
+                            not is_external
+                            and replay_window_floor is not None
+                            and turn.created_at < replay_window_floor
+                        ):
+                            continue
+                        rendered = await self._history_record_message(record)
+                        if not is_external and _consume_replayed_message(
+                            unmatched_replay_msgs,
+                            run_id=str(meta.get("run_id") or ""),
+                            message_id=_metadata_message_id(meta),
+                            raw_text=turn.content,
+                            rendered=rendered,
+                        ):
+                            continue
+                        dated_blocks.append((turn.created_at, seq, [rendered]))
+                        seq += 1
+                    dated_blocks.sort(key=lambda item: (item[0], item[1]))
+                    if model_compaction:
+                        from nahida_bot.agent.compaction import HISTORY_TIMESTAMP
+
+                        messages = [
+                            replace(
+                                message,
+                                metadata={
+                                    **(message.metadata or {}),
+                                    HISTORY_TIMESTAMP: created_at.astimezone(
+                                        UTC
+                                    ).isoformat(),
+                                },
+                            )
+                            for created_at, _, block in dated_blocks
+                            for message in block
+                        ]
+                    else:
+                        messages = [
+                            message for _, _, block in dated_blocks for message in block
+                        ]
+            else:
+                # Compatibility fallback for custom/mock projectors without project_runs.
+                events = [
+                    (record.turn.created_at, await self._history_record_message(record))
+                    for record in eligible
+                    if record.turn.role == "system"
+                    or record.turn.source.startswith("subagent_")
+                ]
+                try:
+                    messages = await projector.project(
+                        session_id,
+                        capabilities=capabilities,
+                        since=history_cutoff,
+                        events=events,
+                        **(
+                            {
+                                "limit": replay_limit,
+                                "include_timestamps": True,
+                            }
+                            if model_compaction
+                            else {}
+                        ),
+                    )
+                except Exception:
+                    logger.warning(
+                        "session_runner.transcript_replay_failed",
+                        session_id=session_id,
+                        exc_info=True,
+                    )
+                replayed = bool(messages)
         if replayed:
             messages = await self._merge_replay_image_parts(messages)
         else:
@@ -2437,6 +2567,110 @@ class SessionRunner:
                 "memory_count": len(results),
             },
         )
+
+    async def _load_working_profile(
+        self, runtime: _SessionRunRuntime
+    ) -> ContextMessage | None:
+        """Load the deterministic Working Profile card for the dynamic tail."""
+        if self._memory is None:
+            return None
+        from nahida_bot.core.config import WorkingProfileConfig
+
+        cfg = self._memory_working_profile_config or WorkingProfileConfig()
+        if not cfg.enabled or cfg.max_chars <= 0:
+            return None
+        if not callable(getattr(self._memory, "select_working_profile", None)):
+            return None
+
+        request = runtime.request
+        session = current_session.get()
+        if session is not None and session.session_id != request.session_id:
+            session = None
+        participants = self._present_participant_accounts(runtime, session)
+
+        from nahida_bot.agent.memory.service import MemoryService
+
+        try:
+            service = MemoryService(
+                cast(Any, self._memory),
+                soft_scope=bool(
+                    self._memory_retrieval_config
+                    and self._memory_retrieval_config.soft_scope
+                ),
+            )
+            rendered = await service.load_working_profile(
+                ctx=session,
+                session_id=request.session_id,
+                participants=participants,
+                max_chars=cfg.max_chars,
+                max_addresses=cfg.max_addresses,
+                max_pinned_items=cfg.max_pinned_items,
+            )
+        except Exception as exc:
+            logger.warning("session_runner.working_profile_failed", error=str(exc))
+            return None
+        if not rendered:
+            return None
+        return ContextMessage(
+            role="user",
+            source="working_profile",
+            content=rendered,
+            metadata={"ephemeral": True},
+        )
+
+    @staticmethod
+    def _present_participant_accounts(
+        runtime: _SessionRunRuntime,
+        session: SessionContext | None,
+    ) -> list[str]:
+        """Collect typed account keys for the current speaker and recent group participants."""
+        from nahida_bot.agent.memory.attribution import EvidenceRef, is_human_evidence
+
+        accounts: list[str] = []
+        if session is not None and session.sender_account_key:
+            accounts.append(session.sender_account_key)
+
+        channel = ""
+        if (
+            session is not None
+            and session.chat_address
+            and session.chat_address.is_typed
+        ):
+            channel = session.chat_address.channel
+        elif runtime.request.message_context is not None:
+            channel = runtime.request.message_context.channel
+
+        if channel and runtime.request.message_context is not None:
+            sender_id = runtime.request.message_context.sender_id
+            if sender_id:
+                key = f"{channel}:user:{sender_id}"
+                if key not in accounts:
+                    accounts.append(key)
+
+        for msg in runtime.request.inbound_batch:
+            msg_channel = (
+                (msg.message_context.channel if msg.message_context else "")
+                or channel
+                or msg.platform
+            )
+            if msg_channel and msg.user_id:
+                key = f"{msg_channel}:user:{msg.user_id}"
+                if key not in accounts:
+                    accounts.append(key)
+
+        is_group = (
+            runtime.request.message_context is not None
+            and runtime.request.message_context.chat_type == "group"
+        ) or ":group:" in runtime.request.session_id
+        if is_group:
+            for record in reversed(runtime.recent_records[-12:]):
+                ref = EvidenceRef.from_record(record)
+                if is_human_evidence(ref) and ref.account_key not in accounts:
+                    accounts.append(ref.account_key)
+                if len(accounts) >= 12:
+                    break
+
+        return accounts
 
     async def _load_relevant_knowledge(
         self, query: str, *, session_id: str = ""
@@ -3663,6 +3897,20 @@ class SessionRunner:
             result,
             include_message_context=message_context is not None,
         )
+        raw_trace_id = getattr(result, "trace_id", None)
+        run_id = raw_trace_id if isinstance(raw_trace_id, str) and raw_trace_id else ""
+        if run_id:
+            if metadata is not None:
+                metadata = {**metadata, "run_id": run_id}
+            else:
+                metadata = {"run_id": run_id}
+            assistant_turns = [
+                replace(
+                    turn,
+                    metadata={**(turn.metadata or {}), "run_id": run_id},
+                )
+                for turn in assistant_turns
+            ]
         # Group replies are projected from acknowledged MessageSent events.
         # Private turns commit the original input and every visible answer together.
         answers = assistant_turns if group_snapshot_at is None else []
@@ -3718,11 +3966,14 @@ class SessionRunner:
                     role="focus_message" if source_tag == "proactive_join" else "user",
                 )
             )
+        raw_attachments = (
+            metadata.get("attachments") if isinstance(metadata, dict) else None
+        )
         await self._persist_transcript(
             session_id,
             result,
             attachment_refs=(
-                metadata.get("attachments") if isinstance(metadata, dict) else None
+                raw_attachments if isinstance(raw_attachments, list) else None
             ),
             recorded_input=recorded_input,
         )

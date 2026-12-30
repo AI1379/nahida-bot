@@ -223,6 +223,7 @@ class MemoryStoreRetrievalAdapter:
         allow_empty_query: bool = False,
         account_owner: str = "",
         chat_owner: str = "",
+        viewer: Any | None = None,
     ) -> None:
         self._memory_store = memory_store
         self._embedding_provider = embedding_provider
@@ -232,6 +233,7 @@ class MemoryStoreRetrievalAdapter:
         self._allow_empty_query = allow_empty_query
         self._account_owner = account_owner
         self._chat_owner = chat_owner
+        self._viewer = viewer
 
     async def retrieve(self, request: RetrievalRequest) -> list[RetrievalResult]:
         """Search memory, cascading across the request's scopes in priority order.
@@ -259,6 +261,15 @@ class MemoryStoreRetrievalAdapter:
             vector_enabled=vector_enabled,
             hybrid_enabled=request.hybrid_enabled,
         )
+        if self._viewer is not None and callable(
+            getattr(self._memory_store, "search_items_for_viewer", None)
+        ):
+            return await self._search_for_viewer(
+                query,
+                limit,
+                mode,
+                request.min_score,
+            )
         return await self._cascade(
             self._effective_scopes(request),
             query,
@@ -267,6 +278,73 @@ class MemoryStoreRetrievalAdapter:
             request.min_score,
             soft_scope=self._soft_scope,
         )
+
+    async def _search_for_viewer(
+        self,
+        query: str,
+        limit: int,
+        mode: RetrievalMode,
+        min_score: float,
+    ) -> list[RetrievalResult]:
+        """Single V3 SQL visibility search (FTS + optional vector), ranked cleanly."""
+        from nahida_bot.agent.memory.visibility import item_visible_to_viewer
+        from nahida_bot.agent.retrieval.memory_ranking import MemoryCandidatePool
+
+        viewer = self._viewer
+        if viewer is None:
+            return []
+        fetch = min(max(limit * 4, 20), 100)
+        modes: tuple[RetrievalMode, ...] = (
+            ("fts", "vector")
+            if mode == "hybrid" and query
+            else (mode if query else "fts",)
+        )
+        candidates = MemoryCandidatePool(min_score)
+        provider = (
+            _QueryEmbedding(self._embedding_provider)
+            if self._embedding_provider is not None
+            else None
+        )
+        for search_mode in modes:
+            if search_mode == "vector":
+                vec_fn = getattr(
+                    self._memory_store, "search_items_vector_for_viewer", None
+                )
+                if not callable(vec_fn) or provider is None:
+                    continue
+                try:
+                    items = await cast(Any, vec_fn)(
+                        query,
+                        provider,
+                        viewer=viewer,
+                        limit=fetch,
+                        vector_index=self._vector_index,
+                    )
+                except Exception as exc:
+                    if "fts" not in modes:
+                        raise
+                    logger.warning(
+                        "memory.vector_lookup_failed", error_type=type(exc).__name__
+                    )
+                    continue
+                candidates.add(
+                    [
+                        _memory_item_to_retrieval(item, mode="vector")
+                        for item in items
+                        if item_visible_to_viewer(item, viewer)
+                    ]
+                )
+            else:
+                fts_fn = getattr(self._memory_store, "search_items_for_viewer")
+                items = await fts_fn(query, viewer=viewer, limit=fetch)
+                candidates.add(
+                    [
+                        _memory_item_to_retrieval(item, mode="fts")
+                        for item in items
+                        if item_visible_to_viewer(item, viewer)
+                    ]
+                )
+        return candidates.rank(query=query, limit=limit)
 
     @staticmethod
     def _effective_scopes(request: RetrievalRequest) -> list[RetrievalScope]:
@@ -663,6 +741,12 @@ def _memory_item_to_retrieval(item: Any, *, mode: RetrievalMode) -> RetrievalRes
         "kind": kind,
         "source": str(getattr(item, "source", "")),
         "sensitivity": str(getattr(item, "sensitivity", "")),
+        "visibility": str(getattr(item, "visibility", "shared")),
+        "about_type": str(getattr(item, "about_type", "unknown")),
+        "about_id": str(getattr(item, "about_id", "")),
+        "origin_chat_id": str(getattr(item, "origin_chat_id", "")),
+        "trust_tier": str(getattr(item, "trust_tier", "reported")),
+        "pinned": bool(getattr(item, "pinned", False)),
         "evidence": evidence,
         "created_at": item.created_at.isoformat()
         if getattr(item, "created_at", None)

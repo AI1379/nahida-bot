@@ -258,7 +258,7 @@ class TestContextBuilder:
             system_prompt="baseline", history_messages=history
         )
 
-        assert [item.role for item in result] == ["system", "system"]
+        assert [item.role for item in result] == ["system", "user"]
         assert result[1].source == "history_summary"
         assert "tool" not in [item.role for item in result]
 

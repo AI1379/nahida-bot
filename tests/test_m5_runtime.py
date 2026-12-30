@@ -148,9 +148,13 @@ def test_m5_live_hosts_publish_disable_reload_and_rollback(tmp_path):
                 assert last["version"] > off["version"] > first["version"]
                 assert last["calls"] == last["preparing"] == 0
                 assert marker["value"] not in json.dumps(last)
+    from nahida_bot.db.engine import _SCHEMA_MIGRATIONS
+
     with closing(sqlite3.connect(tmp_path / "nahida.db")) as db:
         assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
-        assert db.execute("SELECT version FROM schema_version").fetchone() == (33,)
+        assert db.execute("SELECT version FROM schema_version").fetchone() == (
+            len(_SCHEMA_MIGRATIONS),
+        )
         assert db.execute(
             "SELECT count(*) FROM plugin_data WHERE plugin_id='m5-probe'"
         ).fetchone() == (1,)

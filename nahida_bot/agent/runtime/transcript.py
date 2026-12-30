@@ -407,31 +407,25 @@ class TranscriptProjector:
         """
         if limit <= 0:
             return []
-        fetch_limit = max(20, limit) if group_window else limit
-        runs = await self._store.list_recent_transcripts(session_id, limit=fetch_limit)
-        if not runs:
-            return []
-        tool_capable = bool(capabilities is not None and capabilities.tool_calling)
-        blocks: list[tuple[datetime, list[ContextMessage]]] = []
-        for run in reversed(runs) if group_window else runs:
-            block = self._project_run(
-                run, since=since, tool_capable=tool_capable, group_window=group_window
-            )
-            if block is not None:
-                blocks.append(block)
-            if group_window and len(blocks) == limit:
-                break
+        blocks = await self.project_runs(
+            session_id,
+            capabilities=capabilities,
+            limit=limit,
+            since=since,
+            group_window=group_window,
+        )
         if not blocks:
             return []
-        if group_window:
-            blocks.reverse()
+        dated_blocks: list[tuple[datetime, list[ContextMessage]]] = [
+            (started, messages) for _, started, messages in blocks
+        ]
         # Merge external events between complete runs, never inside tool pairs.
-        blocks.extend(
+        dated_blocks.extend(
             (created_at, [message])
             for created_at, message in (events or [])
             if since is None or created_at >= since
         )
-        blocks.sort(key=lambda item: item[0])
+        dated_blocks.sort(key=lambda item: item[0])
         if include_timestamps:
             from nahida_bot.agent.compaction import HISTORY_TIMESTAMP
 
@@ -443,10 +437,40 @@ class TranscriptProjector:
                         HISTORY_TIMESTAMP: created_at.astimezone(UTC).isoformat(),
                     },
                 )
-                for created_at, block in blocks
+                for created_at, block in dated_blocks
                 for message in block
             ]
-        return [message for _, block in blocks for message in block]
+        return [message for _, block in dated_blocks for message in block]
+
+    async def project_runs(
+        self,
+        session_id: str,
+        *,
+        capabilities: "ModelCapabilities | None",
+        limit: int = 20,
+        since: datetime | None = None,
+        group_window: GroupReplayWindow | None = None,
+    ) -> list[tuple[str, datetime, list[ContextMessage]]]:
+        """Return projected runs as ``(run_id, started_at, messages)``, oldest-first."""
+        if limit <= 0:
+            return []
+        fetch_limit = max(20, limit) if group_window else limit
+        runs = await self._store.list_recent_transcripts(session_id, limit=fetch_limit)
+        if not runs:
+            return []
+        tool_capable = bool(capabilities is not None and capabilities.tool_calling)
+        blocks: list[tuple[str, datetime, list[ContextMessage]]] = []
+        for run in reversed(runs) if group_window else runs:
+            block = self._project_run(
+                run, since=since, tool_capable=tool_capable, group_window=group_window
+            )
+            if block is not None:
+                blocks.append((str(run.get("run_id") or ""), block[0], block[1]))
+            if group_window and len(blocks) == limit:
+                break
+        if group_window:
+            blocks.reverse()
+        return blocks
 
     def _project_run(
         self,

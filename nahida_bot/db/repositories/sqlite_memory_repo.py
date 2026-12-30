@@ -11,8 +11,29 @@ from typing import Any
 
 import aiosqlite
 
+from nahida_bot.agent.memory.visibility import MemoryViewer, build_visibility_sql
 from nahida_bot.db.engine import DatabaseEngine
 from nahida_bot.db.repositories.coordination import CoordinationConflict
+
+
+_ITEM_COLS = (
+    "item_id, scope_type, scope_id, kind, title, content, status, "
+    "confidence, importance, sensitivity, sensitivity_source, source, "
+    "evidence_json, metadata_json, created_at, updated_at, "
+    "parent_id, root_id, node_type, path, source_id, "
+    "visibility, about_type, about_id, origin_chat_id, trust_tier, pinned"
+)
+_ITEM_COLS_MI = ", ".join(f"mi.{col.strip()}" for col in _ITEM_COLS.split(","))
+
+
+_PORTABLE_SQL = (
+    "COALESCE(lower(trim(CAST(json_extract(metadata_json, '$.portable') AS TEXT))), '1') "
+    "NOT IN ('0', 'false', 'no', 'off')"
+)
+_PORTABLE_SQL_MI = (
+    "COALESCE(lower(trim(CAST(json_extract(mi.metadata_json, '$.portable') AS TEXT))), '1') "
+    "NOT IN ('0', 'false', 'no', 'off')"
+)
 
 
 def _utc_now_iso() -> str:
@@ -94,9 +115,7 @@ class SQLiteMemoryRepository:
                 "json_extract(metadata_json, '$.attribution.subject.kind') IN ('bot','environment','account','person','chat','relationship')"
             )
         if portable_only:
-            conditions.append(
-                "COALESCE(json_extract(metadata_json, '$.portable'), 1) != 0"
-            )
+            conditions.append(_PORTABLE_SQL)
         rows = await self._engine.fetch_all(
             "SELECT *, 0.0 AS score FROM memory_items WHERE "
             + " AND ".join(conditions)
@@ -114,13 +133,16 @@ class SQLiteMemoryRepository:
         session_id: str = "",
         expected_turn_id: int | None = None,
         last_turn_id: int = 0,
+        expected_reset_at: str | None = None,
+        required_turn_ids: list[int] | None = None,
+        approval_id: str | None = None,
         guard: Callable[[], None] | None = None,
     ) -> int:
         """Commit a prepared batch and its checkpoint together; -1 is stale."""
         async with self._engine.write_transaction(guard=guard):
             metadata = (
                 await self.get_session_metadata(session_id)
-                if expected_turn_id is not None
+                if expected_turn_id is not None or expected_reset_at is not None
                 else {}
             )
             if (
@@ -129,13 +151,39 @@ class SQLiteMemoryRepository:
                 != expected_turn_id
             ):
                 return -1
+            if (
+                expected_reset_at is not None
+                and str(metadata.get("history_reset_at") or "") != expected_reset_at
+            ):
+                return -1
+            if required_turn_ids:
+                unique_ids = list(dict.fromkeys(required_turn_ids))
+                placeholders = ",".join("?" for _ in unique_ids)
+                row = await self._engine.fetch_one(
+                    f"SELECT COUNT(*) AS cnt FROM memory_turns "
+                    f"WHERE session_id = ? AND id IN ({placeholders})",
+                    (session_id, *unique_ids),
+                )
+                if row is None or int(row["cnt"]) != len(unique_ids):
+                    return -1
             for item_id in archives:
-                active = await self._engine.fetch_one(
-                    "SELECT item_id FROM memory_items WHERE item_id=? AND status='active'",
+                target = await self._engine.fetch_one(
+                    "SELECT status FROM memory_items WHERE item_id=?",
                     (item_id,),
                 )
-                if active is None:
+                if approval_id is not None:
+                    if target is None or target["status"] not in {"active", "archived"}:
+                        raise ValueError("Archive candidate has no valid target")
+                elif target is None or target["status"] != "active":
                     return -1
+            if approval_id is not None:
+                claim = await self._engine.execute(
+                    "UPDATE memory_candidates SET status='accepted', updated_at=? "
+                    "WHERE candidate_id=? AND status='pending'",
+                    (_utc_now_iso(), approval_id),
+                )
+                if claim.rowcount != 1:
+                    raise ValueError(f"Candidate {approval_id} is no longer pending")
             if guard is not None:
                 guard()
             for item in items:
@@ -171,6 +219,7 @@ class SQLiteMemoryRepository:
                     memory_dream_last_turn_id=last_turn_id,
                     memory_dream_last_at=_utc_now_iso(),
                     memory_dream_error="",
+                    memory_dream_retry_at="",
                 )
                 cursor = await self._engine.execute(
                     "UPDATE sessions SET metadata_json=? WHERE session_id=?",
@@ -203,10 +252,30 @@ class SQLiteMemoryRepository:
             "node_type",
             "path",
             "source_id",
+            "visibility",
+            "about_type",
+            "about_id",
+            "origin_chat_id",
+            "trust_tier",
+            "pinned",
+        )
+        defaults: dict[str, Any] = {
+            "visibility": "shared",
+            "about_type": "unknown",
+            "about_id": "",
+            "origin_chat_id": "",
+            "trust_tier": "reported",
+            "pinned": 0,
+        }
+        values = tuple(
+            int(bool(item.get(name, 0)))
+            if name == "pinned"
+            else item.get(name, defaults.get(name))
+            for name in columns
         )
         await self._engine.execute(
             f"INSERT INTO memory_items ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
-            tuple(item[name] for name in columns),
+            values,
         )
         await self._engine.execute(
             "INSERT INTO memory_item_fts (item_id, scope_type, scope_id, title_index, content_index) VALUES (?, ?, ?, ?, ?)",
@@ -265,13 +334,20 @@ class SQLiteMemoryRepository:
         source: str = "",
         metadata: dict[str, Any] | None = None,
         keywords: list[str] | None = None,
+        created_at: str | None = None,
     ) -> int:
         """Store a conversation turn and return its auto-generated id."""
         metadata_json = json.dumps(metadata, ensure_ascii=False) if metadata else None
 
         async with self._engine.write_transaction():
             return await self._insert_turn(
-                session_id, role, content, source, metadata_json, keywords
+                session_id,
+                role,
+                content,
+                source,
+                metadata_json,
+                keywords,
+                created_at=created_at,
             )
 
     async def _insert_turn(
@@ -282,12 +358,15 @@ class SQLiteMemoryRepository:
         source: str,
         metadata_json: str | None,
         keywords: list[str] | None,
+        *,
+        created_at: str | None = None,
     ) -> int:
+        ts = created_at or _utc_now_iso()
         cursor = await self._engine.execute(
             "INSERT INTO memory_turns "
             "(session_id, role, content, source, metadata_json, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (session_id, role, content, source, metadata_json, _utc_now_iso()),
+            (session_id, role, content, source, metadata_json, ts),
         )
         if cursor.rowcount != 1 or cursor.lastrowid is None:
             raise RuntimeError("Missing turn insert receipt")
@@ -606,6 +685,8 @@ class SQLiteMemoryRepository:
                 guard()
             metadata.pop("context_compaction", None)
             metadata["history_reset_at"] = _utc_now_iso()
+            metadata.pop("memory_dream_retry_at", None)
+            metadata.pop("memory_dream_error", None)
             await self._engine.execute(
                 "UPDATE sessions SET metadata_json = ? WHERE session_id = ?",
                 (json.dumps(metadata, ensure_ascii=False), session_id),
@@ -624,6 +705,52 @@ class SQLiteMemoryRepository:
         results: list[dict[str, Any]] = []
         for row in rows:
             d: dict[str, Any] = dict(row)
+            metadata_raw = d.pop("metadata_json", None)
+            if isinstance(metadata_raw, str):
+                try:
+                    d["metadata"] = json.loads(metadata_raw)
+                except (json.JSONDecodeError, ValueError):
+                    d["metadata"] = {}
+            else:
+                d["metadata"] = {}
+            results.append(d)
+        return results
+
+    async def list_sessions_pending_dream(
+        self, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """List sessions that actually have turns beyond their dream cursor.
+
+        Filters BEFORE applying LIMIT and orders fairly by oldest pending turn
+        so older sessions are never starved by newly created empty sessions.
+        """
+        rows = await self._engine.fetch_all(
+            "SELECT s.session_id, s.workspace_id, s.created_at, "
+            "s.last_active_at, s.metadata_json, "
+            "(SELECT COUNT(*) FROM memory_turns t WHERE t.session_id = s.session_id) AS turn_count, "
+            "(SELECT MIN(t.created_at) FROM memory_turns t "
+            " WHERE t.session_id = s.session_id "
+            " AND t.id > COALESCE(CAST(json_extract(s.metadata_json, '$.memory_dream_last_turn_id') AS INTEGER), 0)"
+            ") AS oldest_pending_at "
+            "FROM sessions s "
+            "WHERE EXISTS ("
+            "  SELECT 1 FROM memory_turns t "
+            "  WHERE t.session_id = s.session_id "
+            "  AND t.id > COALESCE(CAST(json_extract(s.metadata_json, '$.memory_dream_last_turn_id') AS INTEGER), 0)"
+            ") "
+            "AND COALESCE(julianday(json_extract(s.metadata_json, '$.memory_dream_retry_at')), 0) <= julianday('now') "
+            # Retry behind already waiting work, even when the scheduler's
+            # interval exceeds backoff. Legacy errors have no retry timestamp.
+            "ORDER BY CASE WHEN COALESCE(json_extract(s.metadata_json, '$.memory_dream_error'), '') <> '' "
+            "THEN COALESCE(julianday(json_extract(s.metadata_json, '$.memory_dream_retry_at')), julianday('now')) "
+            "ELSE julianday(oldest_pending_at) END, s.session_id ASC "
+            "LIMIT ?",
+            (limit,),
+        )
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            d: dict[str, Any] = dict(row)
+            d.pop("oldest_pending_at", None)
             metadata_raw = d.pop("metadata_json", None)
             if isinstance(metadata_raw, str):
                 try:
@@ -771,6 +898,12 @@ class SQLiteMemoryRepository:
         node_type: str = "leaf",
         path: str = "",
         source_id: str = "",
+        visibility: str = "shared",
+        about_type: str = "unknown",
+        about_id: str = "",
+        origin_chat_id: str = "",
+        trust_tier: str = "reported",
+        pinned: bool = False,
     ) -> str:
         """Store a durable memory item and its FTS index row."""
         now_iso = _utc_now_iso()
@@ -798,6 +931,12 @@ class SQLiteMemoryRepository:
             node_type=node_type,
             path=path,
             source_id=source_id,
+            visibility=visibility,
+            about_type=about_type,
+            about_id=about_id,
+            origin_chat_id=origin_chat_id,
+            trust_tier=trust_tier,
+            pinned=int(bool(pinned)),
             title_index=title_index,
             content_index=content_index,
         )
@@ -821,7 +960,7 @@ class SQLiteMemoryRepository:
             filters.extend(
                 [
                     "mi.sensitivity != 'secret_like'",
-                    "COALESCE(json_extract(mi.metadata_json,'$.portable'),1) != 0",
+                    _PORTABLE_SQL_MI,
                 ]
             )
         if scope_type is not None:
@@ -832,10 +971,7 @@ class SQLiteMemoryRepository:
             params.append(scope_id)
         params.append(limit)
         rows = await self._engine.fetch_all(
-            "SELECT mi.item_id, mi.scope_type, mi.scope_id, mi.kind, mi.title, "
-            "mi.content, mi.status, mi.confidence, mi.importance, mi.sensitivity, "
-            "mi.sensitivity_source, mi.source, mi.evidence_json, mi.metadata_json, mi.created_at, "
-            "mi.updated_at, bm25(memory_item_fts) AS score "
+            f"SELECT {_ITEM_COLS_MI}, bm25(memory_item_fts) AS score "
             "FROM memory_item_fts "
             "JOIN memory_items mi ON mi.item_id = memory_item_fts.item_id "
             f"WHERE {' AND '.join(filters)} "
@@ -863,9 +999,7 @@ class SQLiteMemoryRepository:
             params.append(scope_id)
         params.append(limit)
         rows = await self._engine.fetch_all(
-            "SELECT item_id, scope_type, scope_id, kind, title, content, status, "
-            "confidence, importance, sensitivity, sensitivity_source, source, evidence_json, "
-            "metadata_json, created_at, updated_at, 0.0 AS score "
+            f"SELECT {_ITEM_COLS}, 0.0 AS score "
             "FROM memory_items "
             f"WHERE {' AND '.join(filters)} "
             "ORDER BY importance DESC, updated_at DESC LIMIT ?",
@@ -880,19 +1014,9 @@ class SQLiteMemoryRepository:
         scope_id: str,
         limit: int = 40,
     ) -> list[dict[str, Any]]:
-        """List recent active PUBLIC items for a scope (Markdown projection).
-
-        Mirrors :meth:`list_memory_items` but restricts to ``sensitivity =
-        'public'`` at the SQL layer so the derived workspace Markdown projection
-        (the agent's grep-fallback recall surface) can never starve on, or leak,
-        restricted items: the filter happens before the LIMIT, so a heap of
-        private/secret_like items at the top can't crowd public items out of the
-        projection budget.
-        """
+        """List recent active PUBLIC items for a scope (Markdown projection)."""
         rows = await self._engine.fetch_all(
-            "SELECT item_id, scope_type, scope_id, kind, title, content, status, "
-            "confidence, importance, sensitivity, sensitivity_source, source, evidence_json, "
-            "metadata_json, created_at, updated_at, 0.0 AS score "
+            f"SELECT {_ITEM_COLS}, 0.0 AS score "
             "FROM memory_items "
             "WHERE status = 'active' AND sensitivity = 'public' "
             "AND scope_type = ? AND scope_id = ? "
@@ -911,10 +1035,7 @@ class SQLiteMemoryRepository:
     ) -> list[dict[str, Any]]:
         """FTS search active PUBLIC items within one exact scope."""
         rows = await self._engine.fetch_all(
-            "SELECT mi.item_id, mi.scope_type, mi.scope_id, mi.kind, mi.title, "
-            "mi.content, mi.status, mi.confidence, mi.importance, mi.sensitivity, "
-            "mi.sensitivity_source, mi.source, mi.evidence_json, mi.metadata_json, "
-            "mi.created_at, mi.updated_at, bm25(memory_item_fts) AS score "
+            f"SELECT {_ITEM_COLS_MI}, bm25(memory_item_fts) AS score "
             "FROM memory_item_fts "
             "JOIN memory_items mi ON mi.item_id = memory_item_fts.item_id "
             "WHERE memory_item_fts MATCH ? AND mi.status = 'active' "
@@ -932,24 +1053,15 @@ class SQLiteMemoryRepository:
         limit: int = 10,
         attributed_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """FTS5 search across all scopes for public, portable items.
-
-        The soft-scope cascade (Piece A2) calls this to admit cross-scope
-        recall while guaranteeing restricted items and public items explicitly
-        marked ``metadata.portable=false`` never enter the result set. Both
-        filters are enforced here before LIMIT, not only in Python.
-        """
+        """FTS5 search across all scopes for public, portable items."""
         rows = await self._engine.fetch_all(
-            "SELECT mi.item_id, mi.scope_type, mi.scope_id, mi.kind, mi.title, "
-            "mi.content, mi.status, mi.confidence, mi.importance, mi.sensitivity, "
-            "mi.sensitivity_source, mi.source, mi.evidence_json, mi.metadata_json, mi.created_at, "
-            "mi.updated_at, bm25(memory_item_fts) AS score "
+            f"SELECT {_ITEM_COLS_MI}, bm25(memory_item_fts) AS score "
             "FROM memory_item_fts "
             "JOIN memory_items mi ON mi.item_id = memory_item_fts.item_id "
             "WHERE memory_item_fts MATCH ? "
             "AND mi.status = 'active' "
             "AND mi.sensitivity = 'public' "
-            "AND COALESCE(json_extract(mi.metadata_json, '$.portable'), 1) != 0 "
+            f"AND {_PORTABLE_SQL_MI} "
             "AND (? = 0 OR json_extract(mi.metadata_json, '$.attribution.subject.kind') IN ('bot','environment','account','person','chat','relationship')) "
             "ORDER BY score ASC, mi.importance DESC, mi.updated_at DESC "
             "LIMIT ?",
@@ -963,39 +1075,198 @@ class SQLiteMemoryRepository:
         limit: int = 100,
         attributed_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """List recent active public, portable items across all scopes.
-
-        The empty-query fallback for the soft-scope cascade — mirrors
-        ``list_memory_items`` but drops the scope filter and restricts to
-        ``sensitivity = 'public'`` and excludes ``metadata.portable=false``.
-        """
+        """List recent active public, portable items across all scopes."""
         rows = await self._engine.fetch_all(
-            "SELECT item_id, scope_type, scope_id, kind, title, content, status, "
-            "confidence, importance, sensitivity, sensitivity_source, source, evidence_json, "
-            "metadata_json, created_at, updated_at, 0.0 AS score "
+            f"SELECT {_ITEM_COLS}, 0.0 AS score "
             "FROM memory_items "
             "WHERE status = 'active' AND sensitivity = 'public' "
-            "AND COALESCE(json_extract(metadata_json, '$.portable'), 1) != 0 "
-            "AND (? = 0 OR json_extract(mi.metadata_json, '$.attribution.subject.kind') IN ('bot','environment','account','person','chat','relationship')) "
+            f"AND {_PORTABLE_SQL} "
+            "AND (? = 0 OR json_extract(metadata_json, '$.attribution.subject.kind') IN ('bot','environment','account','person','chat','relationship')) "
             "ORDER BY importance DESC, updated_at DESC LIMIT ?",
             (int(attributed_only), limit),
         )
         return [self._memory_item_row_to_dict(row) for row in rows]
+
+    async def search_memory_items_for_viewer(
+        self,
+        fts_query: str,
+        *,
+        viewer: MemoryViewer,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """FTS5 search enforcing the single V3 4-value visibility predicate BEFORE LIMIT."""
+        vis_sql, vis_params = build_visibility_sql(viewer, table_alias="mi")
+        rows = await self._engine.fetch_all(
+            f"SELECT {_ITEM_COLS_MI}, bm25(memory_item_fts) AS score "
+            "FROM memory_item_fts "
+            "JOIN memory_items mi ON mi.item_id = memory_item_fts.item_id "
+            f"WHERE memory_item_fts MATCH ? AND mi.status = 'active' AND {vis_sql} "
+            "ORDER BY score ASC, mi.importance DESC, mi.updated_at DESC "
+            "LIMIT ?",
+            (fts_query, *vis_params, limit),
+        )
+        return [self._memory_item_row_to_dict(row) for row in rows]
+
+    async def list_memory_items_for_viewer(
+        self,
+        *,
+        viewer: MemoryViewer,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List active items enforcing the V3 visibility predicate BEFORE LIMIT."""
+        vis_sql, vis_params = build_visibility_sql(viewer)
+        rows = await self._engine.fetch_all(
+            f"SELECT {_ITEM_COLS}, 0.0 AS score "
+            "FROM memory_items "
+            f"WHERE status = 'active' AND {vis_sql} "
+            "ORDER BY importance DESC, updated_at DESC LIMIT ?",
+            (*vis_params, limit),
+        )
+        return [self._memory_item_row_to_dict(row) for row in rows]
+
+    async def search_memory_literal_for_viewer(
+        self,
+        query: str,
+        *,
+        viewer: MemoryViewer,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Literal substring fallback enforcing V3 visibility BEFORE LIMIT."""
+        vis_sql, vis_params = build_visibility_sql(viewer)
+        rows = await self._engine.fetch_all(
+            f"SELECT {_ITEM_COLS}, 0.0 AS score "
+            "FROM memory_items "
+            f"WHERE status = 'active' AND {vis_sql} "
+            "AND (instr(lower(content), lower(?)) > 0 OR instr(lower(title), lower(?)) > 0) "
+            "ORDER BY importance DESC, updated_at DESC LIMIT ?",
+            (*vis_params, query, query, limit),
+        )
+        return [self._memory_item_row_to_dict(row) for row in rows]
+
+    async def list_memory_embeddings_for_viewer(
+        self,
+        *,
+        provider_id: str,
+        model: str,
+        dimensions: int,
+        viewer: MemoryViewer,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        """List embeddings for active items visible to *viewer* (filtered BEFORE LIMIT)."""
+        vis_sql, vis_params = build_visibility_sql(viewer, table_alias="mi")
+        rows = await self._engine.fetch_all(
+            "SELECT me.embedding_id, me.item_id, me.provider_id, me.model, "
+            "me.dimensions, me.content_hash, me.embedding_json, me.created_at "
+            "FROM memory_embeddings me "
+            "JOIN memory_items mi ON mi.item_id = me.item_id "
+            f"WHERE mi.status = 'active' AND {vis_sql} "
+            "AND me.provider_id = ? AND me.model = ? AND me.dimensions = ? "
+            "AND me.content_hash = memory_embedding_hash(mi.title, mi.content) "
+            "ORDER BY me.created_at DESC LIMIT ?",
+            (*vis_params, provider_id, model, dimensions, limit),
+        )
+        return [self._memory_embedding_row_to_dict(row) for row in rows]
+
+    async def select_working_profile_items(
+        self,
+        *,
+        viewer: MemoryViewer,
+        subject_pairs: list[tuple[str, str]],
+        limit_addresses: int = 20,
+        limit_pinned: int = 10,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Deterministically fetch (address_preferences, pinned_cards) for Working Profile."""
+        vis_sql, vis_params = build_visibility_sql(viewer)
+        person_pairs = [
+            (kind, sid)
+            for kind, sid in dict.fromkeys(subject_pairs)
+            if kind in {"account", "person"} and sid
+        ]
+
+        address_rows: list[aiosqlite.Row] = []
+        if person_pairs and limit_addresses > 0:
+            subj_clauses: list[str] = []
+            subj_params: list[Any] = []
+            for kind, sid in person_pairs:
+                subj_clauses.append("(about_type = ? AND about_id = ?)")
+                subj_params.extend((kind, sid))
+            address_rows = await self._engine.fetch_all(
+                f"SELECT {_ITEM_COLS}, 0.0 AS score FROM memory_items "
+                f"WHERE status = 'active' AND {vis_sql} "
+                "AND (json_extract(metadata_json, '$.preference_key') = 'address' "
+                "     OR json_extract(metadata_json, '$.relation') = 'alias') "
+                f"AND ({' OR '.join(subj_clauses)}) "
+                "ORDER BY CASE WHEN (visibility = 'chat_local' AND origin_chat_id = ?) "
+                "                OR (scope_type = 'chat' AND scope_id = ?) THEN 0 ELSE 1 END ASC, "
+                "updated_at DESC, item_id ASC LIMIT ?",
+                (
+                    *vis_params,
+                    *subj_params,
+                    viewer.chat_id,
+                    viewer.chat_id,
+                    min(limit_addresses, 50),
+                ),
+            )
+
+        pinned_rows: list[aiosqlite.Row] = []
+        if limit_pinned > 0:
+            pin_clauses: list[str] = []
+            pin_params: list[Any] = []
+            for kind, sid in dict.fromkeys(subject_pairs):
+                if not sid:
+                    continue
+                if kind in {"account", "person"}:
+                    pin_clauses.append("(about_type = ? AND about_id = ?)")
+                    pin_params.extend((kind, sid))
+                    pin_clauses.append(
+                        "(about_type = 'relationship' AND instr(',' || about_id || ',', ',' || ? || ',') > 0)"
+                    )
+                    pin_params.append(f"{kind}:{sid}")
+                elif kind == "chat":
+                    pin_clauses.append("(about_type = 'chat' AND about_id = ?)")
+                    pin_params.append(sid)
+            if viewer.chat_id:
+                pin_clauses.append(
+                    "(origin_chat_id = ? AND about_type IN ('chat', 'unknown'))"
+                )
+                pin_params.append(viewer.chat_id)
+            if pin_clauses:
+                pinned_rows = await self._engine.fetch_all(
+                    f"SELECT {_ITEM_COLS}, 0.0 AS score FROM memory_items "
+                    f"WHERE status = 'active' AND pinned = 1 AND {vis_sql} "
+                    "AND COALESCE(json_extract(metadata_json, '$.preference_key'), '') != 'address' "
+                    "AND COALESCE(json_extract(metadata_json, '$.relation'), '') != 'alias' "
+                    f"AND ({' OR '.join(pin_clauses)}) "
+                    "ORDER BY CASE WHEN origin_chat_id = ? THEN 0 ELSE 1 END ASC, "
+                    "importance DESC, updated_at DESC, item_id ASC LIMIT ?",
+                    (*vis_params, *pin_params, viewer.chat_id, min(limit_pinned, 50)),
+                )
+
+        return (
+            [self._memory_item_row_to_dict(row) for row in address_rows],
+            [self._memory_item_row_to_dict(row) for row in pinned_rows],
+        )
+
+    async def update_memory_item_pinned(self, item_id: str, pinned: bool) -> bool:
+        """Toggle Working Profile pin state on an active memory item."""
+        now_iso = _utc_now_iso()
+        async with self._engine.write_lock:
+            cursor = await self._engine.execute(
+                "UPDATE memory_items SET pinned = ?, updated_at = ? "
+                "WHERE item_id = ? AND status = 'active'",
+                (int(bool(pinned)), now_iso, item_id),
+            )
+            await self._engine.db.commit()
+        return cursor.rowcount > 0
 
     async def list_memory_items_all_scopes(
         self,
         *,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """List recent active durable memory items across all scopes.
-
-        Used for embedding refresh so chat-scoped items are covered, not just
-        the legacy global scope.
-        """
+        """List recent active durable memory items across all scopes."""
         rows = await self._engine.fetch_all(
-            "SELECT item_id, scope_type, scope_id, kind, title, content, status, "
-            "confidence, importance, sensitivity, sensitivity_source, source, evidence_json, "
-            "metadata_json, created_at, updated_at, 0.0 AS score "
+            f"SELECT {_ITEM_COLS}, 0.0 AS score "
             "FROM memory_items "
             "WHERE status = 'active' "
             "ORDER BY importance DESC, updated_at DESC LIMIT ?",
@@ -1024,9 +1295,7 @@ class SQLiteMemoryRepository:
             return []
         placeholders = ",".join("?" for _ in item_ids)
         rows = await self._engine.fetch_all(
-            "SELECT item_id, scope_type, scope_id, kind, title, content, status, "
-            "confidence, importance, sensitivity, sensitivity_source, source, evidence_json, "
-            "metadata_json, created_at, updated_at, 0.0 AS score "
+            f"SELECT {_ITEM_COLS}, 0.0 AS score "
             f"FROM memory_items WHERE status = 'active' AND item_id IN ({placeholders})",
             tuple(item_ids),
         )
@@ -1064,6 +1333,7 @@ class SQLiteMemoryRepository:
         dimensions: int,
         content_hash: str,
         embedding: list[float],
+        indexed: bool = False,
     ) -> str:
         """Insert or update a persisted memory embedding."""
         now_iso = _utc_now_iso()
@@ -1072,13 +1342,14 @@ class SQLiteMemoryRepository:
             await self._engine.execute(
                 "INSERT INTO memory_embeddings "
                 "(embedding_id, item_id, provider_id, model, dimensions, "
-                "content_hash, embedding_json, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "content_hash, embedding_json, created_at, indexed) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(item_id, provider_id, model, content_hash) "
                 "DO UPDATE SET embedding_id = excluded.embedding_id, "
                 "embedding_json = excluded.embedding_json, "
                 "dimensions = excluded.dimensions, "
-                "created_at = excluded.created_at",
+                "created_at = excluded.created_at, "
+                "indexed = excluded.indexed",
                 (
                     embedding_id,
                     item_id,
@@ -1088,10 +1359,124 @@ class SQLiteMemoryRepository:
                     content_hash,
                     embedding_json,
                     now_iso,
+                    int(indexed),
                 ),
             )
             await self._engine.db.commit()
         return embedding_id
+
+    async def mark_memory_embeddings_indexed(self, embedding_ids: list[str]) -> None:
+        """Mark persisted memory embeddings as synced to the active vector index."""
+        if not embedding_ids:
+            return
+        placeholders = ",".join("?" for _ in embedding_ids)
+        async with self._engine.write_lock:
+            await self._engine.execute(
+                f"UPDATE memory_embeddings SET indexed = 1 WHERE embedding_id IN ({placeholders})",
+                tuple(embedding_ids),
+            )
+            await self._engine.db.commit()
+
+    async def list_unindexed_memory_embeddings(
+        self,
+        *,
+        provider_id: str,
+        model: str,
+        dimensions: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List active persisted embeddings not yet confirmed in the vector index."""
+        filters = [
+            "mi.status = 'active'",
+            "me.provider_id = ?",
+            "me.model = ?",
+            "me.indexed = 0",
+            "me.content_hash = memory_embedding_hash(mi.title, mi.content)",
+        ]
+        params: list[Any] = [provider_id, model]
+        if dimensions > 0:
+            filters.append("me.dimensions = ?")
+            params.append(dimensions)
+        params.append(limit)
+        rows = await self._engine.fetch_all(
+            "SELECT me.embedding_id, me.item_id, me.provider_id, me.model, "
+            "me.dimensions, me.content_hash, me.embedding_json, me.created_at "
+            "FROM memory_embeddings me "
+            "JOIN memory_items mi ON mi.item_id = me.item_id "
+            f"WHERE {' AND '.join(filters)} "
+            "ORDER BY me.created_at ASC LIMIT ?",
+            tuple(params),
+        )
+        return [self._memory_embedding_row_to_dict(row) for row in rows]
+
+    async def filter_embedding_ids_for_model(
+        self,
+        embedding_ids: list[str],
+        *,
+        provider_id: str,
+        model: str,
+        dimensions: int,
+    ) -> set[str]:
+        """Return only embedding_ids that belong to the given vector space."""
+        if not embedding_ids:
+            return set()
+        unique = list(dict.fromkeys(embedding_ids))
+        placeholders = ",".join("?" for _ in unique)
+        rows = await self._engine.fetch_all(
+            "SELECT me.embedding_id FROM memory_embeddings me "
+            "JOIN memory_items mi ON mi.item_id = me.item_id "
+            f"WHERE me.embedding_id IN ({placeholders}) "
+            "AND me.provider_id = ? AND me.model = ? AND me.dimensions = ? "
+            "AND mi.status = 'active' AND me.content_hash = memory_embedding_hash(mi.title, mi.content)",
+            (*unique, provider_id, model, dimensions),
+        )
+        return {str(row["embedding_id"]) for row in rows}
+
+    async def list_memory_items_needing_embedding(
+        self,
+        *,
+        provider_id: str,
+        model: str,
+        dimensions: int = 0,
+        scope_type: str | None = None,
+        scope_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List active items lacking an embedding for (provider, model, dimensions).
+
+        Excludes already-embedded items at the SQL layer BEFORE LIMIT so lower
+        importance items beyond the batch size are never starved.
+        """
+        filters = ["mi.status = 'active'"]
+        params: list[Any] = []
+        if scope_type is not None:
+            filters.append("mi.scope_type = ?")
+            params.append(scope_type)
+        if scope_id is not None:
+            filters.append("mi.scope_id = ?")
+            params.append(scope_id)
+        dim_clause = " AND me.dimensions = ?" if dimensions > 0 else ""
+        filters.append(
+            "NOT EXISTS ("
+            "  SELECT 1 FROM memory_embeddings me "
+            "  WHERE me.item_id = mi.item_id "
+            "  AND me.provider_id = ? AND me.model = ?"
+            f"{dim_clause}"
+            "  AND me.content_hash = memory_embedding_hash(mi.title, mi.content)"
+            ")"
+        )
+        params.extend((provider_id, model))
+        if dimensions > 0:
+            params.append(dimensions)
+        params.append(limit)
+        rows = await self._engine.fetch_all(
+            f"SELECT {_ITEM_COLS_MI}, 0.0 AS score "
+            "FROM memory_items mi "
+            f"WHERE {' AND '.join(filters)} "
+            "ORDER BY mi.importance DESC, mi.updated_at DESC, mi.item_id ASC LIMIT ?",
+            tuple(params),
+        )
+        return [self._memory_item_row_to_dict(row) for row in rows]
 
     async def list_memory_embeddings(
         self,
@@ -1112,6 +1497,7 @@ class SQLiteMemoryRepository:
             "WHERE mi.status = 'active' "
             "AND mi.scope_type = ? AND mi.scope_id = ? "
             "AND me.provider_id = ? AND me.model = ? AND me.dimensions = ? "
+            "AND me.content_hash = memory_embedding_hash(mi.title, mi.content) "
             "ORDER BY me.created_at DESC LIMIT ?",
             (scope_type, scope_id, provider_id, model, dimensions, limit),
         )
@@ -1122,20 +1508,21 @@ class SQLiteMemoryRepository:
         *,
         provider_id: str,
         model: str,
+        dimensions: int = 0,
     ) -> set[tuple[str, str]]:
-        """Return persisted ``(item_id, content_hash)`` keys for a provider+model.
-
-        Used to skip memory items whose current content already has a vector for
-        this provider and model, so the scheduled embedding refresh is incremental
-        instead of re-embedding every item on every run. Keys are not filtered to
-        active items on purpose: an archived item's stale key simply never matches
-        a live item id.
-        """
-        rows = await self._engine.fetch_all(
-            "SELECT item_id, content_hash FROM memory_embeddings "
-            "WHERE provider_id = ? AND model = ?",
-            (provider_id, model),
-        )
+        """Return persisted ``(item_id, content_hash)`` keys for a provider+model(+dim)."""
+        if dimensions > 0:
+            rows = await self._engine.fetch_all(
+                "SELECT item_id, content_hash FROM memory_embeddings "
+                "WHERE provider_id = ? AND model = ? AND dimensions = ?",
+                (provider_id, model, dimensions),
+            )
+        else:
+            rows = await self._engine.fetch_all(
+                "SELECT item_id, content_hash FROM memory_embeddings "
+                "WHERE provider_id = ? AND model = ?",
+                (provider_id, model),
+            )
         return {(str(row["item_id"]), str(row["content_hash"])) for row in rows}
 
     async def delete_memory_embeddings_for_item(self, item_id: str) -> int:
@@ -1224,19 +1611,38 @@ class SQLiteMemoryRepository:
         )
         return [self._memory_candidate_row_to_dict(row) for row in rows]
 
+    async def get_memory_candidate(self, candidate_id: str) -> dict[str, Any] | None:
+        """Return a single consolidation candidate by ID."""
+        row = await self._engine.fetch_one(
+            "SELECT candidate_id, scope_type, scope_id, kind, title, content, "
+            "status, confidence, evidence_json, metadata_json, created_at, "
+            "updated_at FROM memory_candidates WHERE candidate_id = ?",
+            (candidate_id,),
+        )
+        return self._memory_candidate_row_to_dict(row) if row is not None else None
+
     async def update_memory_candidate_status(
         self,
         candidate_id: str,
         status: str,
+        *,
+        expected_status: str | None = None,
     ) -> bool:
-        """Update a consolidation candidate status."""
+        """Update a consolidation candidate status, optionally guarding current status."""
         now_iso = _utc_now_iso()
         async with self._engine.write_lock:
-            cursor = await self._engine.execute(
-                "UPDATE memory_candidates SET status = ?, updated_at = ? "
-                "WHERE candidate_id = ?",
-                (status, now_iso, candidate_id),
-            )
+            if expected_status is not None:
+                cursor = await self._engine.execute(
+                    "UPDATE memory_candidates SET status = ?, updated_at = ? "
+                    "WHERE candidate_id = ? AND status = ?",
+                    (status, now_iso, candidate_id, expected_status),
+                )
+            else:
+                cursor = await self._engine.execute(
+                    "UPDATE memory_candidates SET status = ?, updated_at = ? "
+                    "WHERE candidate_id = ?",
+                    (status, now_iso, candidate_id),
+                )
             await self._engine.db.commit()
         return cursor.rowcount > 0
 

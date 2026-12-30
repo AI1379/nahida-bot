@@ -99,6 +99,11 @@ class SessionHistoryCompactor:
                 or state.get("memory_revision") != await self._memory_revision()
             ):
                 return "", ""
+            meta = await self.memory.get_session_meta(scope.session_id)
+            if str(state.get("history_reset_at") or "") != str(
+                meta.get("history_reset_at") or ""
+            ):
+                return "", ""
             if (
                 state.get("mode") != scope.mode
                 or state.get("scope_start") != scope.scope_start
@@ -189,12 +194,32 @@ class SessionHistoryCompactor:
         try:
             if revision != await self._memory_revision():
                 return False
+            meta = await self.memory.get_session_meta(scope.session_id)
+            existing = meta.get(_STATE_KEY)
+            reset_at = str(meta.get("history_reset_at") or "")
+            if isinstance(existing, dict) and (
+                existing.get("format_version") == _FORMAT_VERSION
+                and existing.get("memory_revision") == revision
+                and existing.get("mode") == scope.mode
+                and existing.get("scope_start") == scope.scope_start
+                and str(existing.get("history_reset_at") or "") == reset_at
+            ):
+                existing_through = existing.get("through")
+                if isinstance(existing_through, str) and existing_through:
+                    try:
+                        if datetime.fromisoformat(through).astimezone(
+                            UTC
+                        ) <= datetime.fromisoformat(existing_through).astimezone(UTC):
+                            return False
+                    except ValueError:
+                        pass
             await self.memory.update_session_meta(
                 scope.session_id,
                 {
                     _STATE_KEY: {
                         "format_version": _FORMAT_VERSION,
                         "memory_revision": revision,
+                        "history_reset_at": reset_at,
                         "mode": scope.mode,
                         "scope_start": scope.scope_start,
                         "through": through,

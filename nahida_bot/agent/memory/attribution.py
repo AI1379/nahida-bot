@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, TYPE_CHECKING
@@ -12,6 +13,19 @@ from nahida_bot.agent.memory.subjects import MemorySubject
 
 if TYPE_CHECKING:
     from nahida_bot.core.context import SessionContext
+
+NON_HUMAN_EVIDENCE_SOURCES = frozenset(
+    {"cron_trigger", "scheduler", "proactive_join", "system", "internal_system"}
+)
+
+
+def is_human_evidence(ref: "EvidenceRef") -> bool:
+    """True only for genuine human inbound utterances, never cron/system prompts."""
+    return (
+        ref.role == "user"
+        and bool(ref.account_key)
+        and ref.source not in NON_HUMAN_EVIDENCE_SOURCES
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +41,17 @@ class EvidenceRef:
     role: str
     source: str = ""
 
+    def canonical_key(self) -> tuple[str, ...]:
+        """Stable identity for one platform utterance across tool and dream paths."""
+        if self.message_id:
+            return (
+                "msg",
+                self.chat_id or self.session_id,
+                self.account_key,
+                self.message_id,
+            )
+        return ("turn", self.session_id, str(self.turn_id), self.account_key)
+
     @classmethod
     def from_record(cls, record: MemoryRecord) -> EvidenceRef:
         metadata = record.turn.metadata or {}
@@ -40,6 +65,13 @@ class EvidenceRef:
         channel = chat_id.split(":", 1)[0] if chat_id else ""
         sender = str(context.get("sender_id") or "")
         account = f"{channel}:user:{sender}" if channel and sender else ""
+        raw_ts = context.get("timestamp")
+        event_timestamp = record.turn.created_at.isoformat()
+        if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+            try:
+                event_timestamp = datetime.fromtimestamp(float(raw_ts), UTC).isoformat()
+            except (OverflowError, OSError, ValueError):
+                pass
         return cls(
             record.turn_id,
             record.session_id,
@@ -48,7 +80,7 @@ class EvidenceRef:
             str(context.get("sender_display_name") or ""),
             str(context.get("message_id") or metadata.get("message_id") or ""),
             str(context.get("reply_to_message_id") or ""),
-            record.turn.created_at.isoformat(),
+            event_timestamp,
             record.turn.role,
             record.turn.source,
         )
@@ -59,18 +91,21 @@ class EvidenceRef:
 
         inbound = ctx.inbound_message
         context = context_from_inbound(inbound) if inbound is not None else None
+        is_live_human = (
+            inbound is not None and ctx.origin not in NON_HUMAN_EVIDENCE_SOURCES
+        )
         return cls(
             0,
             ctx.session_id,
             ctx.chat_address.chat_key if ctx.chat_address else "",
-            ctx.actor_account_key,
-            ctx.sender_display_name,
+            ctx.actor_account_key if is_live_human else "",
+            ctx.sender_display_name if is_live_human else "",
             context.message_id if context else "",
             context.reply_to_message_id if context else "",
             datetime.fromtimestamp(context.timestamp, UTC).isoformat()
             if context and context.timestamp > 0
             else "",
-            "user",
+            "user" if is_live_human else "system",
             ctx.origin,
         )
 
@@ -122,7 +157,7 @@ def attribution_for_candidate(
         raise ValueError("memory candidate cites evidence outside its batch")
     refs = tuple(EvidenceRef.from_record(available[i]) for i in dict.fromkeys(ids))
     if not any(
-        ref.role == "user" and ref.source not in {"cron_trigger", "proactive_join"}
+        ref.role == "user" and ref.source not in NON_HUMAN_EVIDENCE_SOURCES
         for ref in refs
     ):
         raise ValueError("assistant output alone cannot establish a durable fact")
@@ -139,16 +174,19 @@ def attribution_for_candidate(
     if subject.kind == "person":
         raise ValueError("dreaming cannot infer Person links from conversation")
     if subject.kind == "account" and subject.id not in {
-        ref.account_key for ref in refs
+        ref.account_key for ref in refs if is_human_evidence(ref)
     }:
         # A model cannot attach Alice's self-report to Bob merely because Bob
         # was elsewhere in the same batch. Third-party reports must actually
-        # identify the reported person; ambiguous names remain reviewable.
+        # identify the reported person without matching coincidental digits
+        # such as "17:00" against account tail "7".
         participants = [EvidenceRef.from_record(record) for record in records]
         names = {
             ref.display_name
             for ref in participants
-            if ref.account_key == subject.id and len(ref.display_name) > 1
+            if ref.account_key == subject.id
+            and len(ref.display_name) > 1
+            and not ref.display_name.isdigit()
         }
         names = {
             name
@@ -156,11 +194,10 @@ def attribution_for_candidate(
             if {ref.account_key for ref in participants if ref.display_name == name}
             == {subject.id}
         }
-        identifiers = {subject.id, subject.id.rsplit(":", 1)[-1], *names}
+        tail = subject.id.rsplit(":", 1)[-1]
         if not any(
-            identifier and identifier in available[i].turn.content
+            _text_identifies_account(available[i].turn.content, subject.id, tail, names)
             for i in ids
-            for identifier in identifiers
         ):
             raise ValueError(
                 "third-party claim does not identify its subject in the cited evidence"
@@ -219,3 +256,27 @@ def with_present_accounts(
     return replace(
         item, metadata={**item.metadata, "present_subject_accounts": correspondence}
     )
+
+
+def _text_identifies_account(
+    text: str, account_key: str, tail: str, unique_names: set[str]
+) -> bool:
+    if account_key and account_key in text:
+        return True
+    for name in unique_names:
+        if name in text:
+            return True
+    if not tail:
+        return False
+    escaped = re.escape(tail)
+    # Explicit platform mentions always qualify.
+    if re.search(rf"(?:@|qq=){escaped}(?!\w)", text):
+        return True
+    # Bare short/numeric tails are too ambiguous (e.g. "7" in "17:00"); only
+    # accept standalone non-numeric tokens or long (5+ digit) IDs with strict
+    # digit/time boundaries.
+    if tail.isdigit():
+        if len(tail) < 5:
+            return False
+        return bool(re.search(rf"(?<![\d:]){escaped}(?![\d:])", text))
+    return bool(re.search(rf"(?<!\w){escaped}(?!\w)", text))

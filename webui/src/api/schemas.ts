@@ -227,6 +227,8 @@ export interface SessionSearchResponse {
 
 export type MemorySensitivity = "public" | "private" | "secret_like";
 export type MemorySensitivitySource = "default" | "dream" | "explicit";
+export type MemoryVisibility = "secret" | "private_person" | "chat_local" | "shared";
+export type MemoryTrustTier = "direct" | "reported" | "operator";
 
 export type ErrorNotificationMode = "interactive" | "all" | "none";
 export interface ErrorNotificationSettings { mode: ErrorNotificationMode }
@@ -298,6 +300,12 @@ export interface MemoryItem {
   importance: number;
   sensitivity: MemorySensitivity;
   sensitivity_source: MemorySensitivitySource;
+  visibility?: MemoryVisibility;
+  about_type?: string;
+  about_id?: string;
+  origin_chat_id?: string;
+  trust_tier?: MemoryTrustTier;
+  pinned?: boolean;
   source: string;
   evidence: Record<string, unknown>;
   metadata: Record<string, unknown>;
@@ -326,7 +334,9 @@ export interface MemoryCreateRequest {
   kind: string;
   scope_type: string;
   scope_id: string;
-  sensitivity: MemorySensitivity;
+  sensitivity?: MemorySensitivity;
+  visibility?: MemoryVisibility | null;
+  pinned?: boolean;
   confidence: number;
   importance: number;
   source: string;
@@ -339,6 +349,17 @@ export interface MemoryCreateRequest {
 export interface MemoryItemActionResponse {
   item_id: string;
   status: string;
+}
+
+export interface MemoryPinRequest {
+  pinned: boolean;
+}
+
+export interface MemoryCandidateActionResponse {
+  candidate_id: string;
+  status: string;
+  action: string;
+  item_id: string;
 }
 
 export interface MemoryCandidate {

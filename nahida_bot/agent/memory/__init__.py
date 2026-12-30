@@ -12,7 +12,6 @@ from nahida_bot.agent.memory.consolidation import (
     LlmMemoryDreamer,
     MemoryConsolidator,
     MemoryDream,
-    RuleBasedMemoryExtractor,
     parse_memory_dream,
 )
 from nahida_bot.agent.memory.sqlite import SQLiteMemoryStore, extract_keywords
@@ -55,7 +54,6 @@ __all__ = [
     "EmbeddingResult",
     "HashEmbeddingProvider",
     "RoutedEmbeddingProvider",
-    "RuleBasedMemoryExtractor",
     "SQLiteVecIndex",
     "VectorHit",
     "VectorIndex",

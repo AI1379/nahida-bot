@@ -22,6 +22,7 @@ _KINDS = [
     "fact",
     "impression",
     "preference",
+    "experience",
     "task",
     "decision",
     "procedure",
@@ -31,6 +32,7 @@ _KINDS = [
 _VALID_KINDS = frozenset(_KINDS)
 _VALID_AUDIENCES = frozenset({"current", "global"})
 _VALID_SENSITIVITIES = frozenset({"public", "private", "secret_like"})
+_VALID_VISIBILITIES = frozenset({"secret", "private_person", "chat_local", "shared"})
 _VALID_SCOPE_TYPES = frozenset({"chat", "person", "account"})
 
 _READ_PARAMETERS: dict[str, Any] = {
@@ -143,6 +145,23 @@ _WRITE_PARAMETERS: dict[str, Any] = {
                 "store."
             ),
         },
+        "visibility": {
+            "type": "string",
+            "enum": ["secret", "private_person", "chat_local", "shared"],
+            "description": (
+                "V3 unified disclosure boundary: 'secret' (this chat only, never "
+                "crosses channels), 'private_person' (1:1 private chats with this "
+                "person only, never in groups), 'chat_local' (current chat only, "
+                "e.g. group nickname or local joke), 'shared' (public across chats)."
+            ),
+        },
+        "pinned": {
+            "type": "boolean",
+            "description": (
+                "Pin this memory to the Working Profile card (keep rare: only core "
+                "standing traits or group background)."
+            ),
+        },
         "portable": {
             "type": "boolean",
             "description": (
@@ -182,6 +201,15 @@ _UPDATE_PROPERTIES: dict[str, Any] = {
         "type": "string",
         "enum": ["public", "private", "secret_like"],
     },
+    "visibility": {
+        "type": "string",
+        "enum": ["secret", "private_person", "chat_local", "shared"],
+        "description": "Updated V3 visibility boundary. Omit to keep existing.",
+    },
+    "pinned": {
+        "type": "boolean",
+        "description": "Pin/unpin this memory in the Working Profile card. Omit to keep existing.",
+    },
     "portable": {
         "type": "boolean",
         "description": (
@@ -215,6 +243,8 @@ class _MemoryUpdateRequest:
     target_scope_type: str = ""
     target_scope_id: str = ""
     sensitivity: str = ""
+    visibility: str = ""
+    pinned: bool | None = None
     portable: bool | None = None
     preferred_name: str | None = None
     avoided_names: list[str] | None = None
@@ -232,6 +262,8 @@ class _MemoryUpdateRequest:
             target_scope_type=str(arguments.get("target_scope_type", "")),
             target_scope_id=str(arguments.get("target_scope_id", "")),
             sensitivity=str(arguments.get("sensitivity", "")),
+            visibility=str(arguments.get("visibility", "")),
+            pinned=arguments.get("pinned"),
             portable=arguments.get("portable"),
             preferred_name=arguments.get("preferred_name"),
             avoided_names=arguments.get("avoided_names"),
@@ -393,6 +425,8 @@ class MemoryTools:
         kind: str = "fact",
         audience: str = "current",
         sensitivity: str = "public",
+        visibility: str = "",
+        pinned: bool = False,
         portable: bool = True,
         subject: str = "unknown",
         subject_account_key: str = "",
@@ -415,6 +449,8 @@ class MemoryTools:
             kind=kind,
             audience=audience,
             sensitivity=sensitivity,
+            visibility=visibility,
+            pinned=pinned,
             portable=portable,
         )
         error = validate_memory_content(content)
@@ -430,33 +466,46 @@ class MemoryTools:
             return ToolFailure(
                 "memory_write_rejected", "Error: invalid memory sensitivity."
             )
-        if kind == "summary" or sensitivity != "public" or not portable:
+        if visibility and visibility not in _VALID_VISIBILITIES:
+            return ToolFailure(
+                "memory_write_rejected", "Error: invalid memory visibility."
+            )
+        if (
+            kind == "summary"
+            or sensitivity != "public"
+            or not portable
+            or visibility in {"secret", "private_person", "chat_local"}
+        ):
             audience = "current"
         try:
+            write_meta: dict[str, Any] = {
+                "source": "memory_tool",
+                "kind": kind,
+                "audience": audience,
+                "sensitivity": sensitivity,
+                "portable": portable,
+                "pinned": bool(pinned),
+                "subject": subject,
+                "subject_account_key": subject_account_key,
+                "evidence_turn_ids": evidence_turn_ids,
+                "relationship_accounts": relationship_accounts,
+                **(
+                    {
+                        "preference_key": preference_key,
+                        "preferred_name": preferred_name,
+                        "avoided_names": avoided_names or [],
+                        "address_scope": address_scope,
+                    }
+                    if preference_key
+                    else {}
+                ),
+            }
+            if visibility:
+                write_meta["visibility"] = visibility
             item_id = await self._api.memory_store(
                 title,
                 content,
-                metadata={
-                    "source": "memory_tool",
-                    "kind": kind,
-                    "audience": audience,
-                    "sensitivity": sensitivity,
-                    "portable": portable,
-                    "subject": subject,
-                    "subject_account_key": subject_account_key,
-                    "evidence_turn_ids": evidence_turn_ids,
-                    "relationship_accounts": relationship_accounts,
-                    **(
-                        {
-                            "preference_key": preference_key,
-                            "preferred_name": preferred_name,
-                            "avoided_names": avoided_names or [],
-                            "address_scope": address_scope,
-                        }
-                        if preference_key
-                        else {}
-                    ),
-                },
+                metadata=write_meta,
             )
         except ValueError as exc:
             _logger.warning("tool.memory_write_failed", error=str(exc))
@@ -533,6 +582,8 @@ class MemoryTools:
             return "Error: target_scope_id is required when target_scope_type is set."
         if request.sensitivity and request.sensitivity not in _VALID_SENSITIVITIES:
             return "Error: invalid memory sensitivity."
+        if request.visibility and request.visibility not in _VALID_VISIBILITIES:
+            return "Error: invalid memory visibility."
         return None
 
     @staticmethod
@@ -547,6 +598,10 @@ class MemoryTools:
             metadata["target_scope_id"] = request.target_scope_id
         if request.sensitivity:
             metadata["sensitivity"] = request.sensitivity
+        if request.visibility:
+            metadata["visibility"] = request.visibility
+        if request.pinned is not None:
+            metadata["pinned"] = bool(request.pinned)
         if request.portable is not None:
             metadata["portable"] = request.portable
         if request.preferred_name is not None:

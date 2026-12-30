@@ -16,7 +16,6 @@ from nahida_bot.agent.memory import (
     MemoryItem,
     MemoryRecord,
     MemoryService,
-    RuleBasedMemoryExtractor,
     RoutedEmbeddingProvider,
     SQLiteMemoryStore,
     StructuredMemoryStore,
@@ -679,19 +678,6 @@ async def test_routed_embedding_provider_overrides_identity_and_batches() -> Non
     assert provider.dimensions == 2
 
 
-def test_rule_based_memory_extractor_handles_chinese_explicit_memory() -> None:
-    extractor = RuleBasedMemoryExtractor()
-
-    results = extractor.extract(
-        session_id="s1",
-        user_message="请记住：我喜欢你默认用中文回答，并且说明关键取舍。",
-        assistant_message="好的。",
-    )
-
-    assert len(results) == 1
-    assert results[0].content == "我喜欢你默认用中文回答，并且说明关键取舍。"
-
-
 def test_parse_memory_dream_accepts_fenced_json() -> None:
     dream = parse_memory_dream(
         """```json
@@ -771,6 +757,9 @@ async def test_memory_consolidator_applies_without_mutating_shared_workspace(
         assistant_message="好的，我会记住。",
         workspace_id="default",
         workspace_root=workspace_root,
+        dream_provider=FakeDreamProvider(
+            '{"add": [{"kind": "preference", "title": "语言偏好", "content": "我喜欢你默认用中文回答，并且说明关键取舍。"}], "archive": []}'
+        ),
     )
 
     items = await memory_store.search_items("中文回答")
@@ -1162,7 +1151,7 @@ async def test_memory_consolidator_applies_llm_dream_add_and_archive(
     candidates = await memory_store.list_candidates(status="auto_applied")
 
     assert provider.model == "memory-model"
-    assert applied >= 2
+    assert applied == 1
     assert any(item.content == "用户偏好用中文讨论技术实现。" for item in new_items)
     assert any(item.item_id == old_id for item in old_items)
     assert not any(candidate.kind == "archive" for candidate in candidates)

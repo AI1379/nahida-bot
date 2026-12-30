@@ -2,25 +2,32 @@
 import { computed, ref, watch } from "vue";
 import {
   Archive,
+  Check,
   Database,
   FileClock,
+  Pin,
+  PinOff,
   Plus,
   RefreshCw,
   Search,
+  X,
 } from "lucide-vue-next";
 import {
   useMemoryArchive,
+  useMemoryCandidateApprove,
+  useMemoryCandidateReject,
   useMemoryCandidates,
   useMemoryCreate,
   useMemoryItems,
   useMemoryDetail,
+  useMemoryPin,
   useMemoryProject,
   useMemoryTurns,
 } from "@/api/queries";
 import type {
   MemoryCreateRequest,
   MemoryItem,
-  MemorySensitivity,
+  MemoryVisibility,
 } from "@/api/schemas";
 import Alert from "@/components/ui/Alert.vue";
 import Badge from "@/components/ui/Badge.vue";
@@ -93,6 +100,9 @@ const turnsQuery = useMemoryTurns(
 
 const createMut = useMemoryCreate();
 const archiveMut = useMemoryArchive();
+const pinMut = useMemoryPin();
+const approveCandidateMut = useMemoryCandidateApprove();
+const rejectCandidateMut = useMemoryCandidateReject();
 const projectMut = useMemoryProject();
 
 const items = computed(() => itemData.value?.items ?? []);
@@ -127,7 +137,8 @@ const showCreateDialog = ref(false);
 const newTitle = ref("");
 const newContent = ref("");
 const newKind = ref("fact");
-const newSensitivity = ref<MemorySensitivity>("public");
+const newVisibility = ref<MemoryVisibility>("shared");
+const newPinned = ref(false);
 const newConfidence = ref(1);
 const newImportance = ref(0.5);
 const newProject = ref(false);
@@ -139,14 +150,17 @@ const hasExactScope = computed(
   () => !!scopeType.value.trim() && !!scopeId.value.trim(),
 );
 const createDisabled = computed(
-  () => !newContent.value.trim() || !hasExactScope.value,
+  () => !newContent.value.trim() || !hasExactScope.value ||
+    (scopeType.value === "global" && newVisibility.value !== "shared") ||
+    (scopeType.value !== "chat" && ["chat_local", "secret"].includes(newVisibility.value)),
 );
 
 function openCreate() {
   newTitle.value = "";
   newContent.value = "";
   newKind.value = "fact";
-  newSensitivity.value = "public";
+  newVisibility.value = "shared";
+  newPinned.value = false;
   newConfidence.value = 1;
   newImportance.value = 0.5;
   newProject.value = false;
@@ -161,7 +175,8 @@ async function doCreate() {
     kind: newKind.value,
     scope_type: scopeType.value.trim(),
     scope_id: scopeId.value.trim(),
-    sensitivity: newSensitivity.value,
+    visibility: newVisibility.value,
+    pinned: newPinned.value,
     confidence: newConfidence.value,
     importance: newImportance.value,
     source: "webui",
@@ -202,6 +217,17 @@ function projectCurrentScope() {
   });
 }
 
+function togglePin(item: MemoryItem) {
+  pinMut.mutate({ itemId: item.item_id, pinned: !item.pinned });
+}
+
+function visibilityVariant(visibility?: string) {
+  if (visibility === "secret") return "destructive";
+  if (visibility === "private_person") return "warning";
+  if (visibility === "chat_local") return "secondary";
+  return "success";
+}
+
 function sensitivityVariant(sensitivity: string) {
   if (sensitivity === "secret_like") return "destructive";
   if (sensitivity === "private") return "warning";
@@ -222,7 +248,7 @@ function roleVariant(role: string) {
 }
 
 function candidateVariant(status: string) {
-  if (status === "auto_applied" || status === "applied") return "success";
+  if (status === "auto_applied" || status === "applied" || status === "accepted") return "success";
   if (status === "rejected") return "destructive";
   if (status === "pending") return "warning";
   return "outline";
@@ -368,9 +394,12 @@ function formatJson(value: Record<string, unknown>) {
           >
             <div class="item-row-top">
               <span class="item-row-title">{{ itemTitle(item) }}</span>
-              <Badge :variant="sensitivityVariant(item.sensitivity)">
-                {{ item.sensitivity }}
-              </Badge>
+              <div class="detail-badges">
+                <Badge v-if="item.pinned" variant="default">pinned</Badge>
+                <Badge :variant="visibilityVariant(item.visibility)">
+                  {{ item.visibility || item.sensitivity }}
+                </Badge>
+              </div>
             </div>
             <div class="item-row-meta">
               <Badge variant="outline">{{ item.kind }}</Badge>
@@ -393,6 +422,11 @@ function formatJson(value: Record<string, unknown>) {
             <div class="detail-title-block">
               <h2>{{ itemTitle(selectedItem) }}</h2>
               <div class="detail-badges">
+                <Badge :variant="visibilityVariant(selectedItem.visibility)">
+                  {{ selectedItem.visibility || selectedItem.sensitivity }}
+                </Badge>
+                <Badge v-if="selectedItem.pinned" variant="default">pinned</Badge>
+                <Badge v-if="selectedItem.trust_tier" variant="outline">{{ selectedItem.trust_tier }}</Badge>
                 <Badge :variant="sensitivityVariant(selectedItem.sensitivity)">
                   {{ selectedItem.sensitivity }}
                 </Badge>
@@ -402,9 +436,21 @@ function formatJson(value: Record<string, unknown>) {
                 <Badge variant="outline">{{ selectedItem.source }}</Badge>
               </div>
             </div>
-            <Button size="sm" variant="outline" @click="openArchive(selectedItem)">
-              <Archive :size="14" /> Archive
-            </Button>
+            <div class="header-actions">
+              <Button
+                size="sm"
+                variant="outline"
+                :disabled="pinMut.isPending.value"
+                @click="togglePin(selectedItem)"
+              >
+                <PinOff v-if="selectedItem.pinned" :size="14" />
+                <Pin v-else :size="14" />
+                {{ selectedItem.pinned ? "Unpin" : "Pin" }}
+              </Button>
+              <Button size="sm" variant="outline" @click="openArchive(selectedItem)">
+                <Archive :size="14" /> Archive
+              </Button>
+            </div>
           </div>
 
           <pre class="memory-content">{{ selectedItem.content }}</pre>
@@ -467,6 +513,7 @@ function formatJson(value: Record<string, unknown>) {
         <select v-model="candidateStatus" class="select-control">
           <option value="">Any status</option>
           <option value="pending">pending</option>
+          <option value="accepted">accepted</option>
           <option value="auto_applied">auto_applied</option>
           <option value="rejected">rejected</option>
         </select>
@@ -496,12 +543,35 @@ function formatJson(value: Record<string, unknown>) {
             <span :title="formatDateTime(candidate.updated_at)">
               {{ relativeTime(candidate.updated_at) }}
             </span>
+            <div v-if="candidate.status === 'pending'" class="header-actions" style="margin-left: auto">
+              <span v-if="candidate.kind === 'dream_batch'">Manual review required</span>
+              <Button
+                v-else
+                size="sm"
+                variant="outline"
+                :disabled="approveCandidateMut.isPending.value || rejectCandidateMut.isPending.value"
+                @click="approveCandidateMut.mutate(candidate.candidate_id)"
+              >
+                <Check :size="14" /> Approve
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                :disabled="approveCandidateMut.isPending.value || rejectCandidateMut.isPending.value"
+                @click="rejectCandidateMut.mutate(candidate.candidate_id)"
+              >
+                <X :size="14" /> Reject
+              </Button>
+            </div>
           </div>
           <p>{{ candidate.content }}</p>
           <div class="candidate-meta">
             <code>{{ candidate.candidate_id }}</code>
             <code>{{ candidate.scope_type }}:{{ candidate.scope_id }}</code>
             <span>{{ percent(candidate.confidence) }} confidence</span>
+            <span v-if="candidate.metadata?.rejection_reason">
+              reason: {{ String(candidate.metadata.rejection_reason) }}
+            </span>
           </div>
         </article>
       </div>
@@ -580,17 +650,21 @@ function formatJson(value: Record<string, unknown>) {
             <select v-model="newKind" class="select-control full">
               <option value="fact">fact</option>
               <option value="preference">preference</option>
+              <option value="experience">experience</option>
+              <option value="impression">impression</option>
               <option value="task">task</option>
               <option value="decision">decision</option>
-              <option value="observation">observation</option>
+              <option value="procedure">procedure</option>
+              <option value="warning">warning</option>
             </select>
           </label>
           <label>
-            <span>Sensitivity</span>
-            <select v-model="newSensitivity" class="select-control full">
-              <option value="public">public</option>
-              <option value="private">private</option>
-              <option value="secret_like">secret_like</option>
+            <span>Visibility</span>
+            <select v-model="newVisibility" class="select-control full">
+              <option value="shared">shared</option>
+              <option value="chat_local" :disabled="scopeType !== 'chat'">chat_local</option>
+              <option value="private_person" :disabled="scopeType === 'global'">private_person</option>
+              <option value="secret" :disabled="scopeType !== 'chat'">secret</option>
             </select>
           </label>
           <label>
@@ -600,6 +674,10 @@ function formatJson(value: Record<string, unknown>) {
           <label>
             <span>Importance</span>
             <input v-model.number="newImportance" class="number-input" type="number" min="0" max="1" step="0.05" />
+          </label>
+          <label class="checkbox-row">
+            <input v-model="newPinned" type="checkbox" />
+            <span>Pin to Working Profile</span>
           </label>
           <label class="checkbox-row">
             <input v-model="newProject" type="checkbox" />

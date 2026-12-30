@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -698,6 +699,14 @@ _SCHEMA_MIGRATIONS = [
         turn_ids TEXT NOT NULL
     );
     """,
+    # Migration 034: V3 converged memory visibility, subject, origin chat,
+    # trust_tier, and pinned Working Profile flag. Columns, deterministic
+    # one-time backfill, indexes, and revision trigger update are installed
+    # idempotently by DatabaseEngine._ensure_memory_v3_columns() so partial
+    # runs recover safely without duplicate-column errors.
+    """
+    -- See DatabaseEngine._ensure_memory_v3_columns().
+    """,
 ]
 
 
@@ -780,7 +789,12 @@ class DatabaseEngine:
 
     async def initialize(self) -> None:
         """Open the database connection and run pending migrations."""
+        from nahida_bot.agent.storage.embedding import memory_embedding_hash
+
         self._db = await aiosqlite.connect(self._db_path)
+        await self._db.create_function(
+            "memory_embedding_hash", 2, memory_embedding_hash, deterministic=True
+        )
         self._db.row_factory = aiosqlite.Row
         await self._db.execute("PRAGMA journal_mode=WAL")
         await self._db.execute("PRAGMA foreign_keys=ON")
@@ -837,29 +851,23 @@ class DatabaseEngine:
         row = await cursor.fetchone()
         current_version = int(row["version"]) if row else 0
 
+        # Migration 034 has Python backfill logic. Never publish its version
+        # via executescript(), which commits preceding transactions implicitly.
         for idx, migration_sql in enumerate(_SCHEMA_MIGRATIONS, start=1):
+            if idx == 34:
+                await self._ensure_memory_tree_columns()
+                await self._ensure_memory_sensitivity_source_column()
+                await self._ensure_memory_v3_columns()
+                continue
             if idx <= current_version:
                 continue
             await self.db.executescript(migration_sql)
-
-        new_version = len(_SCHEMA_MIGRATIONS)
-        if new_version > current_version:
-            if current_version == 0:
-                await self.db.execute(
-                    "INSERT INTO schema_version (version) VALUES (?)",
-                    (new_version,),
-                )
+            if idx == 1:
+                await self.db.execute("INSERT INTO schema_version VALUES (1)")
             else:
-                await self.db.execute(
-                    "UPDATE schema_version SET version = ?",
-                    (new_version,),
-                )
+                await self.db.execute("UPDATE schema_version SET version = ?", (idx,))
             await self.db.commit()
 
-        # Phase-3b memory-tree columns are added here (idempotent) rather than
-        # in migration 017 — see the comment on that migration entry.
-        await self._ensure_memory_tree_columns()
-        await self._ensure_memory_sensitivity_source_column()
         await self._ensure_agent_runs_transcript_column()
         await self._ensure_background_task_delivery_columns()
         await self._ensure_cron_executor_columns()
@@ -915,6 +923,134 @@ class DatabaseEngine:
                 "TEXT NOT NULL DEFAULT 'default'"
             )
             await self.db.commit()
+
+    async def _ensure_memory_v3_columns(self) -> None:
+        """Idempotently add V3 converged memory columns, backfill, and indexes.
+
+        Additive schema 034: preserves all legacy columns (``scope_type``,
+        ``scope_id``, ``sensitivity``, ``sensitivity_source``) while populating
+        the single-source-of-truth 4-value ``visibility`` model, subject columns
+        (``about_type``, ``about_id``), ``origin_chat_id``, ``trust_tier``, and
+        ``pinned`` (Working Profile opt-in).
+        """
+        additions = [
+            ("visibility", "TEXT NOT NULL DEFAULT 'shared'"),
+            ("about_type", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("about_id", "TEXT NOT NULL DEFAULT ''"),
+            ("origin_chat_id", "TEXT NOT NULL DEFAULT ''"),
+            ("trust_tier", "TEXT NOT NULL DEFAULT 'reported'"),
+            ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        async with self.write_transaction():
+            existing = {
+                row["name"]
+                for row in await self.fetch_all("PRAGMA table_info(memory_items)")
+            }
+            for name, decl in additions:
+                if name not in existing:
+                    await self.db.execute(
+                        f"ALTER TABLE memory_items ADD COLUMN {name} {decl}"
+                    )
+            # Earlier builds could record version 34 before the first UPDATE.
+            # The repair index is installed only after a complete backfill.
+            completed = await self.fetch_one(
+                "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_memory_embedding_repair'"
+            )
+            if not completed or any(name not in existing for name, _ in additions):
+                await self._backfill_memory_v3()
+            await self.db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memory_items_visibility_origin "
+                "ON memory_items(visibility, origin_chat_id, status)"
+            )
+            await self.db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memory_items_about "
+                "ON memory_items(about_type, about_id, status)"
+            )
+            await self.db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memory_items_pinned "
+                "ON memory_items(pinned, status) WHERE pinned = 1"
+            )
+            await self.db.execute("DROP TRIGGER IF EXISTS memory_revision_update")
+            await self.db.execute(
+                """
+                CREATE TRIGGER memory_revision_update
+                AFTER UPDATE OF content, status, sensitivity, visibility, pinned, metadata_json ON memory_items
+                BEGIN UPDATE memory_revision SET revision=revision+1 WHERE singleton=1; END
+                """
+            )
+            columns = await self.fetch_all("PRAGMA table_info(memory_embeddings)")
+            if not any(row["name"] == "indexed" for row in columns):
+                await self.db.execute(
+                    "ALTER TABLE memory_embeddings ADD COLUMN indexed INTEGER NOT NULL DEFAULT 0"
+                )
+            await self.db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memory_embedding_repair "
+                "ON memory_embeddings(provider_id, model, dimensions, created_at) WHERE indexed = 0"
+            )
+            await self.db.execute(
+                "UPDATE schema_version SET version = 34 WHERE version = 33"
+            )
+
+    async def _backfill_memory_v3(self) -> None:
+        """Repair legacy defaults without replacing explicit V3 decisions."""
+        from nahida_bot.agent.memory.portability import metadata_is_portable
+        from nahida_bot.agent.memory.visibility import (
+            derive_about,
+            derive_origin_chat_id,
+            derive_trust_tier,
+            derive_visibility,
+        )
+
+        async with self.db.execute(
+            "SELECT item_id, scope_type, scope_id, sensitivity, source, metadata_json, "
+            "origin_chat_id, about_type, about_id, visibility, trust_tier FROM memory_items "
+            "WHERE (visibility='shared' AND origin_chat_id='' AND about_type='unknown' "
+            "AND about_id='' AND trust_tier='reported' AND pinned=0) "
+            "OR (sensitivity='secret_like' AND visibility!='secret') "
+            "OR (sensitivity='private' AND visibility='shared')"
+        ) as cursor:
+            while rows := await cursor.fetchmany(256):
+                batch = []
+                for row in rows:
+                    try:
+                        raw = json.loads(row["metadata_json"] or "{}")
+                    except (ValueError, TypeError):
+                        raw = {}
+                    meta = raw if isinstance(raw, dict) else {}
+                    origin = derive_origin_chat_id(
+                        explicit_origin=row["origin_chat_id"],
+                        scope_type=row["scope_type"],
+                        scope_id=row["scope_id"],
+                        metadata=meta,
+                    )
+                    about, subject = derive_about(
+                        explicit_type=row["about_type"],
+                        explicit_id=row["about_id"],
+                        metadata=meta,
+                    )
+                    visibility = derive_visibility(
+                        scope_type=row["scope_type"],
+                        scope_id=row["scope_id"],
+                        sensitivity=row["sensitivity"],
+                        origin_chat_id=origin,
+                        portable=metadata_is_portable(meta),
+                        relation=str(meta.get("relation", "")),
+                        address_scope=str(meta.get("address_scope", "")),
+                    )
+                    trust = row["trust_tier"]
+                    if trust == "reported":
+                        trust = derive_trust_tier(
+                            source=row["source"],
+                            confidence_basis=str(meta.get("confidence_basis", "")),
+                        )
+                    batch.append(
+                        (origin, about, subject, visibility, trust, row["item_id"])
+                    )
+                await self.db.executemany(
+                    "UPDATE memory_items SET origin_chat_id=?, about_type=?, about_id=?, "
+                    "visibility=?, trust_tier=? WHERE item_id=?",
+                    batch,
+                )
 
     async def _ensure_agent_runs_transcript_column(self) -> None:
         """Idempotently add ``transcript_json`` to ``agent_runs`` (Phase 5).

@@ -343,11 +343,29 @@ class MemoryConsolidationConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="allow")
 
-    rule_based_enabled: bool = True
+    # Deprecated in V3: rule-based regex extraction has been retired in favor
+    # of LLM dreaming. Kept as a no-op field for legacy YAML compatibility.
+    rule_based_enabled: bool = False
     background_enabled: bool = True
     max_pending: int = Field(default=64, ge=1)
     max_pending_bytes: int = Field(default=8_388_608, ge=1)
     shutdown_timeout_seconds: float = Field(default=30.0, ge=0, allow_inf_nan=False)
+
+
+class WorkingProfileConfig(BaseModel):
+    """Deterministic per-turn Working Profile card (常驻名片).
+
+    Injects exact address preferences and explicitly pinned person/chat cards
+    into the dynamic tail (after conversation history, before active input)
+    so the stable system prefix and Provider KV Cache remain intact.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="allow")
+
+    enabled: bool = True
+    max_chars: int = Field(default=800, ge=0, le=4000)
+    max_addresses: int = Field(default=6, ge=0, le=20)
+    max_pinned_items: int = Field(default=5, ge=0, le=20)
 
 
 class MemoryConfig(BaseModel):
@@ -357,6 +375,7 @@ class MemoryConfig(BaseModel):
 
     enabled: bool = True
     retrieval: MemoryRetrievalConfig = MemoryRetrievalConfig()
+    working_profile: WorkingProfileConfig = WorkingProfileConfig()
     embedding: MemoryEmbeddingConfig = MemoryEmbeddingConfig()
     consolidation: MemoryConsolidationConfig = MemoryConsolidationConfig()
 
