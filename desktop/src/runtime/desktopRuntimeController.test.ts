@@ -60,11 +60,12 @@ afterEach(() => {
 });
 
 describe("useDesktopRuntimeController pet commands", () => {
-  function mountRuntime() {
+  function mountRuntime(standing = false) {
     vi.useFakeTimers();
     const pinia = createPinia();
     setActivePinia(pinia);
     const store = useDesktopStore();
+    if (standing) store.updateDesktopWindowState({ mode: "stand" });
     store.updateGatewayConnection({ mode: "mock" });
 
     let controller: ReturnType<typeof useDesktopRuntimeController> | null = null;
@@ -127,6 +128,68 @@ describe("useDesktopRuntimeController pet commands", () => {
       await nextTick();
       await vi.advanceTimersByTimeAsync(store.localConfig.petTriggers.autoRetreatMs - 1000);
       expect(store.petRuntime.status).toBe("retreating");
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it("shows a saved standing pet on startup and returns it to idle after an error", async () => {
+    const { app, store } = mountRuntime(true);
+    try {
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(store.petRuntime.status).toBe("emerged");
+      store.transitionPetRuntime("fail");
+      await vi.advanceTimersByTimeAsync(12000);
+      expect(store.petRuntime.status).toBe("emerged");
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it("keeps standing pets visible after idle and chat, while allowing manual retreat and recall", async () => {
+    const { app, store } = mountRuntime();
+    try {
+      await nextTick();
+      const command = bridgeState.petCommandHandler!;
+      command({ type: "set_placement_mode", mode: "stand" });
+      await nextTick();
+      expect(store.petRuntime.status).toBe("emerging");
+      command({ type: "transition_done", phase: "emerge" });
+      await vi.advanceTimersByTimeAsync(12000);
+      expect(store.petRuntime.status).toBe("emerged");
+      command({ type: "enter_chat" });
+      await vi.advanceTimersByTimeAsync(store.localConfig.petTriggers.chatIdleTimeoutMs + 12000);
+      expect(store.petRuntime.status).toBe("emerged");
+      command({ type: "retreat" });
+      command({ type: "transition_done", phase: "retreat" });
+      command({ type: "peek" });
+      expect(store.petRuntime.status).toBe("hidden");
+      command({ type: "emerge" });
+      command({ type: "transition_done", phase: "emerge" });
+      await nextTick();
+      command({ type: "set_placement_mode", mode: "dock" });
+      await vi.advanceTimersByTimeAsync(store.localConfig.petTriggers.autoRetreatMs);
+      expect(store.petRuntime.status).toBe("retreating");
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it("binds a cross-screen drop once and keeps positions for each monitor", async () => {
+    const { app, store } = mountRuntime();
+    try {
+      await nextTick();
+      const command = bridgeState.petCommandHandler!;
+      const placement = { edge: "left" as const, offset: 0.4, standingX: null };
+      command({ type: "place_pet", displayId: "B", placement, bind: true });
+      command({ type: "place_pet", displayId: "A", placement: { ...placement, standingX: 0.2 }, bind: false });
+      await nextTick();
+      expect(store.localConfig.windowState).toMatchObject({
+        monitorId: "B", placements: { B: placement, A: { standingX: 0.2 } },
+      });
+      expect(bridgeState.publishRuntimeSnapshot).toHaveBeenCalledWith(expect.objectContaining({
+        localConfigVersion: store.localConfigVersion, localConfig: store.localConfig,
+      }));
     } finally {
       app.unmount();
     }

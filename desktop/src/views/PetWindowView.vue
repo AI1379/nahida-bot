@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { cursorPosition } from "@tauri-apps/api/window";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 import Live2DStage from "@/components/Live2DStage.vue";
 import MotionFeedbackPanel from "@/components/MotionFeedbackPanel.vue";
 import ReadingBubble from "@/components/ReadingBubble.vue";
 import PluginSurfaceHost from "@/components/PluginSurfaceHost.vue";
-import type { PetWindowEdge } from "@/domain/config";
+import { placementForDisplay, resolvePetDisplay } from "@/domain/petDisplays";
+import { usePetDisplays } from "@/services/petDisplays";
 import { turnStatusLabel } from "@/domain/conversation";
 import type { MotionPrimitiveName } from "@/domain/motionPrimitives";
 import type { ProximityIntent } from "@/domain/petProximity";
@@ -71,7 +73,16 @@ const live2dStage = ref<{
   ) => Promise<boolean>;
 } | null>(null);
 const latestTurn = computed(() => store.currentSessionTurns[0] ?? null);
-const windowController = new PetWindowController();
+const displays = usePetDisplays();
+const windowState = computed(() => store.localConfig.windowState);
+const standing = computed(() => windowState.value.mode === "stand");
+const owner = computed(() => resolvePetDisplay(displays.value, windowState.value.monitorId));
+const placement = computed(() => owner.value
+  ? placementForDisplay(windowState.value, owner.value)
+  : null);
+const offset = ref({ x: 0, y: 0 });
+const windowController = new PetWindowController(() => displays.value);
+windowController.onOffset = (point) => { offset.value = point; };
 const proximityWatcher = new PetProximityWatcher(() => windowController.getLastMetrics());
 const interactive = computed(
   () => store.petRuntime.interactionMode === "interactive",
@@ -109,10 +120,8 @@ const contextMenu = ref<{ open: boolean; x: number; y: number }>({
 const drawerSurfaces = computed(() =>
   selectPluginSurfaces(store.pluginSurfaces, "pet.drawer"),
 );
-const hasCustomAnchor = computed(
-  () =>
-    store.localConfig.windowState.x !== null ||
-    store.localConfig.windowState.y !== null,
+const hasCustomAnchor = computed(() =>
+  standing.value ? placement.value?.standingX != null : placement.value?.offset != null,
 );
 
 let fullSnapshotReceived = false;
@@ -125,10 +134,10 @@ let dragState: {
   pointerId: number;
   startScreenX: number;
   startScreenY: number;
-  startAxisOffset: number;
-  edge: PetWindowEdge;
+  grab: { x: number; y: number };
   moved: boolean;
-  latestAnchor: { x: number | null; y: number | null } | null;
+  sampling: boolean;
+  lastActivity: number;
 } | null = null;
 
 windowController.onSlideSettled = (phase) => {
@@ -307,66 +316,65 @@ function closeContextMenu() {
 }
 
 function handleStagePointerDown(event: PointerEvent) {
-  if (event.button !== 0) return;
+  if (event.button !== 0 || dragState || dragging.value) return;
   const target = event.target as HTMLElement | null;
   if (target?.closest(INTERACTIVE_UI_SELECTOR)) return;
-
   closeContextMenu();
-  const metrics = windowController.getLastMetrics();
-  const edge = store.localConfig.windowState.edge;
-  const startAxisOffset = metrics
-    ? edge === "left" || edge === "right"
-      ? (metrics.position.y - metrics.workArea.y) / metrics.scaleFactor
-      : (metrics.position.x - metrics.workArea.x) / metrics.scaleFactor
-    : edge === "left" || edge === "right"
-      ? (store.localConfig.windowState.y ?? 0)
-      : (store.localConfig.windowState.x ?? 0);
-
+  const host = event.currentTarget as HTMLElement;
   dragState = {
     pointerId: event.pointerId,
     startScreenX: event.screenX,
     startScreenY: event.screenY,
-    startAxisOffset,
-    edge,
+    grab: { x: event.clientX / host.clientWidth, y: event.clientY / host.clientHeight },
     moved: false,
-    latestAnchor: null,
+    sampling: false,
+    lastActivity: 0,
   };
-  (event.currentTarget as HTMLElement | null)?.setPointerCapture?.(event.pointerId);
+  host.setPointerCapture(event.pointerId);
 }
 
-function handleStagePointerMove(event: PointerEvent) {
-  if (!dragState || dragState.pointerId !== event.pointerId) return;
-  const dx = event.screenX - dragState.startScreenX;
-  const dy = event.screenY - dragState.startScreenY;
-  const isVerticalEdge = dragState.edge === "left" || dragState.edge === "right";
-  const primaryDelta = isVerticalEdge ? dy : dx;
-
-  if (!dragState.moved && Math.abs(primaryDelta) < 6) return;
-  if (!dragState.moved) {
-    dragState.moved = true;
+async function handleStagePointerMove(event: PointerEvent) {
+  const drag = dragState;
+  if (!drag || drag.pointerId !== event.pointerId) return;
+  if (!drag.moved) {
+    if (Math.hypot(event.screenX - drag.startScreenX, event.screenY - drag.startScreenY) < 6) return;
+    drag.moved = true;
     dragging.value = true;
-    windowController.beginDrag();
+    windowController.beginDrag(drag.grab);
   }
-
-  const nextOffset = dragState.startAxisOffset + primaryDelta;
-  dragState.latestAnchor = windowController.dragTo(dragState.edge, nextOffset);
+  if (drag.sampling) return;
+  drag.sampling = true;
+  try {
+    // WebView screenX/Y change their coordinate scale on mixed-DPI boundaries.
+    const point = await cursorPosition();
+    if (dragState !== drag) return;
+    windowController.dragTo(point);
+    if (Date.now() - drag.lastActivity > 800) {
+      drag.lastActivity = Date.now();
+      void sendPetWindowCommand({ type: "pointer_activity" });
+    }
+  } catch {
+    // A transient display change may interrupt a sample. Recheck at release.
+  } finally {
+    drag.sampling = false;
+  }
 }
 
-function handleStagePointerUp(event: PointerEvent) {
+async function handleStagePointerUp(event: PointerEvent) {
   if (!dragState || dragState.pointerId !== event.pointerId) return;
   const finished = dragState;
   dragState = null;
-  const host = event.currentTarget as HTMLElement | null;
-  if (host?.hasPointerCapture(event.pointerId)) host.releasePointerCapture(event.pointerId);
+  const host = event.currentTarget as HTMLElement;
+  if (host.hasPointerCapture(event.pointerId)) host.releasePointerCapture(event.pointerId);
 
   if (finished.moved) {
+    const cursor = event.type === "pointerup" ? await cursorPosition().catch(() => null) : null;
+    const dropped = windowController.endDrag(cursor);
     dragging.value = false;
-    windowController.endDrag();
-    if (finished.latestAnchor) {
+    if (dropped) {
       void sendPetWindowCommand({
-        type: "update_window_anchor",
-        x: finished.latestAnchor.x,
-        y: finished.latestAnchor.y,
+        type: "place_pet", displayId: dropped.display.id,
+        placement: dropped.placement, bind: dropped.bind,
       });
     }
     void sendPetWindowCommand({ type: "pointer_activity" });
@@ -391,10 +399,10 @@ function handleStageContextMenu(event: MouseEvent) {
   if (target?.closest(INTERACTIVE_UI_SELECTOR)) return;
   event.preventDefault();
 
-  const menuWidth = 156;
-  const menuHeight = 200;
-  const hostWidth = store.localConfig.windowState.width;
-  const hostHeight = store.localConfig.windowState.height;
+  const menuWidth = 166;
+  const menuHeight = 228;
+  const hostWidth = window.innerWidth;
+  const hostHeight = window.innerHeight;
   contextMenu.value = {
     open: true,
     x: Math.max(8, Math.min(event.clientX, hostWidth - menuWidth - 8)),
@@ -412,22 +420,23 @@ function handleStageDoubleClick(event: MouseEvent) {
   void sendPetWindowCommand({ type: "open_main_window" });
 }
 
-function selectContextEdge(edge: PetWindowEdge) {
+function togglePlacementMode() {
   closeContextMenu();
   void sendPetWindowCommand({
-    type: "update_window_anchor",
-    edge,
-    x: null,
-    y: null,
+    type: "set_placement_mode", mode: standing.value ? "dock" : "stand",
   });
 }
 
-function resetContextAnchor() {
+function updateContextAnchor(changeEdge = false) {
   closeContextMenu();
+  const current = placement.value;
+  if (!owner.value || !current) return;
+  const edge = changeEdge ? (current.edge === "right" ? "left" : "right") : current.edge;
   void sendPetWindowCommand({
-    type: "update_window_anchor",
-    x: null,
-    y: null,
+    type: "place_pet", displayId: owner.value.id, bind: false,
+    placement: standing.value
+      ? { ...current, standingX: null }
+      : { ...current, edge, offset: null },
   });
 }
 
@@ -449,11 +458,14 @@ watch(
     () => store.petRuntime.status,
     () => store.petRuntime.clickThrough,
     () => store.petRuntime.interactionMode,
+    () => displays.value,
+    () => windowState.value.mode,
+    () => windowState.value.monitorId,
+    () => placement.value?.edge,
+    () => placement.value?.offset,
+    () => placement.value?.standingX,
     () => store.localConfig.windowState.width,
     () => store.localConfig.windowState.height,
-    () => store.localConfig.windowState.x,
-    () => store.localConfig.windowState.y,
-    () => store.localConfig.windowState.edge,
     () => store.localConfig.windowState.exposedPx,
     () => store.localConfig.windowState.alwaysOnTop,
   ],
@@ -537,6 +549,8 @@ onBeforeUnmount(() => {
     :data-status="store.petRuntime.status"
     :data-interactive="interactive"
     :data-dragging="dragging"
+    :data-mode="windowState.mode"
+    :style="{ transform: `translate3d(${offset.x}px, ${offset.y}px, 0)` }"
     @pointerdown="handleStagePointerDown"
     @pointermove="handleStagePointerMove"
     @pointerup="handleStagePointerUp"
@@ -659,21 +673,18 @@ onBeforeUnmount(() => {
       </li>
       <li class="pet-window__context-divider" role="separator"></li>
       <li>
-        <button
-          type="button"
-          role="menuitem"
-          @click="
-            selectContextEdge(
-              store.localConfig.windowState.edge === 'right' ? 'left' : 'right',
-            )
-          "
-        >
-          {{ store.localConfig.windowState.edge === "right" ? "贴到屏幕左侧" : "贴到屏幕右侧" }}
+        <button type="button" role="menuitem" @click="togglePlacementMode">
+          {{ standing ? "切换到智能贴边" : "切换到自由站立" }}
+        </button>
+      </li>
+      <li v-if="!standing">
+        <button type="button" role="menuitem" @click="updateContextAnchor(true)">
+          {{ placement?.edge === "right" ? "贴到屏幕左侧" : "贴到屏幕右侧" }}
         </button>
       </li>
       <li v-if="hasCustomAnchor">
-        <button type="button" role="menuitem" @click="resetContextAnchor">
-          重置贴边位置
+        <button type="button" role="menuitem" @click="updateContextAnchor()">
+          {{ standing ? "回到屏幕底部中央" : "重置贴边位置" }}
         </button>
       </li>
     </menu>

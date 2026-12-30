@@ -14,7 +14,7 @@ import {
   configuredModelFromManifest,
   modelMappingConfigFromManifest,
 } from "@/domain/config";
-import type { LocalDesktopConfig } from "@/domain/config";
+import type { LocalDesktopConfig, PetPlacement } from "@/domain/config";
 import {
   sanitizeModelPerformanceProfile,
   withLocalModelPerformanceProfileVersion,
@@ -55,7 +55,9 @@ import { clearPersistedGatewayConnection } from "@/services/gatewayConnectionSto
 import {
   readDesktopSettings,
   readSecureTokens,
+  sanitizePlacement,
   sanitizePetTriggerSettings,
+  validDisplayId,
   writeDesktopSettings,
   writeSecureTokens,
 } from "@/services/desktopSettingsStorage";
@@ -404,6 +406,7 @@ export const useDesktopStore = defineStore("desktop", {
       return true;
     },
     requestPetPeek() {
+      if (this.localConfig.windowState.mode === "stand") return false;
       return this.transitionPetRuntime("peek");
     },
     requestPetEmerge() {
@@ -681,10 +684,21 @@ export const useDesktopStore = defineStore("desktop", {
         petTriggers,
       });
     },
+    placePet(displayId: string, value: PetPlacement, bind = false) {
+      const placement = sanitizePlacement(value);
+      if (!placement || !validDisplayId(displayId)) return;
+      const current = this.localConfig.windowState;
+      this.updateDesktopWindowState({
+        monitorId: bind ? displayId : current.monitorId,
+        placements: { ...current.placements, [displayId]: placement },
+      });
+    },
     updateDesktopWindowState(
       patch: Partial<LocalDesktopConfig["windowState"]>,
     ) {
       const current = this.localConfig.windowState;
+      if (patch.mode !== undefined && patch.mode !== "dock" && patch.mode !== "stand") return;
+      if (patch.monitorId != null && !validDisplayId(patch.monitorId)) return;
       const width = Number.isFinite(patch.width)
         ? Math.min(720, Math.max(280, Number(patch.width)))
         : current.width;

@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { PhysicalPosition } from "@tauri-apps/api/dpi";
-import { currentMonitor, monitorFromPoint } from "@tauri-apps/api/window";
+import type { PetDisplay } from "@/domain/petDisplays";
 
 import { createDefaultLocalDesktopConfig } from "@/domain/config";
 import { transitionPetRuntime } from "@/domain/petRuntimeMachine";
@@ -42,20 +41,12 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 vi.mock("@tauri-apps/api/dpi", () => ({
-  LogicalSize: class {
-    readonly width: number;
-    readonly height: number;
-
+  PhysicalSize: class {
+    width: number;
+    height: number;
     constructor(width: number, height: number) {
       this.width = width;
       this.height = height;
-    }
-
-    toPhysical(scaleFactor: number) {
-      return {
-        width: this.width * scaleFactor,
-        height: this.height * scaleFactor,
-      };
     }
   },
   PhysicalPosition: class {
@@ -69,21 +60,20 @@ vi.mock("@tauri-apps/api/dpi", () => ({
   },
 }));
 
-vi.mock("@tauri-apps/api/window", () => {
-  const display = {
-    scaleFactor: 1,
-    workArea: {
-      position: { x: 0, y: 0 },
-      size: { width: 1920, height: 1080 },
-    },
-  };
-  return {
-    currentMonitor: vi.fn(async () => display),
-    monitorFromPoint: vi.fn(async () => display),
-    getCurrentWindow: () => windowMock,
-    primaryMonitor: vi.fn(async () => null),
-  };
-});
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => windowMock,
+}));
+
+const primary: PetDisplay = {
+  id: "left", name: "Primary", scaleFactor: 1, primary: true,
+  bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+  workArea: { x: 0, y: 0, width: 1920, height: 1080 },
+};
+const second: PetDisplay = {
+  id: "right", name: "Second", scaleFactor: 1.5, primary: false,
+  bounds: { x: 1920, y: 0, width: 2560, height: 1600 },
+  workArea: { x: 1920, y: 0, width: 2560, height: 1540 },
+};
 
 import { PetWindowController } from "./petWindowController";
 
@@ -107,7 +97,6 @@ describe("PetWindowController", () => {
   });
 
   afterEach(() => {
-    vi.mocked(currentMonitor).mockReset();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -118,7 +107,7 @@ describe("PetWindowController", () => {
       now += 160;
       return now;
     });
-    const controller = new PetWindowController();
+    const controller = new PetWindowController(() => [primary]);
     const emerging = transitionPetRuntime(
       createInitialPetRuntimeState(),
       "emerge",
@@ -137,7 +126,7 @@ describe("PetWindowController", () => {
   });
 
   it("restores click-through after show and topmost changes rewrite native styles", async () => {
-    const controller = new PetWindowController();
+    const controller = new PetWindowController(() => [primary]);
     const hidden = createInitialPetRuntimeState();
     controller.schedule(hidden, windowState);
     await vi.waitFor(() => expect(windowMock.show).toHaveBeenCalled());
@@ -151,52 +140,74 @@ describe("PetWindowController", () => {
     controller.dispose();
   });
 
-  it("keeps the original monitor when the tucked window mostly overlaps its neighbor", async () => {
-    const controller = new PetWindowController();
+  it("keeps the native frame on the owner while tucking the content at a seam", async () => {
+    const controller = new PetWindowController(() => [primary, second]);
     const hidden = createInitialPetRuntimeState();
-    const original = await currentMonitor();
+    const onOffset = vi.fn();
+    controller.onOffset = onOffset;
     controller.schedule(hidden, windowState);
     await vi.waitFor(() => expect(windowMock.show).toHaveBeenCalled());
-    vi.mocked(currentMonitor).mockResolvedValueOnce({
-      ...original!,
-      workArea: { ...original!.workArea, position: new PhysicalPosition(1920, 0) },
-    });
+    expect(windowMock.state.position).toEqual({ x: 1500, y: 460 });
+    expect(controller.getLastMetrics()?.position).toEqual({ x: 1878, y: 460 });
+    expect(onOffset).toHaveBeenLastCalledWith({ x: 378, y: 0 });
     controller.schedule({ ...hidden, status: "emerged" }, windowState);
-    await vi.waitFor(() => expect(windowMock.state.position.x).toBe(1500));
-    expect(monitorFromPoint).toHaveBeenCalledWith(960, 540);
+    await vi.waitFor(() => expect(onOffset).toHaveBeenLastCalledWith({ x: 0, y: 0 }));
+    expect(windowMock.setPosition.mock.calls.every(([point]) => point.x === 1500)).toBe(true);
     controller.dispose();
   });
 
-  it("retains the final drag position on immediate release and serializes native moves", async () => {
-    const controller = new PetWindowController();
+  it("retains the final physical cursor on immediate release and serializes native moves", async () => {
+    const controller = new PetWindowController(() => [primary, second]);
     const runtime = { ...createInitialPetRuntimeState(), status: "emerged" as const };
     controller.schedule(runtime, windowState);
     await vi.waitFor(() => expect(windowMock.show).toHaveBeenCalled());
-    controller.beginDrag();
-    controller.dragTo("right", 360);
-    controller.dragTo("right", 250);
-    const finalAnchor = controller.dragTo("right", 100);
-    controller.endDrag();
-    expect(finalAnchor).toEqual({ x: null, y: 100 });
-    await vi.waitFor(() => expect(windowMock.state.position.y).toBe(100));
+    controller.beginDrag({ x: 0.5, y: 0.5 });
+    controller.dragTo({ x: 1420, y: 360 });
+    controller.dragTo({ x: 1850, y: 250 });
+    const dropped = controller.endDrag({ x: 2100, y: 770 });
+    expect(dropped).toMatchObject({
+      bind: true, display: { id: "right" }, placement: { edge: "left", offset: 0.5 },
+    });
+    await vi.waitFor(() => expect(windowMock.state.position).toEqual({ x: 1920, y: 305 }));
+    expect(windowMock.setSize).toHaveBeenLastCalledWith(expect.objectContaining({ width: 630, height: 930 }));
     expect(windowMock.state.maxConcurrentPositions).toBe(1);
     controller.dispose();
   });
 
+  it("temporarily falls back and restores the selected screen and standing position", async () => {
+    let screens = [primary, second];
+    const controller = new PetWindowController(() => screens);
+    const runtime = { ...createInitialPetRuntimeState(), status: "emerged" as const };
+    const state = {
+      ...windowState, mode: "stand" as const, monitorId: second.id,
+      placements: { right: { edge: "top" as const, standingX: 1, offset: null } },
+    };
+    controller.schedule(runtime, state);
+    await vi.waitFor(() => expect(windowMock.state.position).toEqual({ x: 3850, y: 610 }));
+    screens = [primary];
+    controller.schedule(runtime, state);
+    await vi.waitFor(() => expect(windowMock.state.position).toEqual({ x: 750, y: 460 }));
+    screens = [primary, second];
+    controller.schedule(runtime, state);
+    await vi.waitFor(() => expect(windowMock.state.position).toEqual({ x: 3850, y: 610 }));
+    expect(state.monitorId).toBe(second.id);
+    controller.dispose();
+  });
+
   it("updates a hidden clip when resizing in place", async () => {
-    const controller = new PetWindowController();
+    const controller = new PetWindowController(() => [primary]);
     const hidden = createInitialPetRuntimeState();
     controller.schedule(hidden, { ...windowState, y: 0 });
     await vi.waitFor(() => expect(windowMock.show).toHaveBeenCalled());
     controller.schedule(hidden, { ...windowState, height: 720, y: 0 });
     await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("clip_pet_window_to_rect", {
-      left: 0, top: 0, right: 42, bottom: 720,
+      left: 378, top: 0, right: 420, bottom: 720,
     }));
     controller.dispose();
   });
 
   it("drops a superseded update before it can settle", async () => {
-    const controller = new PetWindowController();
+    const controller = new PetWindowController(() => [primary]);
     const hidden = createInitialPetRuntimeState();
     const emerging = transitionPetRuntime(hidden, "emerge", "balanced");
     const settled = vi.fn();
@@ -206,14 +217,14 @@ describe("PetWindowController", () => {
     controller.schedule(hidden, windowState);
 
     await vi.waitFor(() => {
-      expect(windowMock.state.position).toEqual({ x: 1878, y: 460 });
+      expect(controller.getLastMetrics()?.position).toEqual({ x: 1878, y: 460 });
     });
     expect(settled).not.toHaveBeenCalled();
     controller.dispose();
   });
 
   it("skips redundant native resize/style calls when state changes without geometry change", async () => {
-    const controller = new PetWindowController();
+    const controller = new PetWindowController(() => [primary]);
     const emerged = transitionPetRuntime(
       transitionPetRuntime(createInitialPetRuntimeState(), "emerge", "balanced"),
       "emerged",
@@ -242,7 +253,7 @@ describe("PetWindowController", () => {
       now += 40;
       return now;
     });
-    const controller = new PetWindowController();
+    const controller = new PetWindowController(() => [primary]);
     const hidden = createInitialPetRuntimeState();
     const peek = transitionPetRuntime(hidden, "peek", "balanced");
     const settled = vi.fn();
@@ -250,15 +261,16 @@ describe("PetWindowController", () => {
 
     controller.schedule(hidden, windowState);
     await vi.waitFor(() => {
-      expect(windowMock.state.position).toEqual({ x: 1878, y: 460 });
+      expect(controller.getLastMetrics()?.position).toEqual({ x: 1878, y: 460 });
     });
 
-    windowMock.setPosition.mockClear();
+    const offsets = vi.fn();
+    controller.onOffset = offsets;
     controller.schedule(peek, windowState);
     await vi.waitFor(() => {
-      expect(windowMock.state.position).toEqual({ x: 1794, y: 460 });
+      expect(controller.getLastMetrics()?.position).toEqual({ x: 1794, y: 460 });
     });
-    expect(windowMock.setPosition.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(offsets.mock.calls.length).toBeGreaterThanOrEqual(2);
     expect(settled).not.toHaveBeenCalled();
     controller.dispose();
   });

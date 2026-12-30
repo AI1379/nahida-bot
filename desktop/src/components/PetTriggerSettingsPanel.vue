@@ -3,6 +3,7 @@ import type { PetTriggerSettings } from "@/domain/config";
 
 const props = defineProps<{
   settings: PetTriggerSettings;
+  standing: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -37,11 +38,11 @@ function changeDuration(
   <section class="panel pet-trigger-settings" aria-label="桌宠触发设置">
     <header class="panel__header">
       <h2>桌宠触发方式</h2>
-      <span>靠近感应与空闲计时</span>
+      <span>{{ standing ? "对话空闲计时" : "靠近感应与空闲计时" }}</span>
     </header>
 
     <div class="pet-trigger-settings__body">
-      <label>
+      <label v-if="!standing">
         <span>唤醒距离：{{ settings.wakeDistancePx }} px</span>
         <input
           type="range"
@@ -53,7 +54,7 @@ function changeDuration(
         />
       </label>
 
-      <label>
+      <label v-if="!standing">
         <span>收起距离：{{ settings.hideDistancePx }} px</span>
         <input
           type="range"
@@ -65,7 +66,7 @@ function changeDuration(
         />
       </label>
 
-      <label>
+      <label v-if="!standing">
         <span>
           自动收起：{{ Math.round(settings.autoRetreatMs / 1000) }} 秒
         </span>
@@ -94,7 +95,10 @@ function changeDuration(
         />
       </label>
 
-      <p class="pet-trigger-settings__note">
+      <p v-if="standing" class="pet-trigger-settings__note">
+        对话超时后只关闭输入栏。手动收起后，可以从主窗口或托盘重新唤出桌宠。
+      </p>
+      <p v-else class="pet-trigger-settings__note">
         鼠标靠近到唤醒距离时，隐藏的桌宠会探出；离开到收起距离时会再次隐藏。
         收起距离会始终大于唤醒距离，避免桌宠反复闪动。
       </p>

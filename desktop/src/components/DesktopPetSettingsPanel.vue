@@ -1,9 +1,35 @@
 <script setup lang="ts">
+import { computed } from "vue";
+import { petProximityDefaults } from "@/config/desktopRuntimeDefaults";
 import NotificationQuietToggle from "@/components/NotificationQuietToggle.vue";
 import type { PerformanceMode, PetWindowEdge } from "@/domain/config";
+import { placementForDisplay, resolvePetDisplay, type PetDisplay } from "@/domain/petDisplays";
+import { usePetDisplays } from "@/services/petDisplays";
 import { useDesktopStore } from "@/stores/desktop";
 
 const store = useDesktopStore();
+const displays = usePetDisplays();
+const state = computed(() => store.localConfig.windowState);
+const standing = computed(() => state.value.mode === "stand");
+const owner = computed(() => resolvePetDisplay(displays.value, state.value.monitorId));
+const placement = computed(() => owner.value
+  ? placementForDisplay(state.value, owner.value)
+  : null);
+const disconnected = computed(() => state.value.monitorId && owner.value &&
+  owner.value.id !== state.value.monitorId);
+
+function displayLabel(display: PetDisplay, index: number) {
+  const number = display.name?.match(/DISPLAY(\d+)$/i)?.[1] ?? index + 1;
+  const { width, height } = display.bounds;
+  const primary = display.primary ? "（主屏）" : "";
+  return `显示器 ${number}${primary} · ${width} × ${height} · ${Math.round(display.scaleFactor * 100)}%`;
+}
+
+function resetStandingPosition() {
+  if (owner.value && placement.value) {
+    store.placePet(owner.value.id, { ...placement.value, standingX: null });
+  }
+}
 
 function selectModel(event: Event) {
   store.selectModel((event.target as HTMLSelectElement).value);
@@ -16,9 +42,12 @@ function updatePerformanceMode(event: Event) {
 }
 
 function updateEdge(event: Event) {
-  store.updateDesktopWindowState({
-    edge: (event.target as HTMLSelectElement).value as PetWindowEdge,
-  });
+  const edge = (event.target as HTMLSelectElement).value as PetWindowEdge;
+  if (owner.value && placement.value) {
+    store.placePet(owner.value.id, { ...placement.value, edge, offset: null });
+  } else {
+    store.updateDesktopWindowState({ edge });
+  }
 }
 
 function updateNumber(
@@ -53,15 +82,48 @@ function updateNumber(
         </select>
       </label>
 
-      <label class="desktop-pet-settings__field">
+      <div class="pet-placement desktop-pet-settings__field--wide">
+        <div class="pet-placement__modes" role="group" aria-label="桌宠停靠方式">
+          <button type="button" :aria-pressed="!standing"
+            @click="store.updateDesktopWindowState({ mode: 'dock' })">
+            智能贴边
+          </button>
+          <button type="button" :aria-pressed="standing"
+            @click="store.updateDesktopWindowState({ mode: 'stand' })">
+            自由站立
+          </button>
+        </div>
+        <p v-if="standing">桌宠会站在任务栏上方。左右拖动调整位置，也可以直接拖到另一块屏幕。空闲时保持显示。</p>
+        <p v-else>拖动桌宠，松手后吸附到最近的边缘。鼠标靠近外边缘时直接探头，在两屏接缝处需停留 {{ petProximityDefaults.seamDwellMs }} 毫秒。</p>
+        <label class="desktop-pet-settings__field">
+          <span>所在显示器</span>
+          <select :value="state.monitorId ?? ''"
+            @change="store.updateDesktopWindowState({ monitorId: ($event.target as HTMLSelectElement).value || null })">
+            <option value="">跟随主显示器</option>
+            <option v-if="disconnected" :value="state.monitorId" disabled>上次选择的显示器已断开</option>
+            <option v-for="(display, index) in displays" :key="display.id" :value="display.id">
+              {{ displayLabel(display, index) }}
+            </option>
+          </select>
+        </label>
+        <p v-if="disconnected" role="status">暂时在主屏显示。重新连接原显示器后，桌宠会自动回去。</p>
+      </div>
+
+      <label v-if="!standing" class="desktop-pet-settings__field">
         <span>贴边位置</span>
-        <select :value="store.localConfig.windowState.edge" @change="updateEdge">
+        <select :value="placement?.edge ?? state.edge" @change="updateEdge">
           <option value="right">右侧</option>
           <option value="left">左侧</option>
           <option value="bottom">底部</option>
           <option value="top">顶部</option>
         </select>
       </label>
+      <div v-else class="desktop-pet-settings__field">
+        <span>站立位置</span>
+        <button type="button" :disabled="placement?.standingX == null" @click="resetStandingPosition">
+          回到屏幕底部中央
+        </button>
+      </div>
 
       <label class="desktop-pet-settings__field">
         <span>性能模式</span>
@@ -105,7 +167,7 @@ function updateNumber(
         </div>
       </label>
 
-      <label class="desktop-pet-settings__field desktop-pet-settings__field--wide">
+      <label v-if="!standing" class="desktop-pet-settings__field desktop-pet-settings__field--wide">
         <span>收起时露出 {{ store.localConfig.windowState.exposedPx }} px</span>
         <input
           type="range"
@@ -129,7 +191,7 @@ function updateNumber(
       </label>
 
       <p class="desktop-pet-settings__note desktop-pet-settings__field--wide">
-        设置会立即保存到本机。隐藏状态下调整尺寸或贴边位置，也会同步到桌宠窗口。
+        每块屏幕会分别记住贴边和站立位置。右键点击桌宠可以切换模式或手动收起，在托盘菜单中可以重新唤出。
       </p>
     </div>
   </section>

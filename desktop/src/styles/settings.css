@@ -565,6 +565,52 @@
 .desktop-pet-settings__field {
   display: grid;
   gap: 7px;
+  min-width: 0;
+}
+
+.pet-placement {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid #dce6dd;
+  background: #f8faf7;
+  min-width: 0;
+}
+
+.pet-placement__modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 3px;
+  border-radius: 10px;
+  background: #e7eee7;
+}
+
+.pet-placement__modes button {
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #4b6455;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.pet-placement__modes button[aria-pressed="true"] {
+  background: #fff;
+  color: #19683f;
+  box-shadow: 0 1px 4px rgb(25 68 41 / 15%);
+}
+
+.pet-placement p {
+  margin: 0;
+  font-size: 12px;
+  color: #4c6154;
+  line-height: 1.6;
+}
+
+.pet-placement select {
+  min-width: 0;
+  width: 100%;
 }
 
 .desktop-pet-settings__field--wide {

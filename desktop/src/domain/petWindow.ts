@@ -45,6 +45,26 @@ function visibleLength(
   return axisLength;
 }
 
+// The native window stays on its display. Move just the WebView content
+// so a tucked window never changes monitor or DPI at a shared boundary.
+export function petSlideOffset(
+  edge: PetWindowEdge,
+  status: PetRuntimeStatus,
+  size: PhysicalSize,
+  exposedPx: number,
+  standing: boolean,
+): PhysicalPoint {
+  if (standing) {
+    return { x: 0, y: status === "hidden" || status === "retreating" ? size.height : 0 };
+  }
+  const hiddenX = Math.round(size.width - visibleLength(status, size.width, exposedPx));
+  const hiddenY = Math.round(size.height - visibleLength(status, size.height, exposedPx));
+  return {
+    x: edge === "left" ? -hiddenX : edge === "right" ? hiddenX : 0,
+    y: edge === "top" ? -hiddenY : edge === "bottom" ? hiddenY : 0,
+  };
+}
+
 function clampAxis(value: number, min: number, max: number): number {
   if (max < min) return min;
   return Math.max(min, Math.min(max, value));

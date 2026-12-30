@@ -237,7 +237,11 @@
 }
 
 .pet-window[data-dragging="true"] {
-  cursor: ns-resize;
+  cursor: grabbing;
+}
+
+.pet-window[data-mode="stand"][data-dragging="true"] {
+  cursor: ew-resize;
 }
 
 .pet-window__context-menu {
@@ -245,7 +249,9 @@
   z-index: 14;
   display: grid;
   gap: 2px;
-  min-width: 148px;
+  width: min(166px, calc(100% - 16px));
+  max-height: calc(100% - 16px);
+  overflow-y: auto;
   margin: 0;
   padding: 6px;
   list-style: none;

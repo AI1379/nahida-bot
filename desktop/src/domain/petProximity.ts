@@ -1,5 +1,8 @@
 import type { PhysicalPoint, PhysicalRect } from "./petWindow";
 import type { PetRuntimeStatus } from "./runtime";
+import { petProximityDefaults } from "@/config/desktopRuntimeDefaults";
+import type { PetPlacementMode, PetWindowEdge } from "./config";
+import { containsPoint, isSharedEdgeAt, type PetDisplay } from "./petDisplays";
 
 export type ProximityIntent = "peek" | "emerge" | "hide" | "activity";
 
@@ -64,5 +67,70 @@ export function proximityIntent(
     default:
       // emerging / retreating / error: transitions own the window.
       return null;
+  }
+}
+
+export interface PetProximityLayout {
+  display: PetDisplay;
+  displays: PetDisplay[];
+  mode: PetPlacementMode;
+  edge: PetWindowEdge;
+  position: PhysicalPoint;
+  physicalSize: { width: number; height: number };
+}
+
+/** Only a continuous, nearly stationary hover on the pet's side can wake a seam. */
+export class PetProximityGate {
+  private dwell: { point: PhysicalPoint; since: number; key: string; approved: boolean } | null = null;
+
+  reset() {
+    this.dwell = null;
+  }
+
+  get pending() {
+    return this.dwell !== null && !this.dwell.approved;
+  }
+
+  sample(
+    status: PetRuntimeStatus,
+    cursor: PhysicalPoint,
+    layout: PetProximityLayout,
+    thresholds: ProximityThresholds,
+    now: number,
+  ): ProximityIntent | null {
+    const { display, displays, mode, edge, position, physicalSize } = layout;
+    if (!containsPoint(display.bounds, cursor)) {
+      this.reset();
+      return status === "peek" ? "hide" : null;
+    }
+    const scale = display.scaleFactor;
+    const intent = proximityIntent(status, cursor, { ...position, ...physicalSize }, display.workArea, {
+      wakeDistancePx: thresholds.wakeDistancePx * scale,
+      hideDistancePx: thresholds.hideDistancePx * scale,
+    });
+    if (mode === "stand") {
+      this.reset();
+      return intent === "activity" ? intent : null;
+    }
+    const key = display.id + ":" + edge;
+    // After an intentional peek the user can reach for the pet without
+    // waiting through a second dwell. Crossing away still clears the gate.
+    if (status === "peek" && this.dwell?.key === key && this.dwell.approved) {
+      if (intent !== null) this.reset();
+      return intent;
+    }
+    if ((intent !== "peek" && intent !== "emerge") || !isSharedEdgeAt(display, displays, edge, cursor)) {
+      this.reset();
+      return intent;
+    }
+    if (!this.dwell || this.dwell.key !== key ||
+        Math.hypot(cursor.x - this.dwell.point.x, cursor.y - this.dwell.point.y) >
+          petProximityDefaults.seamTolerancePx * scale) {
+      this.dwell = { key, point: cursor, since: now, approved: false };
+      return null;
+    }
+    if (now - this.dwell.since < petProximityDefaults.seamDwellMs) return null;
+    this.dwell.approved = true;
+    return intent;
   }
 }

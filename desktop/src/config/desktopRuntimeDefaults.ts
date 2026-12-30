@@ -150,7 +150,12 @@ export const ttsDefaults = {
 } as const;
 
 export const petProximityDefaults = {
-  pollIntervalMs: 250,
+  seamDwellMs: 350,
+  seamTolerancePx: 12,
+  displayRefreshMs: 2500,
+  // Only the cursor crosses IPC on each poll. Sample a seam promptly enough
+  // to distinguish a short pass-through from a deliberate hover.
+  pollIntervalMs: 100,
   wakeDistancePx: 96,
   hideDistancePx: 220,
   /** Minimum gap between pointer_activity commands sent to the main window. */

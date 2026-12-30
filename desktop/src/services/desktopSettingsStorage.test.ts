@@ -20,6 +20,28 @@ function defaultLocalConfig() {
 }
 
 describe("desktop settings persistence", () => {
+  it("round-trips standing positions and validates per-screen data without losing legacy offsets", () => {
+    const fallback = defaultLocalConfig();
+    const restored = sanitizeLocalDesktopConfig({
+      windowState: {
+        mode: "stand", monitorId: "offline", y: 180,
+        placements: {
+          a: { edge: "left", offset: -1, standingX: 0.7 },
+          b: { edge: "top", offset: 0.2, standingX: 9 },
+          invalid: { edge: "unknown", offset: null },
+        },
+      },
+    }, fallback);
+    const saved = createPersistedDesktopSettings(restored, defaultGatewayConnectionSettings, {});
+    expect(saved.localConfig.windowState).toMatchObject({ mode: "stand", monitorId: "offline", y: 180 });
+    expect(saved.localConfig.windowState.placements).toEqual({
+      a: { edge: "left", offset: 0, standingX: 0.7 },
+      b: { edge: "top", offset: 0.2, standingX: 1 },
+    });
+    expect(sanitizeLocalDesktopConfig({ windowState: { edge: "top", x: 120 } }, fallback).windowState)
+      .toMatchObject({ mode: "dock", monitorId: null, placements: {}, x: 120, edge: "top" });
+  });
+
   it("never includes credentials in the ordinary settings snapshot", () => {
     const snapshot = createPersistedDesktopSettings(
       defaultLocalConfig(),

@@ -5,6 +5,7 @@ import type {
   LocalDesktopConfig,
   ModelMappingConfig,
   PerformanceMode,
+  PetPlacement,
   PetTriggerSettings,
   PetWindowEdge,
 } from "@/domain/config";
@@ -64,6 +65,30 @@ function sanitizeCoordinate(
   return typeof value === "number" && Number.isFinite(value)
     ? Math.max(-10000, Math.min(10000, value))
     : fallback;
+}
+
+export function validDisplayId(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 &&
+    value.length <= 256 && !Object.hasOwn(Object.prototype, value);
+}
+
+export function sanitizePlacement(value: unknown): PetPlacement | null {
+  if (!isRecord(value)) return null;
+  const { edge } = value;
+  if (edge !== "left" && edge !== "right" && edge !== "top" && edge !== "bottom") return null;
+  const ratio = (n: unknown) => typeof n === "number" && Number.isFinite(n)
+    ? Math.min(1, Math.max(0, n)) : null;
+  return { edge, offset: ratio(value.offset), standingX: ratio(value.standingX) };
+}
+
+function sanitizePlacements(value: unknown): Record<string, PetPlacement> {
+  const result: Record<string, PetPlacement> = {};
+  if (!isRecord(value)) return result;
+  for (const [id, raw] of Object.entries(value)) {
+    const position = sanitizePlacement(raw);
+    if (validDisplayId(id) && position) result[id] = position;
+  }
+  return result;
 }
 
 function sanitizeModelConfig(
@@ -198,6 +223,11 @@ export function sanitizeLocalDesktopConfig(
       : fallback.selectedModelId,
     modelConfigs,
     windowState: {
+      mode: rawWindow.mode === "stand" || rawWindow.mode === "dock"
+        ? rawWindow.mode : fallback.windowState.mode,
+      monitorId: rawWindow.monitorId === null || validDisplayId(rawWindow.monitorId)
+        ? rawWindow.monitorId : fallback.windowState.monitorId,
+      placements: sanitizePlacements(rawWindow.placements ?? fallback.windowState.placements),
       width: finiteNumber(rawWindow.width, fallback.windowState.width, 160, 2400),
       height: finiteNumber(rawWindow.height, fallback.windowState.height, 200, 2400),
       x: sanitizeCoordinate(rawWindow.x, fallback.windowState.x),

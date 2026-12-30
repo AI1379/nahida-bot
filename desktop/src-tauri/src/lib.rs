@@ -2,6 +2,7 @@ mod computer_use;
 mod desktop_context;
 mod gateway_node;
 mod motion_dataset;
+mod pet_displays;
 #[cfg(windows)]
 mod pet_mouse_hook;
 mod remote_control;
@@ -262,6 +263,7 @@ pub fn run() {
             desktop_context::desktop_context_set_quiet,
             gateway_node::gateway_node_plugin_call,
             polish_pet_window,
+            pet_displays::pet_displays,
             set_pet_click_through,
             clip_pet_window_to_rect,
             set_pet_hit_rect,

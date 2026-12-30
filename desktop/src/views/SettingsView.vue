@@ -134,6 +134,7 @@ function pluginPageSectionId(pluginId: string, pageId: string): string {
         <template v-else-if="activeSection === 'pet'">
           <DesktopPetSettingsPanel />
           <PetTriggerSettingsPanel
+            :standing="store.localConfig.windowState.mode === 'stand'"
             :settings="store.localConfig.petTriggers"
             @update="updatePetTriggerSettings"
           />

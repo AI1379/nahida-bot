@@ -580,8 +580,10 @@ export function useDesktopRuntimeController(
     }
 
     if (store.readingBubble && (status === "emerged" || status === "chat")) return;
+    const standing = store.localConfig.windowState.mode === "stand";
 
     if (status === "emerged") {
+      if (standing) return;
       autoRetreatTimer = setTimeout(
         () => store.requestPetRetreat(),
         store.localConfig.petTriggers.autoRetreatMs,
@@ -591,7 +593,7 @@ export function useDesktopRuntimeController(
 
     if (status === "error") {
       autoRetreatTimer = setTimeout(
-        () => store.requestPetRetreat(),
+        () => standing ? store.wakePet() : store.requestPetRetreat(),
         desktopWindowDefaults.errorRetreatMs,
       );
       return;
@@ -650,6 +652,12 @@ export function useDesktopRuntimeController(
       case "toggle_pomodoro":
         desktopPlugins.invokeAction(POMODORO_PLUGIN_ID, "toggle");
         break;
+      case "set_placement_mode":
+        store.updateDesktopWindowState({ mode: command.mode });
+        break;
+      case "place_pet":
+        store.placePet(command.displayId, command.placement, command.bind);
+        break;
       case "update_window_anchor":
         store.updateDesktopWindowState({
           ...(command.x !== undefined ? { x: command.x } : {}),
@@ -679,6 +687,14 @@ export function useDesktopRuntimeController(
     { immediate: true },
   );
 
+  // Entering standing mode (including app startup) shows the pet once.
+  // An explicit retreat from the tray must still work afterwards.
+  watch(
+    () => store.localConfig.windowState.mode,
+    (mode) => { if (mode === "stand") store.wakePet(); },
+    { immediate: true },
+  );
+
   watch(
     // lastEventAt re-arms the timers when activity happens without a status
     // change (e.g. a reply playing inside chat keeps the chat session alive);
@@ -688,6 +704,7 @@ export function useDesktopRuntimeController(
       () => store.petRuntime.lastEventAt,
       () => store.readingBubble?.id,
       () => store.localConfig.petTriggers,
+      () => store.localConfig.windowState.mode,
     ] as const,
     ([status]) => schedulePetState(status),
     { immediate: true },

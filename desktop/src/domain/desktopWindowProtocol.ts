@@ -1,5 +1,5 @@
 import type { ReadingNotification } from "@/services/readingNotifications";
-import type { LocalDesktopConfig, PetWindowEdge } from "./config";
+import type { LocalDesktopConfig, PetPlacement, PetPlacementMode, PetWindowEdge } from "./config";
 import type { DisplayPlan } from "./displayPlan";
 import type { PetRuntimeState, PresentationPlan } from "./runtime";
 import type { TurnRecord } from "./conversation";
@@ -43,6 +43,8 @@ export type PetWindowCommand =
   | { type: "open_main_window" }
   /** Toggle the built-in Pomodoro focus session from the system tray. */
   | { type: "toggle_pomodoro" }
+  | { type: "set_placement_mode"; mode: PetPlacementMode }
+  | { type: "place_pet"; displayId: string; placement: PetPlacement; bind: boolean }
   /** Persist a dragged edge offset or edge switch initiated from the pet window. */
   | {
       type: "update_window_anchor";

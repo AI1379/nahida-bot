@@ -16,9 +16,20 @@ import {
 
 export type PerformanceMode = "power_saver" | "balanced" | "active";
 export type PetWindowEdge = "left" | "right" | "top" | "bottom";
+export type PetPlacementMode = "dock" | "stand";
+export interface PetPlacement {
+  edge: PetWindowEdge;
+  /** Fractions of the available travel after subtracting the physical window size. */
+  offset: number | null;
+  standingX: number | null;
+}
 export type InteractionMode = "click_through" | "interactive";
 
 export interface DesktopWindowState {
+  mode: PetPlacementMode;
+  /** null follows the system primary display, even if the primary changes. */
+  monitorId: string | null;
+  placements: Record<string, PetPlacement>;
   width: number;
   height: number;
   x: number | null;
@@ -83,9 +94,9 @@ export interface PomodoroSettings {
 }
 
 export interface PetTriggerSettings {
-  /** Cursor distance (physical px) that wakes the hidden pet into peek. */
+  /** Logical pixels. The proximity gate scales these for the selected display. */
   wakeDistancePx: number;
-  /** Cursor distance (physical px) beyond which a peeking pet hides again. */
+  /** Logical distance beyond which a peeking pet hides again. */
   hideDistancePx: number;
   /** Retreat to the edge after the pet stayed emerged for this long. */
   autoRetreatMs: number;
@@ -151,6 +162,9 @@ export function createDefaultLocalDesktopConfig(
       ]),
     ),
     windowState: {
+      mode: "dock",
+      monitorId: null,
+      placements: {},
       width: desktopWindowDefaults.width,
       height: desktopWindowDefaults.height,
       x: null,
