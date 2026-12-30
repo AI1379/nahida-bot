@@ -557,4 +557,87 @@ describe("Live2DPresentationController", () => {
     expect(renderer.normalizedMotions[0]?.id).toContain(":shake");
     expect(renderer.normalizedMotions[0]?.channels).toContain("headYaw");
   });
+
+  it("resets expressions back to neutral when the model has no neutral mapping", async () => {
+    const resetExpression = vi.fn();
+    const renderer: FakeRenderer & Pick<Live2DRenderer, "resetExpression"> =
+      new FakeRenderer();
+    renderer.resetExpression = resetExpression;
+    const controller = new Live2DPresentationController(renderer);
+    controller.setManifest({ ...manifest, emotionMap: { happy: ["Happy1"] } });
+
+    await controller.applyExpression("neutral", "neutral");
+    expect(resetExpression).toHaveBeenCalledTimes(1);
+    controller.dispose();
+  });
+
+  it("defers prepared expression until startPreparedMotion fires", async () => {
+    const renderer = new FakeRenderer();
+    renderer.successfulExpression = "neutral-expression";
+    const controller = new Live2DPresentationController(renderer);
+    controller.setManifest(manifest);
+
+    await controller.applyPresentation(
+      {
+        expressionKey: "neutral",
+        emotion: "neutral",
+        motion: "speaking",
+        renderMode: "speaking",
+        assistantText: "好的。",
+        motionDurationMs: 1200,
+      },
+      true,
+    );
+    expect(renderer.expressions).toEqual([]);
+    await controller.startPreparedMotion(Date.now());
+    expect(renderer.expressions).toEqual(["neutral-expression"]);
+    controller.dispose();
+  });
+
+  it("lets an in-flight emerge transition finish when settling to idle", async () => {
+    const renderer = new FakeRenderer();
+    const sources: string[][] = [];
+    const mixer: MotionMixer = {
+      id: "capturing-mixer",
+      version: "1",
+      mix(layers) {
+        sources.push(layers.map((layer) => layer.source));
+        return layers.at(-1)?.clip ?? null;
+      },
+    };
+    const controller = new Live2DPresentationController(renderer, {
+      motionMixer: mixer,
+    });
+    controller.setManifest({ ...manifest, motionMap: {} });
+
+    await controller.playMotion("emerge");
+    await controller.playMotion("idle");
+
+    expect(sources.at(-1)).toEqual(
+      expect.arrayContaining(["state-transition", "idle"]),
+    );
+    controller.dispose();
+  });
+
+  it("plays tactile micro-reactions without interrupting speech or emitting telemetry", async () => {
+    const renderer = new FakeRenderer();
+    let telemetryCount = 0;
+    const controller = new Live2DPresentationController(renderer, {
+      motionTelemetry: {
+        async recordDecision() { telemetryCount += 1; },
+        async recordExecution() { telemetryCount += 1; },
+        async recordInvalid() { telemetryCount += 1; },
+      },
+    });
+    controller.setManifest({ ...manifest, motionMap: {} });
+
+    controller.setRenderMode("idle");
+    expect(await controller.playMicroReaction("happy-bounce", { intensity: 0.4 })).toBe(true);
+    expect(renderer.normalizedMotions.at(-1)?.id).toContain(":happy-bounce");
+    expect(telemetryCount).toBe(0);
+
+    controller.setRenderMode("speaking");
+    expect(await controller.playMicroReaction("nod")).toBe(false);
+    controller.dispose();
+  });
 });

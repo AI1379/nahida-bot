@@ -26,9 +26,12 @@ import {
   type ModelSettingsDebugApi,
 } from "./live2dDebug";
 import {
+  buildTextLipSyncEnvelope,
   lipSyncParameterIdsForManifest,
-  lipSyncValueForSpeakingPulse,
+  lipSyncValueForNaturalCadence,
+  sampleTextLipSyncEnvelope,
   scaleLipSyncParameterValue,
+  type TextLipSyncEnvelope,
 } from "./live2dLipSync";
 import { clamp } from "./live2dMath";
 import {
@@ -41,6 +44,11 @@ import {
   live2dParameterIdsByPoseChannel,
   live2DValueToNormalizedPose,
 } from "./live2dRetargeting";
+import {
+  buildModelSilhouetteProfile,
+  hitTestSilhouetteProfile,
+  type ModelSilhouetteProfile,
+} from "./live2dSilhouette";
 
 declare global {
   interface Window {
@@ -49,16 +57,28 @@ declare global {
   }
 }
 
+export interface Live2DVisibleBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface Live2DRenderer {
   loadModel(manifest: Live2DModelManifest): Promise<void>;
   updateModelConfig(manifest: Live2DModelManifest): void;
   applyExpression(expressionName: string): Promise<boolean>;
+  resetExpression?(): void;
   playModelMotion(group: string, index: number): Promise<boolean>;
   prepareModelMotion?(group: string, index: number): Promise<boolean>;
   playNormalizedMotion(clip: NormalizedMotionClip): boolean;
   getNormalizedPose(): NormalizedPoseValues;
   clearRuntimeMotion(): void;
   setLipSync(value: number): void;
+  setSpeechContext?(text: string, durationMs?: number): void;
+  setGazeTarget?(x: number | null, y: number | null): void;
+  hitTestClientPoint?(clientX: number, clientY: number): boolean;
+  getVisibleModelBounds?(): Live2DVisibleBounds | null;
   setFpsMode(mode: RenderMode): void;
   dispose(): void;
 }
@@ -68,6 +88,33 @@ export interface Live2DRendererOptions {
 }
 
 type Live2DModelInstance = Awaited<ReturnType<typeof Live2DModel.from>>;
+
+interface BreathParameterLike {
+  parameterId?: string;
+  peak?: number;
+  weight?: number;
+}
+
+interface InternalModelExtras {
+  coreModel?: CubismCoreModelDebugApi;
+  settings?: ModelSettingsDebugApi;
+  pixelsPerUnit?: number;
+  originalWidth?: number;
+  originalHeight?: number;
+  localTransform?: PIXI.Matrix;
+  breath?: {
+    getParameters?: () => BreathParameterLike[];
+  };
+  focusController?: {
+    focus?: (x: number, y: number, instant?: boolean) => void;
+  };
+  motionManager?: {
+    loadMotion?: (group: string, index: number) => Promise<unknown>;
+    expressionManager?: {
+      resetExpression?: () => void;
+    };
+  };
+}
 
 export type {
   Live2DDebugSnapshot,
@@ -79,6 +126,12 @@ export type {
   Live2DPartDebugInfo,
 } from "./live2dDebug";
 
+function applyDeadzone(value: number, deadzone: number): number {
+  const abs = Math.abs(value);
+  if (abs <= deadzone) return 0;
+  return Math.sign(value) * ((abs - deadzone) / (1 - deadzone));
+}
+
 export class WebLive2DRenderer implements Live2DRenderer {
   private app: PIXI.Application | null = null;
   private model: Live2DModelInstance | null = null;
@@ -86,9 +139,19 @@ export class WebLive2DRenderer implements Live2DRenderer {
   private resizeObserver: ResizeObserver | null = null;
   private renderMode: RenderMode = "idle";
   private motionBoostUntil = 0;
-  private externalLipSyncUntil = 0;
+  private wasSuspended = false;
+  private justResumedFromSuspend = false;
+  private externalLipSyncActive = false;
+  private lastExternalLipSyncAt = 0;
   private externalLipSyncValue = 0;
+  private currentLipSyncValue = 0;
+  private lastLipSyncTickAt = 0;
+  private textLipSyncEnvelope: TextLipSyncEnvelope | null = null;
+  private speechStartedAt = 0;
+  private gazeTarget: { x: number; y: number } | null = null;
   private activeMotionClipId: string | null = null;
+  private activeMotionIsIdleOnly = true;
+  private silhouette: ModelSilhouetteProfile | null = null;
   private readonly host: HTMLElement;
   private readonly profile: Live2DRendererProfile;
   private readonly parameterOverrides = new Map<number, DebugOverride>();
@@ -97,12 +160,12 @@ export class WebLive2DRenderer implements Live2DRenderer {
     number,
     RuntimeParameterOverride
   >();
+  private readonly baseBreathWeights = new Map<BreathParameterLike, number>();
 
   constructor(host: HTMLElement, options: Live2DRendererOptions = {}) {
     this.host = host;
     this.profile = options.profile ?? "pet";
     window.PIXI = PIXI;
-    Live2DModel.registerTicker(PIXI.Ticker);
   }
 
   async loadModel(manifest: Live2DModelManifest): Promise<void> {
@@ -128,9 +191,11 @@ export class WebLive2DRenderer implements Live2DRenderer {
     this.host.appendChild(app.view);
     this.app = app;
 
+    // Disable autoUpdate so PIXI.Ticker.shared never spins in the background
+    // or accumulates huge deltaTime spikes while the pet window is suspended.
     const model = await Live2DModel.from(manifest.entry, {
       autoInteract: false,
-      autoUpdate: true,
+      autoUpdate: false,
     });
     model.anchor.set(
       live2dRuntimeDefaults.layout.anchorX,
@@ -139,11 +204,21 @@ export class WebLive2DRenderer implements Live2DRenderer {
     model.interactive = false;
     app.stage.addChild(model);
     this.model = model;
-    // Feed physics the procedural pose, then enforce channel ownership after
-    // expressions, natural movement and physics have updated the model.
-    model.internalModel.on("afterMotionUpdate", this.applyRuntimeParameterMotion);
-    model.internalModel.on("beforeModelUpdate", this.applyRuntimeParameterMotion);
-    model.internalModel.on("beforeModelUpdate", this.applyDebugOverrides);
+    this.silhouette = null;
+
+    this.tameNaturalBreath();
+
+    // Drive the model from the app's own ticker with clamped deltaTime.
+    app.ticker.add?.(this.onAppTick);
+
+    // Apply procedural pose channels once before expressions, natural breath,
+    // gaze focus, and physics so expressions layer cleanly and hair physics
+    // always reacts to the true final pose.
+    model.internalModel.on(
+      "afterMotionUpdate",
+      this.applyRuntimeParameterMotion,
+    );
+    model.internalModel.on("beforeModelUpdate", this.applyPostPhysicsOverrides);
 
     this.resizeObserver = new ResizeObserver(() => this.fitModel());
     this.resizeObserver.observe(this.host);
@@ -168,6 +243,10 @@ export class WebLive2DRenderer implements Live2DRenderer {
     }
   }
 
+  resetExpression(): void {
+    this.getInternalModel()?.motionManager?.expressionManager?.resetExpression?.();
+  }
+
   async playModelMotion(group: string, index: number): Promise<boolean> {
     if (!this.model || !group) return false;
     try {
@@ -181,13 +260,21 @@ export class WebLive2DRenderer implements Live2DRenderer {
   clearRuntimeMotion(): void {
     this.releaseRuntimeChannels(new Set());
     this.activeMotionClipId = null;
+    this.activeMotionIsIdleOnly = true;
+    this.externalLipSyncActive = false;
+    this.textLipSyncEnvelope = null;
     this.applyLipSyncValue(0);
   }
 
   async prepareModelMotion(group: string, index: number): Promise<boolean> {
     if (!this.model || !group) return false;
     try {
-      return Boolean(await this.model.internalModel.motionManager.loadMotion(group, index));
+      return Boolean(
+        await this.getInternalModel()?.motionManager?.loadMotion?.(
+          group,
+          index,
+        ),
+      );
     } catch {
       return false;
     }
@@ -198,24 +285,158 @@ export class WebLive2DRenderer implements Live2DRenderer {
     const now = performance.now();
     for (const [index, override] of this.runtimeParameterOverrides) {
       if (retained.has(index)) continue;
-      this.runtimeParameterOverrides.set(index, releaseRuntimeParameterOverride(
-        override,
-        coreModel?.getParameterValueByIndex?.(index) ?? override.finalValue,
-        now,
-      ));
+      this.runtimeParameterOverrides.set(
+        index,
+        releaseRuntimeParameterOverride(
+          override,
+          coreModel?.getParameterValueByIndex?.(index) ?? override.finalValue,
+          now,
+        ),
+      );
     }
   }
 
   setLipSync(value: number): void {
+    this.externalLipSyncActive = true;
     this.externalLipSyncValue = clamp(value, 0, 1);
-    this.externalLipSyncUntil = performance.now() + 250;
-    this.applyLipSyncValue(this.externalLipSyncValue);
+    this.lastExternalLipSyncAt = performance.now();
+    this.currentLipSyncValue = this.externalLipSyncValue;
+    this.applyLipSyncValue(this.currentLipSyncValue);
+  }
+
+  setSpeechContext(text: string, durationMs?: number): void {
+    this.speechStartedAt = performance.now();
+    this.textLipSyncEnvelope =
+      text.trim() && durationMs && durationMs > 0
+        ? buildTextLipSyncEnvelope(text, durationMs)
+        : null;
+  }
+
+  setGazeTarget(x: number | null, y: number | null): void {
+    if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) {
+      this.gazeTarget = null;
+      return;
+    }
+    const deadzone = live2dRuntimeDefaults.gaze.deadzone;
+    this.gazeTarget = {
+      x: applyDeadzone(clamp(x, -1, 1), deadzone),
+      y: applyDeadzone(clamp(y, -1, 1), deadzone),
+    };
+  }
+
+  hitTestClientPoint(clientX: number, clientY: number): boolean {
+    if (!this.model || !this.app) return false;
+    const view = this.app.view as HTMLCanvasElement | undefined;
+    const rect = view?.getBoundingClientRect?.();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+
+    const stageX = clientX - rect.left;
+    const stageY = clientY - rect.top;
+    if (stageX < 0 || stageY < 0 || stageX > rect.width || stageY > rect.height) {
+      return false;
+    }
+
+    const silhouette = this.ensureSilhouetteProfile();
+    const toModelPosition = (
+      this.model as unknown as {
+        toModelPosition?: (point: { x: number; y: number }) => { x: number; y: number };
+      }
+    ).toModelPosition;
+
+    if (silhouette && typeof toModelPosition === "function") {
+      const modelPoint = toModelPosition.call(this.model, {
+        x: stageX,
+        y: stageY,
+      });
+      const padding = Math.max(
+        10,
+        (silhouette.maxX - silhouette.minX) * 0.035,
+      );
+      return hitTestSilhouetteProfile(
+        silhouette,
+        modelPoint.x,
+        modelPoint.y,
+        padding,
+      );
+    }
+
+    const bounds = this.getVisibleModelBounds();
+    if (!bounds) return false;
+    return (
+      stageX >= bounds.x &&
+      stageX <= bounds.x + bounds.width &&
+      stageY >= bounds.y &&
+      stageY <= bounds.y + bounds.height
+    );
+  }
+
+  getVisibleModelBounds(): Live2DVisibleBounds | null {
+    if (!this.model) return null;
+    const silhouette = this.ensureSilhouetteProfile();
+    const internalModel = this.getInternalModel();
+    const worldTransform = (
+      this.model as unknown as { worldTransform?: PIXI.Matrix }
+    ).worldTransform;
+
+    if (
+      silhouette &&
+      internalModel?.localTransform &&
+      worldTransform &&
+      typeof internalModel.localTransform.apply === "function" &&
+      typeof worldTransform.apply === "function"
+    ) {
+      const corners = [
+        new PIXI.Point(silhouette.minX, silhouette.minY),
+        new PIXI.Point(silhouette.maxX, silhouette.minY),
+        new PIXI.Point(silhouette.minX, silhouette.maxY),
+        new PIXI.Point(silhouette.maxX, silhouette.maxY),
+      ].map((pt) => worldTransform.apply(internalModel.localTransform!.apply(pt)));
+      const xs = corners.map((pt) => pt.x);
+      const ys = corners.map((pt) => pt.y);
+      const minX = Math.min(...xs);
+      const maxX = Math.max(...xs);
+      const minY = Math.min(...ys);
+      const maxY = Math.max(...ys);
+      if (maxX > minX && maxY > minY) {
+        return {
+          x: minX,
+          y: minY,
+          width: maxX - minX,
+          height: maxY - minY,
+        };
+      }
+    }
+
+    const getBounds = (
+      this.model as unknown as {
+        getBounds?: (skipUpdate?: boolean) => {
+          x: number;
+          y: number;
+          width: number;
+          height: number;
+        };
+      }
+    ).getBounds;
+    if (typeof getBounds !== "function") return null;
+    const raw = getBounds.call(this.model, true);
+    if (!raw || raw.width <= 0 || raw.height <= 0) return null;
+    const insetX = raw.width * 0.16;
+    const insetY = raw.height * 0.06;
+    return {
+      x: raw.x + insetX,
+      y: raw.y + insetY,
+      width: Math.max(1, raw.width - insetX * 2),
+      height: Math.max(1, raw.height - insetY * 2),
+    };
   }
 
   setFpsMode(mode: RenderMode): void {
     if (!this.app) return;
     this.renderMode = mode;
     if (mode !== "speaking") {
+      this.externalLipSyncActive = false;
+      this.textLipSyncEnvelope = null;
+      this.currentLipSyncValue = 0;
       this.applyLipSyncValue(0);
     }
     this.applyTickerFps();
@@ -229,8 +450,13 @@ export class WebLive2DRenderer implements Live2DRenderer {
       this.motionBoostUntil > performance.now(),
     );
     if (fps <= 0) {
+      this.wasSuspended = true;
       this.app.ticker.stop();
       return;
+    }
+    if (this.wasSuspended) {
+      this.wasSuspended = false;
+      this.justResumedFromSuspend = true;
     }
     this.app.ticker.maxFPS = fps;
     if (!this.app.ticker.started) {
@@ -260,22 +486,10 @@ export class WebLive2DRenderer implements Live2DRenderer {
   }
 
   resetDebugExpression(): void {
-    const internalModel = this.model?.internalModel as
-      | {
-          motionManager?: {
-            expressionManager?: {
-              resetExpression?: () => void;
-            };
-          };
-        }
-      | undefined;
-    internalModel?.motionManager?.expressionManager?.resetExpression?.();
+    this.resetExpression();
   }
 
-  async playDebugMotion(
-    group: string,
-    index: number,
-  ): Promise<void> {
+  async playDebugMotion(group: string, index: number): Promise<void> {
     if (!this.model || !group) return;
     await this.model.motion(group, index, 3);
   }
@@ -359,43 +573,141 @@ export class WebLive2DRenderer implements Live2DRenderer {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.motionBoostUntil = 0;
-    this.externalLipSyncUntil = 0;
+    this.wasSuspended = false;
+    this.justResumedFromSuspend = false;
+    this.externalLipSyncActive = false;
+    this.lastExternalLipSyncAt = 0;
     this.externalLipSyncValue = 0;
+    this.currentLipSyncValue = 0;
+    this.textLipSyncEnvelope = null;
+    this.gazeTarget = null;
+    this.silhouette = null;
     this.parameterOverrides.clear();
     this.partOpacityOverrides.clear();
     this.runtimeParameterOverrides.clear();
+    this.baseBreathWeights.clear();
+
+    if (this.app) {
+      this.app.ticker.remove?.(this.onAppTick);
+    }
 
     if (this.model) {
-      this.model.internalModel.off("afterMotionUpdate", this.applyRuntimeParameterMotion);
-      this.model.internalModel.off("beforeModelUpdate", this.applyRuntimeParameterMotion);
-      this.model.internalModel.off("beforeModelUpdate", this.applyDebugOverrides);
+      this.model.internalModel.off(
+        "afterMotionUpdate",
+        this.applyRuntimeParameterMotion,
+      );
+      this.model.internalModel.off(
+        "beforeModelUpdate",
+        this.applyPostPhysicsOverrides,
+      );
       this.model.destroy({ children: true, texture: true, baseTexture: true });
       this.model = null;
     }
 
     if (this.app) {
-      this.app.destroy(true, { children: true, texture: true, baseTexture: true });
+      this.app.destroy(true, {
+        children: true,
+        texture: true,
+        baseTexture: true,
+      });
       this.app = null;
     }
   }
 
-  private readonly applyDebugOverrides = (): void => {
-    const coreModel = this.getCoreModel();
-    if (!coreModel) return;
-
-    for (const [index, override] of this.parameterOverrides) {
-      coreModel.setParameterValueByIndex?.(index, override.value, 1);
-    }
-    for (const [index, override] of this.partOpacityOverrides) {
-      coreModel.setPartOpacityByIndex?.(index, override.value);
-    }
+  private readonly onAppTick = (): void => {
+    if (!this.model || !this.app) return;
+    const rawDeltaMs = Number.isFinite(this.app.ticker.deltaMS)
+      ? this.app.ticker.deltaMS
+      : live2dRuntimeDefaults.motion.resumeFrameDeltaMs;
+    const clampedDeltaMs = this.justResumedFromSuspend
+      ? live2dRuntimeDefaults.motion.resumeFrameDeltaMs
+      : clamp(rawDeltaMs, 0, live2dRuntimeDefaults.motion.maxFrameDeltaMs);
+    this.justResumedFromSuspend = false;
+    const updatable = this.model as unknown as {
+      update?: (dt: number) => void;
+    };
+    updatable.update?.(clampedDeltaMs);
   };
+
+  private tameNaturalBreath(): void {
+    const params = this.getInternalModel()?.breath?.getParameters?.();
+    if (!Array.isArray(params)) return;
+    const breathPeaks: Record<string, number> = {
+      paramanglex: live2dRuntimeDefaults.breath.angleXPeak,
+      paramangley: live2dRuntimeDefaults.breath.angleYPeak,
+      paramanglez: live2dRuntimeDefaults.breath.angleZPeak,
+      parambodyanglex: live2dRuntimeDefaults.breath.bodyAngleXPeak,
+      parambreath: live2dRuntimeDefaults.breath.breathPeak,
+    };
+    this.baseBreathWeights.clear();
+    for (const entry of params) {
+      if (!entry || typeof entry !== "object") continue;
+      const key = String(entry.parameterId ?? "").toLowerCase();
+      if (key in breathPeaks) {
+        entry.peak = breathPeaks[key];
+      }
+      this.baseBreathWeights.set(entry, entry.weight ?? 0.5);
+    }
+  }
+
+  private syncNaturalBreathOwnership(activeIndices: Set<number>): void {
+    const params = this.getInternalModel()?.breath?.getParameters?.();
+    if (!Array.isArray(params) || !this.baseBreathWeights.size) return;
+
+    const suppressOwned = !this.activeMotionIsIdleOnly && activeIndices.size > 0;
+    for (const entry of params) {
+      const baseWeight = this.baseBreathWeights.get(entry);
+      if (baseWeight === undefined) continue;
+      const paramIndex = entry.parameterId
+        ? this.parameterIndexById(entry.parameterId)
+        : null;
+      const ownedByGesture =
+        suppressOwned && paramIndex !== null && activeIndices.has(paramIndex);
+      entry.weight = ownedByGesture ? 0 : baseWeight;
+    }
+  }
+
+  private syncGazeFocus(hasActiveGesture: boolean): void {
+    const focus = this.getInternalModel()?.focusController?.focus;
+    if (typeof focus !== "function") return;
+    const focusController = this.getInternalModel()!.focusController!;
+    if (!this.gazeTarget) {
+      focus.call(focusController, 0, 0);
+      return;
+    }
+    const attenuation = hasActiveGesture
+      ? live2dRuntimeDefaults.gaze.gestureAttenuation
+      : 1;
+    focus.call(
+      focusController,
+      this.gazeTarget.x * live2dRuntimeDefaults.gaze.focusScaleX * attenuation,
+      this.gazeTarget.y * live2dRuntimeDefaults.gaze.focusScaleY * attenuation,
+    );
+  }
+
+  private ensureSilhouetteProfile(): ModelSilhouetteProfile | null {
+    if (this.silhouette) return this.silhouette;
+    const coreModel = this.getCoreModel();
+    const internalModel = this.getInternalModel();
+    if (!coreModel || !internalModel) return null;
+    const profile = buildModelSilhouetteProfile(coreModel, {
+      pixelsPerUnit: internalModel.pixelsPerUnit ?? 0,
+      originalWidth: internalModel.originalWidth ?? 0,
+      originalHeight: internalModel.originalHeight ?? 0,
+    });
+    if (profile) {
+      this.silhouette = profile;
+    }
+    return this.silhouette;
+  }
 
   private readonly applyRuntimeParameterMotion = (): void => {
     const coreModel = this.getCoreModel();
     if (!coreModel) return;
 
     const now = performance.now();
+    const activeIndices = new Set<number>();
+
     for (const [index, override] of this.runtimeParameterOverrides) {
       const elapsed = now - override.startedAt;
       if (elapsed >= override.durationMs && !override.loopable) {
@@ -413,19 +725,82 @@ export class WebLive2DRenderer implements Live2DRenderer {
         runtimeParameterValueAt(override, elapsed),
         1,
       );
+      if (!override.releasing) {
+        activeIndices.add(index);
+      }
     }
+
+    if (activeIndices.size === 0) {
+      this.activeMotionIsIdleOnly = true;
+    }
+
+    this.syncNaturalBreathOwnership(activeIndices);
+    this.syncGazeFocus(!this.activeMotionIsIdleOnly && activeIndices.size > 0);
 
     if (this.motionBoostUntil > 0 && now >= this.motionBoostUntil) {
       this.motionBoostUntil = 0;
       this.applyTickerFps();
     }
+  };
+
+  private readonly applyPostPhysicsOverrides = (): void => {
+    const coreModel = this.getCoreModel();
+    if (!coreModel) return;
+
+    const now = performance.now();
+    const deltaMs = this.lastLipSyncTickAt > 0
+      ? clamp(now - this.lastLipSyncTickAt, 0, 100)
+      : 16.67;
+    this.lastLipSyncTickAt = now;
 
     if (this.renderMode === "speaking") {
-      this.applyLipSyncValue(
-        now <= this.externalLipSyncUntil
-          ? this.externalLipSyncValue
-          : lipSyncValueForSpeakingPulse(now),
-      );
+      let target = 0;
+      if (this.externalLipSyncActive) {
+        const silenceCutoff =
+          live2dRuntimeDefaults.lipSync.externalSilenceAfterMs;
+        target =
+          now - this.lastExternalLipSyncAt <= silenceCutoff
+            ? this.externalLipSyncValue
+            : 0;
+      } else if (this.textLipSyncEnvelope) {
+        target = sampleTextLipSyncEnvelope(
+          this.textLipSyncEnvelope,
+          now - this.speechStartedAt,
+        );
+      } else {
+        target = lipSyncValueForNaturalCadence(now);
+      }
+
+      if (target >= this.currentLipSyncValue) {
+        this.currentLipSyncValue = target;
+      } else {
+        const alpha =
+          1 -
+          Math.exp(-deltaMs / live2dRuntimeDefaults.lipSync.releaseTauMs);
+        this.currentLipSyncValue =
+          this.currentLipSyncValue +
+          (target - this.currentLipSyncValue) * alpha;
+        if (this.currentLipSyncValue < 0.005) {
+          this.currentLipSyncValue = 0;
+        }
+      }
+      this.applyLipSyncValue(this.currentLipSyncValue);
+    } else if (this.currentLipSyncValue > 0) {
+      const alpha =
+        1 - Math.exp(-deltaMs / live2dRuntimeDefaults.lipSync.releaseTauMs);
+      this.currentLipSyncValue =
+        this.currentLipSyncValue * (1 - alpha);
+      if (this.currentLipSyncValue < 0.005) {
+        this.currentLipSyncValue = 0;
+      }
+      this.applyLipSyncValue(this.currentLipSyncValue);
+    }
+
+    for (const [index, override] of this.parameterOverrides) {
+      coreModel.setParameterValueByIndex?.(index, override.value, 1);
+    }
+    for (const [index, override] of this.partOpacityOverrides) {
+      coreModel.setPartOpacityByIndex?.(index, override.value);
     }
   };
 
@@ -455,18 +830,16 @@ export class WebLive2DRenderer implements Live2DRenderer {
     );
   }
 
+  private getInternalModel(): InternalModelExtras | null {
+    return (this.model?.internalModel as InternalModelExtras | undefined) ?? null;
+  }
+
   private getCoreModel(): CubismCoreModelDebugApi | null {
-    const internalModel = this.model?.internalModel as
-      | { coreModel?: CubismCoreModelDebugApi }
-      | undefined;
-    return internalModel?.coreModel ?? null;
+    return this.getInternalModel()?.coreModel ?? null;
   }
 
   private getModelSettings(): ModelSettingsDebugApi | null {
-    const internalModel = this.model?.internalModel as
-      | { settings?: ModelSettingsDebugApi }
-      | undefined;
-    return internalModel?.settings ?? null;
+    return this.getInternalModel()?.settings ?? null;
   }
 
   playNormalizedMotion(clip: NormalizedMotionClip): boolean {
@@ -479,36 +852,44 @@ export class WebLive2DRenderer implements Live2DRenderer {
         override.original,
       ]),
     );
-    const retained = new Set(clip.channels.flatMap((channel) => this.parameterIndicesForChannel(channel)));
+    const retained = new Set(
+      clip.channels.flatMap((channel) =>
+        this.parameterIndicesForChannel(channel),
+      ),
+    );
     this.releaseRuntimeChannels(retained);
     this.activeMotionClipId = clip.id;
+    this.activeMotionIsIdleOnly =
+      clip.loopable &&
+      /(?:idle-breathe|safe-idle)/i.test(clip.id) &&
+      !clip.id.includes("+");
     const now = performance.now();
-    this.motionBoostUntil = Math.max(
-      this.motionBoostUntil,
-      now +
-        clip.durationMs +
-        live2dRuntimeDefaults.motion.boostTailMs,
-    );
+    if (!this.activeMotionIsIdleOnly) {
+      this.motionBoostUntil = Math.max(
+        this.motionBoostUntil,
+        now + clip.durationMs + live2dRuntimeDefaults.motion.boostTailMs,
+      );
+    }
     this.applyTickerFps();
 
     let applied = false;
     for (const channel of clip.channels) {
       for (const index of this.parameterIndicesForChannel(channel)) {
+        const defaultValue =
+          coreModel.getParameterDefaultValue?.(index) ?? 0;
         const current =
-          coreModel.getParameterValueByIndex?.(index) ??
-          coreModel.getParameterDefaultValue?.(index) ??
-          0;
+          coreModel.getParameterValueByIndex?.(index) ?? defaultValue;
         const minimum = coreModel.getParameterMinimumValue?.(index) ?? current;
         const maximum = coreModel.getParameterMaximumValue?.(index) ?? current;
-        const defaultValue =
-          coreModel.getParameterDefaultValue?.(index) ?? current;
         this.runtimeParameterOverrides.set(
           index,
           createRuntimeParameterOverride({
             clip,
             channel,
             current,
-            original: originalValues.get(index),
+            // Anchor root restoration to the parameter's true neutral default
+            // so mid-breath sway never permanently tilts the baseline pose.
+            original: originalValues.get(index) ?? defaultValue,
             range: { minimum, maximum, defaultValue },
             startedAt: now,
           }),
@@ -563,11 +944,21 @@ export class WebLive2DRenderer implements Live2DRenderer {
       const minimum = coreModel.getParameterMinimumValue?.(index) ?? 0;
       const maximum = coreModel.getParameterMaximumValue?.(index) ?? 1;
       const nextValue = scaleLipSyncParameterValue(id, value);
-      coreModel.setParameterValueByIndex?.(
-        index,
-        clamp(nextValue, minimum, maximum),
-        1,
-      );
+      if (/form/i.test(id)) {
+        // Blend mouth-form lip sync additively so it preserves active expressions.
+        const existing = coreModel.getParameterValueByIndex?.(index) ?? 0;
+        coreModel.setParameterValueByIndex?.(
+          index,
+          clamp(existing + nextValue, minimum, maximum),
+          1,
+        );
+      } else {
+        coreModel.setParameterValueByIndex?.(
+          index,
+          clamp(nextValue, minimum, maximum),
+          1,
+        );
+      }
     }
   }
 

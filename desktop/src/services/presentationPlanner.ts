@@ -37,7 +37,10 @@ export function presentationPlanFromDesktopEvent(
   }
 
   if (event.type === "notification.reminder") {
-    const displayPlan = planFromText(event.message, "neutral");
+    const displayPlan = planFromText(event.message, "happy");
+    if (displayPlan.segments[0]) {
+      displayPlan.segments[0].motion = "notify";
+    }
     if (event.ttsEnabled) {
       for (const segment of displayPlan.segments) {
         segment.voice = { style: "neutral" };

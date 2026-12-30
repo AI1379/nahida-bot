@@ -4,8 +4,11 @@ import { live2dRuntimeDefaults } from "@/config/desktopRuntimeDefaults";
 import type { Live2DModelManifest } from "@/domain/live2d";
 
 import {
+  buildTextLipSyncEnvelope,
   lipSyncParameterIdsForManifest,
+  lipSyncValueForNaturalCadence,
   lipSyncValueForSpeakingPulse,
+  sampleTextLipSyncEnvelope,
   scaleLipSyncParameterValue,
 } from "./live2dLipSync";
 import { live2dParameterIdsByPoseChannel } from "./live2dRetargeting";
@@ -45,5 +48,27 @@ describe("live2dLipSync", () => {
       live2dRuntimeDefaults.lipSync.minimumOpen +
         (live2dRuntimeDefaults.lipSync.openRange / 2),
     );
+  });
+
+  it("closes the mouth on punctuation pauses and end of text in text-aware envelopes", () => {
+    const envelope = buildTextLipSyncEnvelope("你好，世界。", 2000)!;
+    expect(envelope).not.toBeNull();
+    const pauseSlot = envelope.slots.find((slot) => slot.peak === 0)!;
+    expect(
+      sampleTextLipSyncEnvelope(
+        envelope,
+        (pauseSlot.startMs + pauseSlot.endMs) / 2,
+      ),
+    ).toBe(0);
+    const spokenSlot = envelope.slots.find((slot) => slot.peak > 0)!;
+    expect(
+      sampleTextLipSyncEnvelope(
+        envelope,
+        (spokenSlot.startMs + spokenSlot.endMs) / 2,
+      ),
+    ).toBeGreaterThan(0.3);
+    expect(sampleTextLipSyncEnvelope(envelope, 2000)).toBe(0);
+    // Natural fallback cadence also includes breath closures instead of staying open.
+    expect(lipSyncValueForNaturalCadence(2200)).toBe(0);
   });
 });

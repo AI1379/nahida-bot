@@ -61,27 +61,62 @@ export function createPrimitiveMotionPlan(
         8,
       )
     : 1;
+  const segments: MotionPlan["segments"] = [
+    {
+      type: "primitive",
+      name: primitive,
+      atMs: 0,
+      durationMs: gestureDurationMs,
+      params: {
+        intensity: clamp(
+          intent.intensity +
+            (primitive === "speaking" ? context.audioEnergy * 0.25 : 0),
+          0,
+          1,
+        ),
+        repeat,
+        loopable: intent.loopable,
+        audioEnergy: clamp(context.audioEnergy, 0, 1),
+        profileVersion: context.modelProfile.profileVersion,
+      },
+    },
+  ];
+
+  // For longer spoken sentences, follow the opening gesture with a gentle
+  // conversational rhythm so the character stays alive until speech finishes.
+  const cadenceGapMs = 240;
+  const minTailDurationMs = 700;
+  if (
+    !intent.loopable &&
+    intent.priority === "speech" &&
+    primitive !== "speaking" &&
+    intent.durationMs - (gestureDurationMs + cadenceGapMs) >= minTailDurationMs
+  ) {
+    const tailStartMs = gestureDurationMs + cadenceGapMs;
+    const tailDurationMs = intent.durationMs - tailStartMs;
+    const speakingCycleMs = motionPrimitiveDefaultDurationMs("speaking");
+    segments.push({
+      type: "primitive",
+      name: "speaking",
+      atMs: tailStartMs,
+      durationMs: tailDurationMs,
+      params: {
+        intensity: clamp(Math.min(0.28, intent.intensity * 0.72), 0.14, 0.35),
+        repeat: clamp(Math.round(tailDurationMs / speakingCycleMs), 1, 8),
+        loopable: false,
+        audioEnergy: clamp(context.audioEnergy, 0, 1),
+        profileVersion: context.modelProfile.profileVersion,
+      },
+    });
+  }
+
   return {
     schemaVersion: 1,
     id: `${intent.id}:plan:${primitive}`,
     intent,
     createdAt: new Date().toISOString(),
     durationMs: intent.durationMs,
-    segments: [
-      {
-        type: "primitive",
-        name: primitive,
-        atMs: 0,
-        durationMs: gestureDurationMs,
-        params: {
-          intensity: clamp(intent.intensity + (primitive === "speaking" ? context.audioEnergy * 0.25 : 0), 0, 1),
-          repeat,
-          loopable: intent.loopable,
-          audioEnergy: clamp(context.audioEnergy, 0, 1),
-          profileVersion: context.modelProfile.profileVersion,
-        },
-      },
-    ],
+    segments,
     validationWarnings: [],
     telemetryId: intent.id,
   };

@@ -457,7 +457,15 @@ export const useDesktopStore = defineStore("desktop", {
     },
     completePetRetreat() {
       const changed = this.transitionPetRuntime("hide");
-      if (changed) this.clearPendingAfterEmerge();
+      if (changed) {
+        this.clearPendingAfterEmerge();
+        this.syncPetRuntime({
+          bubbleText: "",
+          ...(this.petRuntime.emotion !== "offline"
+            ? { emotion: "neutral", expressionKey: "neutral" }
+            : {}),
+        });
+      }
       return changed;
     },
     requestPetHide() {
@@ -467,6 +475,12 @@ export const useDesktopStore = defineStore("desktop", {
           this.pendingPresentations = [];
         }
         this.clearPendingAfterEmerge();
+        this.syncPetRuntime({
+          bubbleText: "",
+          ...(this.petRuntime.emotion !== "offline"
+            ? { emotion: "neutral", expressionKey: "neutral" }
+            : {}),
+        });
       }
       return changed;
     },
@@ -680,11 +694,27 @@ export const useDesktopStore = defineStore("desktop", {
       const exposedPx = Number.isFinite(patch.exposedPx)
         ? Math.min(160, Math.max(16, Number(patch.exposedPx)))
         : current.exposedPx;
+      const edgeChanged =
+        patch.edge !== undefined && patch.edge !== current.edge;
+      const x =
+        patch.x !== undefined
+          ? patch.x
+          : edgeChanged
+            ? null
+            : current.x;
+      const y =
+        patch.y !== undefined
+          ? patch.y
+          : edgeChanged
+            ? null
+            : current.y;
       this.commitLocalConfig({
         ...this.localConfig,
         windowState: {
           ...current,
           ...patch,
+          x,
+          y,
           width,
           height,
           exposedPx,
@@ -819,7 +849,7 @@ export const useDesktopStore = defineStore("desktop", {
         lastEventAt: new Date().toISOString(),
       });
     },
-    finishPresentation() {
+    finishPresentation(options?: { lingerSubtitle?: boolean }) {
       if (this.petRuntime.speaking) {
         this.transitionPetRuntime("finish_speaking");
       }
@@ -829,11 +859,37 @@ export const useDesktopStore = defineStore("desktop", {
         segmentDurationMs: null,
         segmentPlayback: null,
         activePresentationId: null,
-        bubbleText: "",
+        ...(options?.lingerSubtitle ? {} : { bubbleText: "" }),
         lastEventAt: new Date().toISOString(),
       });
       this.activePresentation = null;
       this.activePlan = null;
+    },
+    clearLingeringSubtitle() {
+      if (this.activePresentation || this.petRuntime.speaking) return;
+      if (!this.petRuntime.bubbleText) return;
+      this.syncPetRuntime({ bubbleText: "" });
+    },
+    resetIdleExpression() {
+      if (
+        this.activePresentation ||
+        this.petRuntime.speaking ||
+        this.petRuntime.emotion === "offline" ||
+        this.petRuntime.emotion === "error" ||
+        this.petRuntime.status === "error"
+      ) {
+        return;
+      }
+      if (
+        this.petRuntime.emotion === "neutral" &&
+        this.petRuntime.expressionKey === "neutral"
+      ) {
+        return;
+      }
+      this.syncPetRuntime({
+        emotion: "neutral",
+        expressionKey: "neutral",
+      });
     },
     finishSpeaking() {
       this.finishPresentation();
@@ -1058,7 +1114,7 @@ export const useDesktopStore = defineStore("desktop", {
           this.sessionId = event.sessionId;
           this.markNextTurnGenerating(event.sessionId);
           this.clearPendingAfterEmerge();
-          if (this.petRuntime.status === "hidden") {
+          if (petRuntimeNeedsEmerge(this.petRuntime.status)) {
             this.requestPetEmerge();
           }
           if (!this.petRuntime.speaking) {
@@ -1136,24 +1192,9 @@ export const useDesktopStore = defineStore("desktop", {
           this.clearActiveMotionFeedbackCandidate();
           const presentation = presentationPlanFromDesktopEvent(event);
           if (!presentation) break;
+          this.enqueuePresentation(presentation);
           if (petRuntimeNeedsEmerge(this.petRuntime.status)) {
-            this.enqueuePresentation(presentation);
             this.queuePresentationStart();
-          } else if (this.petRuntime.speaking || this.petRuntime.status === "chat") {
-            this.enqueuePresentation(presentation);
-          } else {
-            this.enqueuePresentation(presentation);
-            this.transitionPetRuntime("speak");
-            this.syncPetRuntime({
-              emotion: "happy",
-              expressionKey: "happy",
-              motion: "notify",
-              speaking: false,
-              currentSegmentIndex: 0,
-              activePresentationId: presentation.id,
-              bubbleText: presentation.bubbleText,
-              lastEventAt: event.at,
-            });
           }
           this.transcript.unshift(createTranscriptEntry("system", event.message, event.at));
           break;
