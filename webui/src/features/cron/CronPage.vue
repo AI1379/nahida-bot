@@ -339,7 +339,12 @@ const sortedJobs = computed(() => {
               </td>
               <td class="prompt-cell">{{ job.prompt.slice(0, 60) }}{{ job.prompt.length > 60 ? "..." : "" }}</td>
               <td>
-                <Badge :variant="statusVariant(job)">{{ statusLabel(job) }}</Badge>
+                <Badge :variant="statusVariant(job)" :title="job.last_error || undefined">
+                  {{ statusLabel(job) }}
+                </Badge>
+                <div v-if="job.last_error" class="sub error-hint" :title="job.last_error">
+                  {{ job.last_error }}
+                </div>
               </td>
               <td class="mono">{{ job.next_fire_at ? relativeTime(job.next_fire_at) : "-" }}</td>
               <td class="mono">{{ job.last_fired_at ? relativeTime(job.last_fired_at) : "-" }}</td>
@@ -348,13 +353,14 @@ const sortedJobs = computed(() => {
               <td class="mono account-key" :title="job.sender_account_key || '—'">{{ job.sender_account_key || '—' }}</td>
               <td>
                 <div class="action-buttons">
-                  <button class="action-btn" title="Edit" @click="openEdit(job)">
+                  <button class="action-btn" title="Edit" aria-label="Edit job" @click="openEdit(job)">
                     <Pencil :size="14" />
                   </button>
                   <button
                     v-if="job.is_active"
                     class="action-btn"
                     title="Cancel"
+                    aria-label="Cancel job"
                     @click="confirmCancel(job)"
                   >
                     <Ban :size="14" />
@@ -363,11 +369,17 @@ const sortedJobs = computed(() => {
                     v-else
                     class="action-btn"
                     title="Activate"
+                    aria-label="Activate job"
                     @click="confirmActivate(job)"
                   >
                     <Play :size="14" />
                   </button>
-                  <button class="action-btn action-btn-danger" title="Delete" @click="confirmDelete(job)">
+                  <button
+                    class="action-btn action-btn-danger"
+                    title="Delete"
+                    aria-label="Delete job"
+                    @click="confirmDelete(job)"
+                  >
                     <Trash2 :size="14" />
                   </button>
                 </div>
@@ -401,6 +413,10 @@ const sortedJobs = computed(() => {
         <div class="job-card-prompt">
           <MessageSquare :size="12" />
           <span>{{ job.prompt.slice(0, 80) }}{{ job.prompt.length > 80 ? "..." : "" }}</span>
+        </div>
+
+        <div v-if="job.last_error" class="error-hint" :title="job.last_error">
+          {{ job.last_error }}
         </div>
 
         <div class="job-card-meta">
@@ -791,12 +807,22 @@ const sortedJobs = computed(() => {
     background: color-mix(in srgb, var(--color-destructive) 12%, transparent);
     color: var(--color-destructive);
   }
+}
 
-  .account-key {
-    max-width: 14em;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
+.account-key {
+  max-width: 14em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.error-hint {
+  color: var(--color-destructive);
+  font-size: 0.6875rem;
+  max-width: 16em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 0.2rem;
 }
 </style>

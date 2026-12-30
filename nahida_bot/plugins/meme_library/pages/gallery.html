@@ -10,9 +10,83 @@
           14px/1.5 system-ui,
           "Microsoft YaHei",
           sans-serif;
-        color: #24382f;
-        background: #f7faf8;
+        --bg: #f7faf8;
+        --surface: #ffffff;
+        --surface-muted: #f4f7f4;
+        --surface-accent: #edf6ef;
+        --border: #dde6df;
+        --border-strong: #d5e0d9;
+        --border-accent: #d3e5d8;
+        --border-soft: #edf1ed;
+        --checker-a: #f1f5f1;
+        --checker-b: #f8faf8;
+        --text: #24382f;
+        --text-muted: #6a7b71;
+        --text-subtle: #78877e;
+        --text-faint: #8b988d;
+        --primary: #3e7252;
+        --primary-ink: #ffffff;
+        --accent-ink: #326547;
+        --eyebrow: #54866b;
+        --tag-bg: #f0f5f1;
+        --tag-ink: #69816d;
+        --danger: #a7423e;
+        --ring: #8cbc9c;
+        color: var(--text);
+        background: var(--bg);
         color-scheme: light;
+      }
+      :root[data-theme="dark"] {
+        --bg: #181b1e;
+        --surface: #22262b;
+        --surface-muted: #2a2f35;
+        --surface-accent: #24332a;
+        --border: #333940;
+        --border-strong: #3e454e;
+        --border-accent: #3a5743;
+        --border-soft: #2e343b;
+        --checker-a: #262b31;
+        --checker-b: #1e2227;
+        --text: #e3e7e5;
+        --text-muted: #9ea8a2;
+        --text-subtle: #8b9690;
+        --text-faint: #78837d;
+        --primary: #63a877;
+        --primary-ink: #122118;
+        --accent-ink: #9bd6ab;
+        --eyebrow: #85c296;
+        --tag-bg: #2c3330;
+        --tag-ink: #a8bcae;
+        --danger: #e27874;
+        --ring: #63a877;
+        color-scheme: dark;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --bg: #181b1e;
+          --surface: #22262b;
+          --surface-muted: #2a2f35;
+          --surface-accent: #24332a;
+          --border: #333940;
+          --border-strong: #3e454e;
+          --border-accent: #3a5743;
+          --border-soft: #2e343b;
+          --checker-a: #262b31;
+          --checker-b: #1e2227;
+          --text: #e3e7e5;
+          --text-muted: #9ea8a2;
+          --text-subtle: #8b9690;
+          --text-faint: #78837d;
+          --primary: #63a877;
+          --primary-ink: #122118;
+          --accent-ink: #9bd6ab;
+          --eyebrow: #85c296;
+          --tag-bg: #2c3330;
+          --tag-ink: #a8bcae;
+          --danger: #e27874;
+          --ring: #63a877;
+          color-scheme: dark;
+        }
       }
       * {
         box-sizing: border-box;
@@ -52,7 +126,7 @@
         font-size: 11px;
         font-weight: 700;
         letter-spacing: 0.16em;
-        color: #54866b;
+        color: var(--eyebrow);
       }
       h1 {
         font-size: 26px;
@@ -61,12 +135,12 @@
       }
       p {
         margin: 0;
-        color: #6a7b71;
+        color: var(--text-muted);
       }
       .count {
-        border: 1px solid #d3e5d8;
-        background: #edf6ef;
-        color: #326547;
+        border: 1px solid var(--border-accent);
+        background: var(--surface-accent);
+        color: var(--accent-ink);
         border-radius: 12px;
         padding: 9px 15px;
         white-space: nowrap;
@@ -87,9 +161,9 @@
       input,
       select,
       textarea {
-        border: 1px solid #d5e0d9;
+        border: 1px solid var(--border-strong);
         border-radius: 9px;
-        background: #fff;
+        background: var(--surface);
         padding: 9px 11px;
         color: inherit;
         min-width: 0;
@@ -97,20 +171,20 @@
       input:focus,
       select:focus,
       textarea:focus {
-        outline: 2px solid #8cbc9c;
+        outline: 2px solid var(--ring);
         outline-offset: 1px;
       }
       .button {
-        border: 1px solid #d5e0d9;
+        border: 1px solid var(--border-strong);
         border-radius: 9px;
-        background: white;
+        background: var(--surface);
         padding: 9px 14px;
-        color: #375c45;
+        color: var(--accent-ink);
       }
       .primary {
-        background: #3e7252;
-        color: #fff;
-        border-color: #3e7252;
+        background: var(--primary);
+        color: var(--primary-ink);
+        border-color: var(--primary);
       }
       .info {
         display: flex;
@@ -119,26 +193,26 @@
         flex-wrap: wrap;
         margin: 14px 0 19px;
         font-size: 12px;
-        color: #78877e;
+        color: var(--text-subtle);
       }
       .dot {
         width: 6px;
         height: 6px;
         border-radius: 50%;
-        background: #79a88a;
+        background: var(--eyebrow);
       }
       .info .spacer {
         flex: 1;
       }
       #status {
         min-height: 22px;
-        color: #597262;
+        color: var(--text-muted);
         font-size: 13px;
         margin-bottom: 10px;
       }
       #status.error,
       .form-error {
-        color: #a7423e;
+        color: var(--danger);
       }
       .grid {
         display: grid;
@@ -146,8 +220,8 @@
         gap: 14px;
       }
       .card {
-        background: #fff;
-        border: 1px solid #dde6df;
+        background: var(--surface);
+        border: 1px solid var(--border);
         border-radius: 13px;
         overflow: hidden;
         min-width: 0;
@@ -160,14 +234,14 @@
         width: 100%;
         height: 150px;
         border: 0;
-        border-bottom: 1px solid #e9eee9;
-        background: repeating-conic-gradient(#f1f5f1 0% 25%, #f8faf8 0% 50%) 0
+        border-bottom: 1px solid var(--border-soft);
+        background: repeating-conic-gradient(var(--checker-a) 0% 25%, var(--checker-b) 0% 50%) 0
           0/18px 18px;
         display: flex;
         align-items: center;
         justify-content: center;
         padding: 9px;
-        color: #7a8e7d;
+        color: var(--text-subtle);
         position: relative;
       }
       .cover img {
@@ -182,7 +256,7 @@
         padding: 12px;
       }
       .category {
-        color: #6b9275;
+        color: var(--eyebrow);
         font-size: 11px;
         margin-bottom: 4px;
       }
@@ -200,8 +274,8 @@
         min-height: 20px;
       }
       .tag {
-        background: #f0f5f1;
-        color: #69816d;
+        background: var(--tag-bg);
+        color: var(--tag-ink);
         font-size: 11px;
         padding: 2px 6px;
         border-radius: 5px;
@@ -210,7 +284,7 @@
       .actions {
         display: flex;
         gap: 12px;
-        border-top: 1px solid #edf1ed;
+        border-top: 1px solid var(--border-soft);
         padding-top: 9px;
         margin-top: 8px;
       }
@@ -219,14 +293,14 @@
         padding: 0;
         background: none;
         font-size: 12px;
-        color: #4d7359;
+        color: var(--accent-ink);
       }
       .danger {
-        color: #a65a53;
+        color: var(--danger);
       }
       .source {
         font-size: 11px;
-        color: #8b988d;
+        color: var(--text-faint);
         margin-top: 8px;
         white-space: nowrap;
         overflow: hidden;
@@ -234,10 +308,10 @@
       }
       .empty {
         text-align: center;
-        border: 1px dashed #cfded2;
+        border: 1px dashed var(--border-accent);
         border-radius: 14px;
         padding: 55px 20px;
-        background: #fff;
+        background: var(--surface);
       }
       .empty strong {
         display: block;
@@ -253,7 +327,7 @@
         align-items: center;
         justify-content: space-between;
         margin-top: 22px;
-        color: #7b8a7e;
+        color: var(--text-subtle);
         font-size: 12px;
       }
       .pager {
@@ -262,16 +336,17 @@
         gap: 12px;
       }
       dialog {
-        border: 1px solid #d3e1d6;
+        border: 1px solid var(--border-strong);
         border-radius: 16px;
         max-width: 620px;
         width: calc(100% - 32px);
         padding: 24px;
+        background: var(--surface);
         color: inherit;
         box-shadow: 0 20px 70px #183a2b30;
       }
       dialog::backdrop {
-        background: #102b1b50;
+        background: #00000066;
       }
       dialog h2 {
         margin: 0 0 16px;
@@ -288,7 +363,7 @@
         gap: 6px;
         margin-bottom: 13px;
         font-size: 12px;
-        color: #6a7f70;
+        color: var(--text-muted);
       }
       textarea {
         resize: vertical;
@@ -307,7 +382,7 @@
         font-size: 11px;
         overflow-wrap: anywhere;
         padding: 10px;
-        background: #f4f7f4;
+        background: var(--surface-muted);
         border-radius: 8px;
         margin-bottom: 12px;
       }
@@ -541,9 +616,10 @@
               return load();
             }
             matched = result.matched;
+            const totalPages = Math.max(1, Math.ceil(matched / pageSize));
             $("total").textContent = result.total;
             $("result-count").textContent = `找到 ${matched} 张表情`;
-            $("page").textContent = Math.floor(offset / pageSize) + 1;
+            $("page").textContent = `${Math.floor(offset / pageSize) + 1} / ${totalPages}`;
             $("collection-state").textContent = result.collect_enabled
               ? "已开启选择性收藏 · 她会自己判断哪些图片值得留下"
               : "选择性收藏未开启 · 可在插件设置中开启";

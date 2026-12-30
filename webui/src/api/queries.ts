@@ -176,7 +176,7 @@ export function useMemoryDetail(itemId: ReadableRef<string>) {
 export function useSessionHistory(sessionId: ReadableRef<string>) {
   return useQuery<SessionHistoryResponse>({
     queryKey: computed(() => ["sessions", sessionId.value]),
-    queryFn: () => api.get(`/sessions/${sessionId.value}?limit=200`),
+    queryFn: () => api.get(`/sessions/${encodeURIComponent(sessionId.value)}?limit=200`),
     enabled: computed(() => !!sessionId.value),
   });
 }
@@ -958,8 +958,10 @@ export function useKbImportFiles() {
         form,
       );
     },
-    onSuccess(resp) {
+    onSuccess(resp, vars) {
       qc.invalidateQueries({ queryKey: ["kb", "collections"] });
+      qc.invalidateQueries({ queryKey: ["kb-documents", vars.collection] });
+      qc.invalidateQueries({ queryKey: ["kb-collection-status", vars.collection] });
       const summary = `${resp.imported_files} imported, ${resp.failed_files} failed, ${resp.chunks} chunks.`;
       toast.add(
         summary,

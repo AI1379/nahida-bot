@@ -109,6 +109,7 @@ function updateExpression(keyword: string, event: Event) {
         <div class="expression-map__controls">
           <select
             :id="`expression-map-${row.keyword}`"
+            :aria-label="`Expression for keyword ${row.keyword}`"
             :value="row.expressionName"
             @change="updateExpression(row.keyword, $event)"
           >

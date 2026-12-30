@@ -9,6 +9,7 @@ import Alert from "@/components/ui/Alert.vue";
 import Button from "@/components/ui/Button.vue";
 import Textarea from "@/components/ui/Textarea.vue";
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
+import Spinner from "@/components/ui/Spinner.vue";
 import { formatBytes, formatDuration, formatNumber } from "@/lib/utils";
 
 const { data: status, isLoading, error } = useStatus();
@@ -23,8 +24,10 @@ const shutdownMutation = useSystemShutdown();
 
 function handleRestart() {
   restartMutation.mutate(actionReason.value, {
-    onSettled: () => {
+    onSuccess: () => {
       actionRequested.value = true;
+    },
+    onSettled: () => {
       showRestartDialog.value = false;
       actionReason.value = "";
     },
@@ -33,8 +36,10 @@ function handleRestart() {
 
 function handleShutdown() {
   shutdownMutation.mutate(actionReason.value, {
-    onSettled: () => {
+    onSuccess: () => {
       actionRequested.value = true;
+    },
+    onSettled: () => {
       showShutdownDialog.value = false;
       actionReason.value = "";
     },
@@ -48,7 +53,7 @@ function handleShutdown() {
       Failed to load status: {{ error.message }}
     </Alert>
 
-    <div v-if="isLoading" class="loading">Loading...</div>
+    <div v-if="isLoading" class="loading"><Spinner size="sm" /> Loading...</div>
 
     <template v-if="status">
       <!-- App info -->
@@ -228,6 +233,9 @@ function handleShutdown() {
 }
 
 .loading {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
   color: var(--color-muted-foreground);
   font-size: 0.8125rem;
 }

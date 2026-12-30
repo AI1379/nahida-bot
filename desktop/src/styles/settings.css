@@ -409,10 +409,6 @@
   background: #faecef;
 }
 
-.connection-panel__divider {
-  display: none;
-}
-
 .connection-panel__pairing,
 .connection-panel__token,
 .connection-panel__tts-source {
@@ -506,7 +502,7 @@
 
 .connection-panel__connection-advanced summary {
   cursor: pointer;
-  color: var(--muted);
+  color: var(--text-muted);
   font-size: 0.82rem;
   font-weight: 700;
 }
@@ -524,17 +520,17 @@
   background: #ffffff;
 }
 
-.tts-settings__body {
+.settings-view .tts-settings__body {
   gap: 14px;
   padding: 16px 18px 18px;
 }
 
-.tts-settings__body > label,
-.tts-settings__preview {
+.settings-view .tts-settings__body > label,
+.settings-view .tts-settings__preview {
   gap: 7px;
 }
 
-.tts-settings__check {
+.settings-view .tts-settings__check {
   min-height: 38px;
   padding: 8px 10px;
   border: 1px solid #dde4dc;
@@ -542,19 +538,19 @@
   background: #f8faf7;
 }
 
-.tts-settings__check input {
+.settings-view .tts-settings__check input {
   accent-color: var(--green);
 }
 
-.tts-settings__preview {
+.settings-view .tts-settings__preview {
   padding-top: 2px;
 }
 
-.tts-settings__preview .settings-button {
+.settings-view .tts-settings__preview .settings-button {
   justify-self: start;
 }
 
-.pet-trigger-settings__body {
+.settings-view .pet-trigger-settings__body {
   gap: 14px;
   padding: 16px 18px 18px;
 }
@@ -620,17 +616,52 @@
   line-height: 1.5;
 }
 
-.pet-trigger-settings__body > label {
+.settings-view .pet-trigger-settings__body > label {
   gap: 7px;
 }
 
-.pet-trigger-settings__note {
+.settings-view .pet-trigger-settings__note {
   border-radius: 9px;
   padding: 10px 11px;
   line-height: 1.5;
 }
 
+.notification-quiet-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: 1px solid #dde4dc;
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: #f8faf7;
+}
+
+.notification-quiet-toggle__info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.notification-quiet-toggle__info strong {
+  color: #1f3529;
+  font-size: 13px;
+}
+
+.notification-quiet-toggle__info span {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.notification-quiet-toggle__error {
+  flex-basis: 100%;
+  color: #6b2a32;
+  font-size: 12px;
+}
+
 .pomodoro-settings__body {
+  display: grid;
   gap: 14px;
   padding: 16px 18px 18px;
 }
@@ -726,11 +757,11 @@
   padding: 16px 18px 18px;
 }
 
-.remote-control--danger {
-  border-color: #d92d20 !important;
+.settings-view .panel.remote-control--danger {
+  border-color: #d92d20;
   box-shadow:
     0 0 0 2px rgb(217 45 32 / 12%),
-    0 12px 32px rgb(122 39 26 / 10%) !important;
+    0 12px 32px rgb(122 39 26 / 10%);
 }
 
 .remote-control--danger .panel__header {

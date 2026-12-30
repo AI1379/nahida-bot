@@ -51,8 +51,4 @@
     left: 16px;
     width: auto;
   }
-
-  .side-rail {
-    grid-template-rows: auto auto auto auto auto;
-  }
 }

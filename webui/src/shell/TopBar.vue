@@ -1,7 +1,16 @@
 <script setup lang="ts">
 import { useRoute, useRouter } from "vue-router";
 import { computed } from "vue";
-import { Wifi, WifiOff, LogOut, Radio } from "lucide-vue-next";
+import {
+  Wifi,
+  WifiOff,
+  LogOut,
+  Radio,
+  Sun,
+  Moon,
+  Monitor,
+} from "lucide-vue-next";
+import { useAppStore } from "@/stores/app";
 import { useAuthStore } from "@/stores/auth";
 import { useBootstrap } from "@/api/queries";
 import { api } from "@/api/client";
@@ -9,12 +18,22 @@ import { connected, disconnectEventStream } from "@/api/events";
 
 const route = useRoute();
 const router = useRouter();
+const app = useAppStore();
 const auth = useAuthStore();
 const { data: bootstrap } = useBootstrap();
 
 const pageTitle = computed(() => {
   const matched = route.matched[route.matched.length - 1];
   return (matched?.meta?.label as string) ?? "Nahida Bot";
+});
+
+const authRequired = computed(() => bootstrap.value?.auth.required ?? false);
+const connectionOk = computed(() => !authRequired.value || auth.authenticated);
+
+const themeLabel = computed(() => {
+  if (app.themePreference === "light") return "Theme: Light (click to switch to Dark)";
+  if (app.themePreference === "dark") return "Theme: Dark (click to switch to System)";
+  return `Theme: System (${app.resolvedTheme}) (click to switch to Light)`;
 });
 
 async function logout() {
@@ -40,21 +59,40 @@ async function logout() {
       <span v-if="bootstrap" class="topbar-version">
         {{ bootstrap.version }}
       </span>
+      <button
+        type="button"
+        class="topbar-action"
+        :title="themeLabel"
+        :aria-label="themeLabel"
+        @click="app.cycleTheme()"
+      >
+        <Sun v-if="app.themePreference === 'light'" :size="14" />
+        <Moon v-else-if="app.themePreference === 'dark'" :size="14" />
+        <Monitor v-else :size="14" />
+      </button>
       <span
         class="topbar-sse"
         :class="connected ? 'on' : 'off'"
         :title="connected ? 'Live updates connected' : 'Live updates disconnected'"
+        :aria-label="connected ? 'Live updates connected' : 'Live updates disconnected'"
       >
         <Radio :size="12" />
       </span>
-      <span class="topbar-status" :class="auth.authenticated ? 'ok' : 'off'">
-        <Wifi v-if="auth.authenticated" :size="14" />
+      <span
+        class="topbar-status"
+        :class="connectionOk ? 'ok' : 'off'"
+        :title="authRequired ? (auth.authenticated ? 'Authenticated' : 'Not authenticated') : 'Local access (auth disabled)'"
+        :aria-label="authRequired ? (auth.authenticated ? 'Authenticated' : 'Not authenticated') : 'Local access (auth disabled)'"
+      >
+        <Wifi v-if="connectionOk" :size="14" />
         <WifiOff v-else :size="14" />
       </span>
       <button
-        v-if="auth.authenticated"
-        class="topbar-logout"
+        v-if="authRequired && auth.authenticated"
+        type="button"
+        class="topbar-action"
         title="Logout"
+        aria-label="Logout"
         @click="logout"
       >
         <LogOut :size="14" />
@@ -121,18 +159,18 @@ async function logout() {
   color: var(--color-destructive);
 }
 
-.topbar-logout {
+.topbar-action {
   display: flex;
   align-items: center;
   background: none;
   border: none;
   color: var(--color-muted-foreground);
   cursor: pointer;
-  padding: 2px;
+  padding: 3px;
   border-radius: var(--radius-sm);
 }
 
-.topbar-logout:hover {
+.topbar-action:hover {
   color: var(--color-foreground);
   background: var(--color-accent);
 }

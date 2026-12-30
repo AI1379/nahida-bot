@@ -19,6 +19,14 @@ import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
 
 const levelOptions = ["ALL", "ERROR", "WARNING", "INFO", "DEBUG", "TRACE"];
+const LEVEL_ORDER: Record<string, number> = {
+  trace: 5,
+  debug: 10,
+  info: 20,
+  warning: 30,
+  error: 40,
+  critical: 50,
+};
 const levelFilter = ref("ALL");
 const loggerFilter = ref("");
 const searchFilter = ref("");
@@ -29,6 +37,27 @@ const params = computed(() => ({
   logger: loggerFilter.value,
   search: searchFilter.value,
 }));
+
+function entrySignature(entry: LogEntry): string {
+  return `${entry.timestamp}|${entry.level}|${entry.logger}|${entry.event}|${JSON.stringify(entry.fields)}`;
+}
+
+function matchesCurrentFilters(entry: LogEntry): boolean {
+  if (levelFilter.value !== "ALL") {
+    const minLevel = LEVEL_ORDER[levelFilter.value.toLowerCase()] ?? 0;
+    const entryLevel = LEVEL_ORDER[entry.level.toLowerCase()] ?? 0;
+    if (entryLevel < minLevel) return false;
+  }
+  const loggerNeedle = loggerFilter.value.trim().toLowerCase();
+  if (loggerNeedle && !entry.logger.toLowerCase().includes(loggerNeedle)) {
+    return false;
+  }
+  const searchNeedle = searchFilter.value.trim().toLowerCase();
+  if (searchNeedle && !JSON.stringify(entry).toLowerCase().includes(searchNeedle)) {
+    return false;
+  }
+  return true;
+}
 
 // SSE-driven incremental entries (appended in real time)
 const liveEntries = ref<LogEntry[]>([]);
@@ -50,21 +79,28 @@ onUnmounted(() => {
 });
 
 // Polling fetch (used as initial load and fallback when SSE disconnected)
-const { data, isLoading } = useLogs(params, paused);
+const { data, dataUpdatedAt, isLoading } = useLogs(params, paused);
 
-// Merged entries: polled data first, then live SSE entries appended
+// Merged entries: polled data first, then filtered live SSE entries appended without duplicates
 const entries = computed(() => {
   const base = data.value?.entries ?? [];
-  return [...base, ...liveEntries.value];
+  if (!liveEntries.value.length) return base;
+  const seen = new Set(base.map(entrySignature));
+  const extra: LogEntry[] = [];
+  for (const entry of liveEntries.value) {
+    if (!matchesCurrentFilters(entry)) continue;
+    const sig = entrySignature(entry);
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    extra.push(entry);
+  }
+  return [...base, ...extra];
 });
 
-// Clear live buffer when polled data refreshes (avoid duplicates)
-watch(
-  () => data.value?.entries.length,
-  () => {
-    liveEntries.value = [];
-  },
-);
+// Clear live buffer whenever a polled snapshot arrives (even if length stays capped)
+watch(dataUpdatedAt, () => {
+  liveEntries.value = [];
+});
 
 function levelVariant(level: string) {
   switch (level) {
@@ -165,6 +201,7 @@ function selectDetail(entry: LogEntry) {
     </div>
 
     <Card v-if="isLoading && !entries.length" class="loading">Loading...</Card>
+    <Card v-else-if="!entries.length" class="loading">No log entries match the current filters.</Card>
 
     <DialogRoot v-model:open="detailOpen">
       <div
@@ -174,7 +211,7 @@ function selectDetail(entry: LogEntry) {
       >
         <DialogTrigger
           v-for="(entry, i) in entries"
-          :key="i"
+          :key="`${entry.timestamp}-${entry.logger}-${i}`"
           as-child
         >
           <button
@@ -184,7 +221,7 @@ function selectDetail(entry: LogEntry) {
             @click="selectDetail(entry)"
           >
             <span class="log-time">{{ formatTime(entry.timestamp) }}</span>
-            <Badge :variant="levelVariant(entry.level)" size="sm">
+            <Badge :variant="levelVariant(entry.level)">
               {{ entry.level }}
             </Badge>
             <span class="log-logger" :title="entry.logger">{{ entry.logger }}</span>
@@ -202,7 +239,7 @@ function selectDetail(entry: LogEntry) {
           <template v-if="selected">
             <div class="detail-header">
               <div class="detail-title">
-                <Badge :variant="levelVariant(selected.level)" size="sm">
+                <Badge :variant="levelVariant(selected.level)">
                   {{ selected.level }}
                 </Badge>
                 <DialogTitle class="detail-event">{{ selected.event }}</DialogTitle>

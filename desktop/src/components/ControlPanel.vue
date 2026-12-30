@@ -36,7 +36,7 @@ function submitMockLlmResult() {
     </header>
 
     <div class="controls__target">
-      <label>Gateway</label>
+      <span class="controls__label">Gateway</span>
       <code>{{ gatewayUrl }}</code>
     </div>
 

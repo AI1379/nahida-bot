@@ -62,11 +62,10 @@
   gap: 2px;
 }
 
-.runtime-conversation__header-actions {
-  display: flex !important;
-  grid-auto-flow: column;
+.runtime-conversation__header .runtime-conversation__header-actions {
+  display: flex;
   align-items: center;
-  gap: 7px !important;
+  gap: 7px;
   white-space: nowrap;
 }
 
@@ -210,10 +209,10 @@
 
 .pet-runtime__motion-feedback {
   position: absolute;
-  left: 16px;
+  right: 18px;
   bottom: 78px;
   z-index: 7;
-  width: min(390px, calc(100% - 32px));
+  width: min(360px, calc(100% - 36px));
 }
 
 .pet-runtime__plugin-surfaces {
@@ -224,8 +223,8 @@
   width: min(320px, calc(100% - 36px));
 }
 
-.pet-runtime:has(.pet-runtime__motion-feedback) .stage__subtitle {
-  display: none;
+.pet-runtime .stage__subtitle {
+  bottom: 82px;
 }
 
 .pet-window {
@@ -355,16 +354,43 @@
   padding: 8px;
 }
 
+.pet-window__reading-toggle {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 9;
+  min-height: 30px;
+  border: 1px solid rgb(167 195 174 / 78%);
+  border-radius: 10px;
+  padding: 5px 10px;
+  background: rgb(248 252 247 / 94%);
+  color: #233e30;
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: 0 8px 18px rgb(22 32 26 / 14%);
+  pointer-events: auto;
+}
+
 .plugin-surface-host {
   display: grid;
   gap: 8px;
 }
 
+.plugin-surface-host__error {
+  margin: 0;
+  border: 1px solid #e2aaaa;
+  border-radius: 10px;
+  padding: 7px 10px;
+  background: rgb(253 238 238 / 95%);
+  color: #8e3232;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .plugin-surface {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   border: 1px solid rgb(167 195 174 / 72%);
   border-radius: 12px;
   padding: 9px 11px;
@@ -408,6 +434,7 @@
 }
 
 .plugin-surface__dot {
+  flex: 0 0 auto;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -416,6 +443,7 @@
 }
 
 .plugin-surface__body {
+  flex: 1 1 auto;
   display: grid;
   min-width: 0;
   gap: 3px;
@@ -434,7 +462,12 @@
   font-size: 11px;
 }
 
+.plugin-surface__detail {
+  flex: 0 0 auto;
+}
+
 .plugin-surface__countdown {
+  flex: 0 0 auto;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.04em;
 }
@@ -503,7 +536,9 @@
 
   .pet-runtime__motion-feedback {
     left: 12px;
-    width: min(360px, calc(100% - 24px));
+    right: 12px;
+    width: auto;
+    max-width: 360px;
   }
 
   .pet-runtime__plugin-surfaces {
@@ -758,10 +793,10 @@
 
 .pet-window__motion-feedback {
   position: absolute;
-  top: 12px;
   right: 12px;
+  bottom: 76px;
   left: 12px;
-  z-index: 9;
-  max-height: min(330px, calc(100% - 108px));
+  z-index: 8;
+  max-height: min(260px, calc(100% - 140px));
   overflow: auto;
 }

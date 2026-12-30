@@ -27,7 +27,14 @@ function variantClass(v: string) {
         :class="variantClass(t.variant)"
       >
         <span class="toast-message">{{ t.message }}</span>
-        <button class="toast-close" @click="toast.remove(t.id)">&times;</button>
+        <button
+          type="button"
+          class="toast-close"
+          aria-label="Close notification"
+          @click="toast.remove(t.id)"
+        >
+          &times;
+        </button>
       </div>
     </TransitionGroup>
   </div>

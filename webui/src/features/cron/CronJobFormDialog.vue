@@ -49,7 +49,8 @@ const scriptWorkingDir = ref("");
 const scriptTimeoutSeconds = ref("30");
 const timeoutSeconds = ref("");
 const canSubmit = computed(() => (
-  !!prompt.value.trim()
+  (!isCreate.value || !!target.value.trim())
+  && !!prompt.value.trim()
   && (!timeoutSeconds.value.trim() || (Number.isInteger(Number(timeoutSeconds.value)) && Number(timeoutSeconds.value) > 0))
   && (sessionMode.value !== "named" || !!sessionName.value.trim())
   && (
@@ -101,7 +102,7 @@ watch(
 
 function buildCreatePayload(): CreateCronRequest {
   return {
-    target: target.value,
+    target: target.value.trim(),
     prompt: prompt.value,
     mode: mode.value,
     fire_at: fireAt.value || null,

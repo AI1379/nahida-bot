@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { Link, RefreshCw, Unlink, UserPlus } from "lucide-vue-next";
-import { api } from "@/api/client";
+import { api, toApiError } from "@/api/client";
 import Alert from "@/components/ui/Alert.vue";
 import Button from "@/components/ui/Button.vue";
 import Card from "@/components/ui/Card.vue";
+import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
 import Input from "@/components/ui/Input.vue";
+import { useToastStore } from "@/stores/toast";
 
 interface AccountRow {
   account_key: string;
@@ -40,13 +42,16 @@ interface IdentityResponse {
   audit: AuditRow[];
 }
 
+const toast = useToastStore();
 const data = ref<IdentityResponse>({ people: [], observations: [], audit: [] });
 const loading = ref(false);
+const mutating = ref(false);
 const error = ref("");
 const personId = ref("");
 const displayName = ref("");
 const accountKey = ref("");
 const targetPersonId = ref("");
+const unlinkTarget = ref<string | null>(null);
 
 async function refresh() {
   loading.value = true;
@@ -54,36 +59,76 @@ async function refresh() {
   try {
     data.value = await api.get<IdentityResponse>("/identity");
   } catch (err) {
-    error.value = String(err);
+    error.value = toApiError(err).detail;
   } finally {
     loading.value = false;
   }
 }
 
 async function savePerson() {
-  if (!personId.value.trim()) return;
-  await api.post("/identity/persons", {
-    person_id: personId.value.trim(),
-    display_name: displayName.value.trim(),
-  });
-  personId.value = "";
-  displayName.value = "";
-  await refresh();
+  if (!personId.value.trim() || mutating.value) return;
+  mutating.value = true;
+  error.value = "";
+  try {
+    await api.post("/identity/persons", {
+      person_id: personId.value.trim(),
+      display_name: displayName.value.trim(),
+    });
+    toast.add("Person saved.", "success");
+    personId.value = "";
+    displayName.value = "";
+    await refresh();
+  } catch (err) {
+    const detail = toApiError(err).detail;
+    error.value = detail;
+    toast.add(`Failed to save person: ${detail}`, "error");
+  } finally {
+    mutating.value = false;
+  }
 }
 
 async function linkAccount() {
-  if (!accountKey.value.trim() || !targetPersonId.value.trim()) return;
-  await api.post("/identity/accounts/link", {
-    account_key: accountKey.value.trim(),
-    person_id: targetPersonId.value.trim(),
-  });
-  accountKey.value = "";
-  await refresh();
+  if (!accountKey.value.trim() || !targetPersonId.value.trim() || mutating.value) return;
+  mutating.value = true;
+  error.value = "";
+  try {
+    await api.post("/identity/accounts/link", {
+      account_key: accountKey.value.trim(),
+      person_id: targetPersonId.value.trim(),
+    });
+    toast.add("Account linked.", "success");
+    accountKey.value = "";
+    await refresh();
+  } catch (err) {
+    const detail = toApiError(err).detail;
+    error.value = detail;
+    toast.add(`Failed to link account: ${detail}`, "error");
+  } finally {
+    mutating.value = false;
+  }
 }
 
-async function unlinkAccount(key: string) {
-  await api.post("/identity/accounts/unlink", { account_key: key });
-  await refresh();
+function requestUnlink(key: string) {
+  unlinkTarget.value = key;
+}
+
+async function confirmUnlink() {
+  const key = unlinkTarget.value;
+  if (!key || mutating.value) return;
+  mutating.value = true;
+  error.value = "";
+  try {
+    await api.post("/identity/accounts/unlink", { account_key: key });
+    toast.add(`Unlinked ${key}.`, "success");
+    unlinkTarget.value = null;
+    await refresh();
+  } catch (err) {
+    const detail = toApiError(err).detail;
+    error.value = detail;
+    toast.add(`Failed to unlink account: ${detail}`, "error");
+  } finally {
+    mutating.value = false;
+  }
 }
 
 onMounted(refresh);
@@ -108,14 +153,14 @@ onMounted(refresh);
         <h2><UserPlus :size="17" /> Create or update person</h2>
         <Input v-model="personId" placeholder="person_id, e.g. owner" />
         <Input v-model="displayName" placeholder="Display name" />
-        <Button :disabled="!personId.trim()" @click="savePerson">Save person</Button>
+        <Button :disabled="!personId.trim() || mutating" @click="savePerson">Save person</Button>
       </Card>
       <Card>
         <h2><Link :size="17" /> Link account</h2>
         <Input v-model="accountKey" placeholder="desktop:user:owner" />
         <Input v-model="targetPersonId" placeholder="Target person_id" />
         <Button
-          :disabled="!accountKey.trim() || !targetPersonId.trim()"
+          :disabled="!accountKey.trim() || !targetPersonId.trim() || mutating"
           @click="linkAccount"
         >Link account</Button>
       </Card>
@@ -136,7 +181,14 @@ onMounted(refresh);
               <code>{{ account.account_key }}</code>
               <small>{{ account.verification }} · {{ account.linked_by || "seed" }}</small>
             </div>
-            <Button variant="ghost" size="icon" @click="unlinkAccount(account.account_key)">
+            <Button
+              variant="ghost"
+              size="icon"
+              :disabled="mutating"
+              :title="`Unlink ${account.account_key}`"
+              :aria-label="`Unlink ${account.account_key}`"
+              @click="requestUnlink(account.account_key)"
+            >
               <Unlink :size="14" />
             </Button>
           </div>
@@ -166,11 +218,21 @@ onMounted(refresh);
         </Card>
       </section>
     </div>
+    <ConfirmDialog
+      :open="unlinkTarget !== null"
+      title="Unlink Account"
+      :description="`Unlink account ${unlinkTarget ?? ''} from its person?`"
+      variant="destructive"
+      confirm-label="Unlink"
+      :loading="mutating"
+      @update:open="(v) => { if (!v) unlinkTarget = null; }"
+      @confirm="confirmUnlink"
+    />
   </div>
 </template>
 
 <style scoped>
-.identity-page { padding: 1.5rem; display: grid; gap: 1.25rem; }
+.identity-page { display: grid; gap: 1.25rem; }
 .page-header { display: flex; align-items: center; justify-content: space-between; }
 .page-header h1 { margin: 0; font-size: 1.5rem; }
 .page-header p, .muted, .empty, small { color: var(--color-muted-foreground); }

@@ -214,8 +214,8 @@ function startedAt(p: ProcessInfo): string {
         </div>
         <Button
           size="sm"
-          variant="outline"
-          :class="{ active: logsOpen }"
+          :variant="logsOpen ? 'default' : 'outline'"
+          :aria-pressed="logsOpen"
           @click="logsOpen = !logsOpen"
         >
           <Terminal :size="14" />
@@ -433,7 +433,7 @@ function startedAt(p: ProcessInfo): string {
 }
 
 .log-box.err {
-  color: color-mix(in srgb, var(--color-foreground) 85%, #dc2626);
+  color: color-mix(in srgb, var(--color-foreground) 85%, var(--color-destructive));
 }
 
 code {

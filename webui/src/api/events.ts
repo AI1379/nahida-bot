@@ -50,12 +50,16 @@ function invalidateOnEvent(eventType: string) {
     case "message.sent":
       queryClient.invalidateQueries({ queryKey: ["sessions"] });
       break;
+    case "plugin.error":
+      queryClient.invalidateQueries({ queryKey: ["plugins"] });
+      break;
     case "cron.fired":
     case "cron.failed":
     case "cron.updated":
       queryClient.invalidateQueries({ queryKey: ["cron", "list"] });
       break;
     case "config.saved":
+      queryClient.invalidateQueries({ queryKey: ["config", "document"] });
       queryClient.invalidateQueries({ queryKey: ["config", "current"] });
       break;
     case "process.started":

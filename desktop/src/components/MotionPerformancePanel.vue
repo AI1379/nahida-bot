@@ -93,11 +93,16 @@ function updateLimit(
     <details>
       <summary>Canonical channel calibration</summary>
       <div class="motion-performance__channels">
-        <label v-for="channel in normalizedPoseChannels" :key="channel">
+        <div
+          v-for="channel in normalizedPoseChannels"
+          :key="channel"
+          class="motion-performance__channel-row"
+        >
           <strong>{{ channel }}</strong>
           <input
             type="text"
             :value="props.profile.poseParameterMap[channel].join(', ')"
+            :aria-label="`${channel} Live2D parameter IDs`"
             placeholder="Live2D parameter IDs"
             @change="updateParameterIds(channel, $event)"
           />
@@ -107,6 +112,7 @@ function updateLimit(
             max="100"
             step="0.1"
             :value="props.profile.maxVelocity[channel]"
+            :aria-label="`${channel} maximum velocity`"
             title="Maximum normalized velocity per second"
             @change="updateLimit('maxVelocity', channel, $event)"
           />
@@ -116,10 +122,11 @@ function updateLimit(
             max="1000"
             step="0.1"
             :value="props.profile.maxAcceleration[channel]"
+            :aria-label="`${channel} maximum acceleration`"
             title="Maximum normalized acceleration per second squared"
             @change="updateLimit('maxAcceleration', channel, $event)"
           />
-        </label>
+        </div>
       </div>
     </details>
   </section>

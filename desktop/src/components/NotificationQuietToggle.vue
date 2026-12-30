@@ -2,10 +2,11 @@
 import { onMounted, ref } from "vue";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
+const inTauri = isTauri();
 const quiet = ref(false);
 const error = ref("");
 onMounted(async () => {
-  if (!isTauri()) return;
+  if (!inTauri) return;
   try {
     const state = await invoke<{ do_not_disturb: boolean }>("desktop_context_read");
     quiet.value = state.do_not_disturb;
@@ -21,10 +22,31 @@ async function toggle() {
 </script>
 
 <template>
-  <div>
-    <button type="button" :disabled="!isTauri()" :aria-pressed="quiet" @click="toggle">
-      {{ quiet ? "关闭通知勿扰" : "开启通知勿扰" }}
+  <div class="notification-quiet-toggle">
+    <div class="notification-quiet-toggle__info">
+      <strong>通知勿扰模式</strong>
+      <span>
+        {{
+          !inTauri
+            ? "仅在原生桌面客户端中可用"
+            : quiet
+              ? "已开启：暂停主动通知打扰"
+              : "未开启：允许桌宠推送提醒"
+        }}
+      </span>
+    </div>
+    <button
+      type="button"
+      class="settings-button"
+      :disabled="!inTauri"
+      :aria-pressed="quiet"
+      :title="!inTauri ? '仅在 Tauri 桌面客户端中支持切换勿扰模式' : undefined"
+      @click="toggle"
+    >
+      {{ quiet ? "关闭勿扰" : "开启勿扰" }}
     </button>
-    <small v-if="error" role="alert">{{ error }}</small>
+    <small v-if="error" class="notification-quiet-toggle__error" role="alert">
+      {{ error }}
+    </small>
   </div>
 </template>
