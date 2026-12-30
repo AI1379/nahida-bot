@@ -24,6 +24,7 @@ from nahida_bot.core.exceptions import PermissionDenied
 from nahida_bot.core.group_timeline import order_group_history
 from nahida_bot.core.task_runtime.postprocess import PostprocessQueue
 from nahida_bot.core.outbound import send_channel_message
+from nahida_bot.core.performance.events import background_context
 from nahida_bot.core.runtime_settings import (
     RUNTIME_META_KEY,
     merge_runtime_meta,
@@ -2784,9 +2785,7 @@ class RealBotAPI(PluginServiceAPI):
         wrapper = run()
         try:
             check()
-            task = asyncio.create_task(
-                wrapper, name=name, context=contextvars.Context()
-            )
+            task = asyncio.create_task(wrapper, name=name, context=background_context())
         except BaseException:
             wrapper.close()
             coro.close()
@@ -2810,7 +2809,7 @@ class RealBotAPI(PluginServiceAPI):
             raise PermissionError("Plugin registration expired")
         check = self._admission_check("spawn_task")
         if check is None:
-            contextvars.Context().run(
+            background_context().run(
                 self._task_manager.spawn,
                 name=name,
                 coro=coro,
@@ -2818,7 +2817,7 @@ class RealBotAPI(PluginServiceAPI):
                 kind=kind,
             )
             return
-        contextvars.Context().run(
+        background_context().run(
             self._task_manager.spawn,
             name=name,
             coro=coro,
@@ -2848,7 +2847,7 @@ class RealBotAPI(PluginServiceAPI):
             raise PermissionError("Plugin registration expired")
         check = self._admission_check("spawn_interval_task")
         if check is None:
-            contextvars.Context().run(
+            background_context().run(
                 self._task_manager.spawn_interval,
                 name=name,
                 func=func,
@@ -2857,7 +2856,7 @@ class RealBotAPI(PluginServiceAPI):
                 initial_delay=initial_delay,
             )
             return
-        contextvars.Context().run(
+        background_context().run(
             self._task_manager.spawn_interval,
             name=name,
             func=func,

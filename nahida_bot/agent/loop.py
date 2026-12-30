@@ -14,6 +14,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
+from nahida_bot.agent.control import (
+    Control,
+    DUPLICATE_CALL_ID,
+    NativeCompaction,
+    PythonRun,
+    resolve_agent_native,
+)
 from nahida_bot.agent.group_reply import UPDATE_WORK, work_selector
 from nahida_bot.core.performance.events import trace_scope
 from nahida_bot.core.task_runtime import deadline_scope
@@ -25,8 +32,9 @@ from nahida_bot.core.task_runtime.slices import (
     WorkItem,
     group_tool_active,
 )
+from nahida_bot.core.task_runtime.stop import StopSignal, combine_stops
 from nahida_bot.core.tool_scope import restrict_delegation
-from nahida_bot.agent.tool_batch import execute_tool_batch
+from nahida_bot.agent.tool_batch import execute_indexed_batch
 from nahida_bot.agent.tool_output import (
     READ_OUTPUT,
     ToolOutputWindow,
@@ -243,7 +251,7 @@ class _LoopRequest:
     provider: ChatProvider | None
     context_builder: ContextBuilder | None
     model: str | None
-    stop_event: asyncio.Event | None
+    stop_event: StopSignal | None
     session_id: str | None
     workspace_id: str | None
     provider_id: str | None
@@ -270,19 +278,25 @@ class _LoopRuntime:
     active_turn_messages: list[ContextMessage]
     active_prompt_messages: list[ContextMessage]
     outputs: ToolOutputWindow
+    control: Control
+    compaction: CompactionGuard | NativeCompaction
     prefix_tokens: int = 0
     measurement: InputMeasurement | None = None
-    compaction: CompactionGuard = field(default_factory=CompactionGuard)
     tool_messages: list[ContextMessage] = field(default_factory=list)
     assistant_messages: list[ContextMessage] = field(default_factory=list)
     total_usage: TokenUsage = field(default_factory=TokenUsage)
-    step: int = 0
-    phase: Phase = Phase.READY
     pending: ProviderResponse | None = None
-    routed: bool = False
     revision: int = 0
     choices: tuple[Choice, ...] = ()
     attention_note: str = ""
+
+    @property
+    def step(self) -> int:
+        return self.control.step
+
+    @property
+    def native_run(self) -> Any | None:
+        return None if isinstance(self.control, PythonRun) else self.control
 
 
 @dataclass(slots=True, frozen=True)
@@ -290,6 +304,7 @@ class _StepResponse:
     """Provider response plus its user-visible projections."""
 
     response: ProviderResponse
+    has_batch: bool
     display: str
     reasoning: str | None
 
@@ -307,7 +322,9 @@ class AgentLoop:
         metrics: MetricsCollector | None = None,
         run_store: AgentRunStore | None = None,
         authorization: AuthorizationGate | None = None,
+        loop_backend: Literal["python", "rust"] = "python",
     ) -> None:
+        self._native = resolve_agent_native(loop_backend)
         self.provider = provider
         self.context_builder = context_builder
         self.config = config or AgentConfig()
@@ -321,6 +338,10 @@ class AgentLoop:
         # present, privileged tools (exec/message/workspace_write) require the
         # run's sender_account_key to be a declared admin. Decoupled from memory.
         self.authorization = authorization
+
+    @property
+    def loop_backend(self) -> str:
+        return "rust" if self._native is not None else "python"
 
     async def run(
         self,
@@ -398,7 +419,7 @@ class AgentLoop:
             provider=provider,
             context_builder=context_builder,
             model=model,
-            stop_event=stop_event,
+            stop_event=combine_stops(stop_event, work.stop) if work else stop_event,
             session_id=session_id,
             workspace_id=workspace_id,
             provider_id=provider_id,
@@ -477,7 +498,6 @@ class AgentLoop:
                     reason="cancelled" if cancelled else "unhandled",
                 )
         if runtime is not None:
-            runtime.phase = Phase.FINISHED
             if runtime.request.work:
                 runtime.request.work.phase = Phase.FINISHED
             runtime.outputs.clear()
@@ -486,7 +506,10 @@ class AgentLoop:
     async def _advance(self, runtime: _LoopRuntime) -> tuple[list[LoopEvent], bool]:
         """Dispatch one state transition. Only a terminal transition ends the run."""
         request = runtime.request
-        if runtime.phase == Phase.WAITING_TOOLS:
+        action = runtime.control.advance(
+            request.stop_event is not None and request.stop_event.is_set()
+        )
+        if action == "tools":
             response = runtime.pending
             if response is None:
                 raise RuntimeError("Missing pending tool batch")
@@ -498,18 +521,18 @@ class AgentLoop:
                 )
             ], False
 
-        if request.stop_event is not None and request.stop_event.is_set():
+        if action == "terminal":
+            state, _ = runtime.control.terminal()
+            if state == "incomplete":
+                return [await self._max_steps_event(runtime)], True
+            if state != "cancelled":
+                raise RuntimeError("Unexpected agent terminal action")
             return [
-                await self._cancel_runtime(
-                    runtime,
-                    steps=runtime.step,
-                    final_response=self._latest_assistant_content(runtime),
-                )
+                await self._finish(runtime, self._latest_assistant_content(runtime))
             ], True
-        if runtime.step >= self.config.max_steps:
-            return [await self._max_steps_event(runtime)], True
-
-        outcome = await self.step(runtime)
+        if action not in ("model", "route"):
+            raise RuntimeError("Invalid agent action")
+        outcome = await self.step(runtime, route=action == "route")
         if outcome is None:
             return [], False
         response = outcome.response
@@ -525,7 +548,7 @@ class AgentLoop:
                     reasoning=outcome.reasoning,
                 )
             )
-        if not response.tool_calls:
+        if not outcome.has_batch:
             events.append(
                 await self._complete_without_tools(
                     runtime, response=response, display=outcome.display
@@ -542,23 +565,19 @@ class AgentLoop:
         )
         return events, False
 
-    async def step(self, runtime: _LoopRuntime) -> _StepResponse | None:
+    async def step(self, runtime: _LoopRuntime, *, route: bool) -> _StepResponse | None:
         """Commit one model decision. A routing handoff returns to the ready queue."""
-        if runtime.phase != Phase.READY:
-            raise RuntimeError(f"Cannot advance work in {runtime.phase}")
-        runtime.step += 1
         request = runtime.request
         work = request.work
         try:
-            if work and not await work.acquire():
+            if work and not await work.acquire(request.stop_event):
                 raise _StopRequested
             if request.stop_event is not None and request.stop_event.is_set():
                 raise _StopRequested
-            runtime.phase = Phase.DECIDING
             if work:
                 await self._refresh_work(runtime, work)
                 runtime.revision = work.revision
-                if work.stop.is_set():
+                if request.stop_event is not None and request.stop_event.is_set():
                     raise _StopRequested
             if (
                 work
@@ -566,11 +585,12 @@ class AgentLoop:
                 and work.lane.attention.handled.ids().intersection(work.message_ids)
             ):
                 response = ProviderResponse(content="")
+            elif route:
+                response = await self._group_reply(runtime)
             else:
                 response = await self._call_loop_step(runtime)
             if response is None:
-                runtime.step -= 1  # The group selector is outside the task budget.
-                runtime.phase = Phase.READY
+                runtime.control.replan(True)
                 return None
             if work and runtime.revision != work.revision:
                 # A correction won the race with generation. No stale tool call,
@@ -579,15 +599,35 @@ class AgentLoop:
                     runtime.total_usage = self._merge_usage(
                         runtime.total_usage, response.usage
                     )
-                runtime.phase = Phase.READY
+                runtime.control.replan(False)
                 return None
             if work and any(c.name == UPDATE_WORK for c in response.tool_calls):
                 response = self._apply_work_choice(runtime, work, response)
                 if response is None:
-                    runtime.phase = Phase.READY
+                    runtime.control.replan(False)
                     return None
             if work and work.held and not response.tool_calls:
                 response = ProviderResponse(content="", usage=response.usage)
+            # Check all IDs before publishing a decision to M4, the transcript
+            # or a tool handler. A superseding revision can discard this proposal.
+            if response.tool_calls:
+                try:
+                    runtime.control.respond(
+                        [call.call_id for call in response.tool_calls]
+                    )
+                except ValueError as exc:
+                    if exc.args != (DUPLICATE_CALL_ID,):
+                        raise
+                    if response.usage:
+                        runtime.total_usage = self._merge_usage(
+                            runtime.total_usage, response.usage
+                        )
+                    await runtime.recorder.provider_anomaly(
+                        runtime.step, DUPLICATE_CALL_ID, response.finish_reason or ""
+                    )
+                    raise ProviderError(
+                        DUPLICATE_CALL_ID, "Duplicate tool call ID"
+                    ) from exc
             if work:
                 from nahida_bot.core.task_runtime.native_lane import NativeSessionLane
 
@@ -598,14 +638,15 @@ class AgentLoop:
                 ):
                     if work.stop.is_set() or work.invalidated:
                         raise _StopRequested
-                    runtime.phase = Phase.READY
+                    runtime.control.replan(False)
                     return None
+            if not response.tool_calls:
+                runtime.control.respond([])
             outcome = self._consume_response(runtime, response)
-            runtime.phase = (
-                Phase.WAITING_TOOLS if response.tool_calls else Phase.DELIVERING
-            )
             if work:
-                work.phase = runtime.phase
+                work.phase = (
+                    Phase.WAITING_TOOLS if outcome.has_batch else Phase.DELIVERING
+                )
             await self._record_step_response(runtime, outcome)
             return outcome
         finally:
@@ -703,18 +744,22 @@ class AgentLoop:
             stop_event=request.stop_event,
             work=request.work,
             revision=runtime.revision,
+            native_run=runtime.native_run,
         )
 
     def accept_batch(
         self, runtime: _LoopRuntime, messages: list[ContextMessage]
     ) -> None:
         """Accept one completed batch in call order without touching the public timeline."""
-        if runtime.phase != Phase.WAITING_TOOLS or runtime.pending is None:
+        if runtime.pending is None:
             raise RuntimeError("Unexpected tool completion")
-        if [c.call_id for c in runtime.pending.tool_calls] != [
-            (m.metadata or {}).get("tool_call_id") for m in messages
-        ]:
-            raise RuntimeError("Tool completion belongs to another batch")
+        ids: list[str] = []
+        for message in messages:
+            call_id = (message.metadata or {}).get("tool_call_id")
+            if not isinstance(call_id, str):
+                raise RuntimeError("Missing tool receipt ID")
+            ids.append(call_id)
+        runtime.control.accept(runtime.step, ids)
         work = runtime.request.work
         if work:
             from nahida_bot.core.task_runtime.native_lane import NativeSessionLane
@@ -725,7 +770,6 @@ class AgentLoop:
         runtime.tool_messages.extend(messages)
         runtime.active_turn_messages.extend(messages)
         self._append_tool_previews(runtime, messages)
-        runtime.phase = Phase.READY
         logger.debug(
             "agent_loop.tools_executed",
             trace_id=runtime.trace.trace_id if runtime.trace else "",
@@ -754,13 +798,6 @@ class AgentLoop:
     async def _call_loop_step(self, runtime: _LoopRuntime) -> ProviderResponse | None:
         """Build one prompt, call the provider, and update in-memory state."""
         request = runtime.request
-        if (
-            not runtime.routed
-            and request.group_reply_first
-            and self.config.group_reply_enabled
-        ):
-            runtime.routed = True
-            return await self._group_reply(runtime)
         tools = request.tools
         base = runtime.context_builder
         if runtime.choices and request.work:
@@ -817,6 +854,7 @@ class AgentLoop:
             estimated_message_tokens=estimated_messages,
             estimated_tool_tokens=base.budget.tool_tokens,
             work=request.work,
+            native_run=runtime.native_run,
         )
         runtime.measurement = InputMeasurement.capture(
             prompt_messages,
@@ -865,6 +903,7 @@ class AgentLoop:
             estimated_message_tokens=builder._estimate_tokens(messages),
             estimated_tool_tokens=builder.budget.tool_tokens,
             work=request.work,
+            native_run=runtime.native_run,
         )
         task = bool(response.tool_calls)
         logger.info(
@@ -910,6 +949,7 @@ class AgentLoop:
             runtime.active_prompt_messages.append(assistant_message)
         return _StepResponse(
             response=response,
+            has_batch=bool(response.tool_calls),
             display=self._display_content(response),
             reasoning=response.reasoning_content or None,
         )
@@ -960,10 +1000,10 @@ class AgentLoop:
             stop_event=runtime.request.stop_event,
             work=work,
         )
-        if work and not await work.acquire():
+        if work and not await work.acquire(runtime.request.stop_event):
             raise _StopRequested
         if summary is None:
-            guard.stopped = "summary_failed"
+            guard.summary_failed()
             return False
         replacement = summary_message(summary)
         before = estimate + budget.tool_tokens
@@ -1076,7 +1116,22 @@ class AgentLoop:
             protected_count=len(active_turn_messages),
             protected_roles=[message.role for message in active_turn_messages],
         )
+        route = request.group_reply_first and self.config.group_reply_enabled
+        control = (
+            self._native.AgentRun(
+                self.config.max_steps,
+                route,
+                self.config.retry_attempts,
+                self.config.tool_retry_attempts,
+            )
+            if self._native is not None
+            else PythonRun(self.config.max_steps, route)
+        )
         return _LoopRuntime(
+            control=control,
+            compaction=NativeCompaction(control)
+            if self._native is not None
+            else CompactionGuard(),
             request=request,
             provider=active_provider,
             context_builder=active_builder,
@@ -1124,32 +1179,43 @@ class AgentLoop:
             ),
         )
 
-    async def _cancel_runtime(
+    async def _finish(
         self,
         runtime: _LoopRuntime,
-        *,
-        steps: int,
         final_response: str,
+        *,
+        finish_reason: str = "",
+        protocol_anomaly: str = "",
+        failure_code: str = "",
     ) -> LoopEvent:
-        """Record cancellation and build the canonical cancelled event."""
+        """Project the single owner verdict to metrics, ledger and stream."""
+        state, reason = runtime.control.terminal()
         self._record_terminal_outcome(
             trace=runtime.trace,
-            step=steps,
-            terminal_state="cancelled",
-            reason="cancelled",
+            step=runtime.step,
+            terminal_state=state,
+            reason=reason,
+            finish_reason=finish_reason,
+            protocol_anomaly=protocol_anomaly,
         )
         await runtime.recorder.terminal(
-            terminal_state="cancelled",
-            reason="cancelled",
+            terminal_state=state,
+            reason=reason,
+            finish_reason=finish_reason,
+            failure_code=failure_code,
         )
-        return self._cancelled_done_event(
-            trace=runtime.trace,
-            steps=steps,
+        return LoopEvent(
+            type="done",
             final_response=final_response,
-            assistant_messages=runtime.assistant_messages,
-            tool_messages=runtime.tool_messages,
-            ordered_transcript=runtime.active_turn_messages,
+            assistant_messages=list(runtime.assistant_messages),
+            tool_messages=list(runtime.tool_messages),
+            ordered_transcript=list(runtime.active_turn_messages),
+            steps=runtime.step,
+            trace_id=runtime.trace.trace_id if runtime.trace else None,
+            error="cancelled" if state == "cancelled" else failure_code or None,
             total_usage=runtime.total_usage,
+            terminal_state=state,
+            terminal_reason=reason,
         )
 
     async def _complete_without_tools(
@@ -1167,9 +1233,7 @@ class AgentLoop:
             trace=runtime.trace,
         )
         protocol_anomaly = response.tool_protocol_anomaly or ""
-        completion_reason = (
-            "tool_calls_completed" if runtime.tool_messages else "no_tool_calls"
-        )
+        _, completion_reason = runtime.control.terminal()
         usage = runtime.total_usage
         logger.info(
             "agent_loop.run_completed",
@@ -1187,49 +1251,11 @@ class AgentLoop:
             total_cached_tokens=usage.cached_tokens,
             total_reasoning_tokens=usage.reasoning_tokens,
         )
-        self._record_terminal_outcome(
-            trace=runtime.trace,
-            step=runtime.step,
-            terminal_state="completed",
-            reason=completion_reason,
-            finish_reason=response.finish_reason or "",
-            tool_call_count=0,
-            protocol_anomaly=protocol_anomaly,
-        )
-        await runtime.recorder.terminal(
-            terminal_state="completed",
-            reason=completion_reason,
-            finish_reason=response.finish_reason or "",
-        )
-        return self._done_event(
+        return await self._finish(
             runtime,
-            final_response=display,
-            terminal_state="completed",
-            terminal_reason=completion_reason,
-        )
-
-    @staticmethod
-    def _done_event(
-        runtime: _LoopRuntime,
-        *,
-        final_response: str,
-        terminal_state: str,
-        terminal_reason: str,
-        error: str | None = None,
-    ) -> LoopEvent:
-        """Build a terminal event from the canonical mutable runtime state."""
-        return LoopEvent(
-            type="done",
-            final_response=final_response,
-            assistant_messages=list(runtime.assistant_messages),
-            tool_messages=list(runtime.tool_messages),
-            ordered_transcript=list(runtime.active_turn_messages),
-            steps=runtime.step,
-            trace_id=runtime.trace.trace_id if runtime.trace else None,
-            error=error,
-            total_usage=runtime.total_usage,
-            terminal_state=terminal_state,
-            terminal_reason=terminal_reason,
+            display,
+            finish_reason=response.finish_reason or "",
+            protocol_anomaly=protocol_anomaly,
         )
 
     async def _max_steps_event(self, runtime: _LoopRuntime) -> LoopEvent:
@@ -1251,31 +1277,14 @@ class AgentLoop:
             total_cached_tokens=usage.cached_tokens,
             total_reasoning_tokens=usage.reasoning_tokens,
         )
-        self._record_terminal_outcome(
-            trace=runtime.trace,
-            step=self.config.max_steps,
-            terminal_state="incomplete",
-            reason="max_steps_reached",
-            tool_call_count=0,
-        )
-        await runtime.recorder.terminal(
-            terminal_state="incomplete",
-            reason="max_steps_reached",
-        )
-        runtime.step = self.config.max_steps
-        return self._done_event(
-            runtime,
-            final_response=final_response,
-            terminal_state="incomplete",
-            terminal_reason="max_steps_reached",
-        )
+        return await self._finish(runtime, final_response)
 
     async def _stop_during_provider_event(
         self,
         runtime: _LoopRuntime,
     ) -> LoopEvent:
         """Finalize a stop raised while the provider request was in flight."""
-        completed_steps = max(runtime.step - 1, 0)
+        runtime.control.interrupt(False)
         final_response = self._latest_assistant_content(runtime)
         logger.info(
             "agent_loop.run_completed",
@@ -1286,11 +1295,7 @@ class AgentLoop:
             step=runtime.step,
             max_steps=self.config.max_steps,
         )
-        return await self._cancel_runtime(
-            runtime,
-            steps=completed_steps,
-            final_response=final_response,
-        )
+        return await self._finish(runtime, final_response)
 
     async def _provider_error_event(
         self,
@@ -1298,6 +1303,7 @@ class AgentLoop:
         error: ProviderError,
     ) -> LoopEvent:
         """Finalize a provider failure with any earlier assistant fallback."""
+        runtime.control.interrupt(True)
         logger.warning(
             "agent_loop.provider_error_abort",
             trace_id=runtime.trace.trace_id if runtime.trace else "",
@@ -1321,25 +1327,15 @@ class AgentLoop:
             total_cached_tokens=usage.cached_tokens,
             total_reasoning_tokens=usage.reasoning_tokens,
         )
-        self._record_terminal_outcome(
-            trace=runtime.trace,
-            step=runtime.step,
-            terminal_state="failed",
-            reason="provider_error",
-        )
-        await runtime.recorder.terminal(
-            terminal_state="failed",
-            reason="provider_error",
-            failure_code=error.code,
-        )
         if not fallback:
             fallback = self.config.provider_error_template.format(code=error.code)
-        return self._done_event(
+        return await self._finish(
             runtime,
-            final_response=fallback,
-            terminal_state="failed",
-            terminal_reason="provider_error",
-            error=error.code,
+            fallback,
+            failure_code=error.code,
+            protocol_anomaly=DUPLICATE_CALL_ID
+            if error.code == DUPLICATE_CALL_ID
+            else "",
         )
 
     @staticmethod
@@ -1377,41 +1373,6 @@ class AgentLoop:
             protocol_anomaly=protocol_anomaly,
         )
 
-    def _cancelled_done_event(
-        self,
-        *,
-        trace: Trace | None,
-        steps: int,
-        final_response: str,
-        assistant_messages: list[ContextMessage],
-        tool_messages: list[ContextMessage],
-        ordered_transcript: list[ContextMessage],
-        total_usage: TokenUsage,
-    ) -> LoopEvent:
-        """Build the cancelled ``done`` event shared by all three stop exits.
-
-        Centralized so every cancelled exit — top-of-step, post-response, and
-        mid-call (``_StopRequested``) — carries ``trace_id`` (previously
-        omitted, which silently skipped transcript persistence for cancelled
-        runs) and identical field shape. Also stamps the trusted
-        ``terminal_state="cancelled"`` (issue #42) so downstream task ledgers
-        can't misclassify a cancelled run as succeeded based on a non-empty
-        fallback text.
-        """
-        return LoopEvent(
-            type="done",
-            final_response=final_response,
-            assistant_messages=list(assistant_messages),
-            tool_messages=list(tool_messages),
-            ordered_transcript=list(ordered_transcript),
-            steps=steps,
-            trace_id=trace.trace_id if trace else None,
-            error="cancelled",
-            total_usage=total_usage,
-            terminal_state="cancelled",
-            terminal_reason="cancelled",
-        )
-
     def _system_prompt_with_tool_guidance(
         self,
         system_prompt: str,
@@ -1430,11 +1391,12 @@ class AgentLoop:
         trace: Trace | None = None,
         provider: ChatProvider | None = None,
         model: str | None = None,
-        stop_event: asyncio.Event | None = None,
+        stop_event: StopSignal | None = None,
         session_id: str | None = None,
         estimated_message_tokens: int = 0,
         estimated_tool_tokens: int = 0,
         work: WorkItem | None = None,
+        native_run: Any | None = None,
     ) -> ProviderResponse:
         active_provider = provider or self.provider
         attempts = 0
@@ -1521,7 +1483,11 @@ class AgentLoop:
                         error_code=exc.code,
                         retryable=exc.retryable,
                     )
-                can_retry = exc.retryable and attempts <= self.config.retry_attempts
+                can_retry = exc.retryable and (
+                    native_run.retry_model(attempts)
+                    if native_run is not None
+                    else attempts <= self.config.retry_attempts
+                )
                 logger.warning(
                     "agent_loop.provider_call_failed",
                     trace_id=trace.trace_id if trace else "",
@@ -1562,7 +1528,7 @@ class AgentLoop:
                         raise _StopRequested
                 else:
                     await asyncio.sleep(self.config.retry_backoff_seconds)
-                if work and not await work.acquire():
+                if work and not await work.acquire(stop_event):
                     raise _StopRequested
             except (Exception, asyncio.CancelledError):
                 # A stop, task cancellation or non-ProviderError bypasses the
@@ -1581,7 +1547,7 @@ class AgentLoop:
         tools: list[ToolDefinition] | None,
         timeout_seconds: float,
         model: str | None,
-        stop_event: asyncio.Event | None,
+        stop_event: StopSignal | None,
         session_id: str | None = None,
     ) -> ProviderResponse:
         """Call ``provider.chat``, aborting mid-call if ``stop_event`` fires.
@@ -1603,6 +1569,8 @@ class AgentLoop:
         )
         context_token = current_provider_request_context.set(request_context)
         try:
+            if stop_event is not None and stop_event.is_set():
+                raise _StopRequested
             chat_coro: Awaitable[ProviderResponse] = provider.chat(
                 messages=messages,
                 tools=tools,
@@ -1858,8 +1826,11 @@ class AgentLoop:
         sender_account_key: str = "",
         chat_address: str = "",
         user_request: str = "",
-        stop_event: asyncio.Event | None = None,
+        stop_event: StopSignal | None = None,
+        native_run: Any | None = None,
     ) -> list[ContextMessage]:
+        if work:
+            stop_event = combine_stops(stop_event, work.stop)
         definitions = self._index_tools(tools)
         logger.debug(
             "agent_loop.tool_batch_start",
@@ -1878,27 +1849,34 @@ class AgentLoop:
             registered_tool_count=len(definitions),
         )
 
-        positions = iter(range(len(response.tool_calls)))
-
-        async def execute_one(tool_call: ToolCall) -> ContextMessage:
+        async def execute_one(index: int, tool_call: ToolCall) -> ContextMessage:
             token = current_output_window.set(
                 outputs if tool_call.name == READ_OUTPUT else None
             )
             try:
-                # execute_tool_batch dequeues in source order, before waiting
-                # for review or I/O. Retried attempts retain the same position.
-                with tool_slot(step, next(positions)):
-                    return await dispatch(tool_call)
+                with tool_slot(step, index):
+                    message = await dispatch(tool_call, index)
+                if native_run is not None:
+                    native_run.receipt(
+                        step, index, (message.metadata or {}).get("tool_call_id")
+                    )
+                return message
             finally:
                 current_output_window.reset(token)
 
-        async def dispatch(tool_call: ToolCall) -> ContextMessage:
-            validation_error = (
-                self._cancelled_tool_result()
-                if stop_event is not None and stop_event.is_set()
-                else self._validate_tool_call(
-                    tool_call=tool_call, definitions=definitions
+        async def cancel_unstarted(index: int, tool_call: ToolCall) -> ContextMessage:
+            result = self._cancelled_tool_result()
+            if recorder is not None:
+                await recorder.end_tool_call(
+                    tool_call, result, attempt=0, phase="cancelled"
                 )
+            return self._build_tool_message(
+                tool_call=tool_call, phase="cancelled", attempt=0, result=result
+            )
+
+        async def dispatch(tool_call: ToolCall, index: int) -> ContextMessage:
+            validation_error = self._validate_tool_call(
+                tool_call=tool_call, definitions=definitions
             )
             if (
                 work
@@ -1952,6 +1930,8 @@ class AgentLoop:
                 chat_address=chat_address,
                 user_request=user_request,
                 tool_description=definitions[tool_call.name].description,
+                native_run=native_run,
+                index=index,
                 stop_event=stop_event,
                 work=work,
                 revision=revision,
@@ -1984,15 +1964,19 @@ class AgentLoop:
             ),
             self.tool_executor.batch_scope() if self.tool_executor else nullcontext(),
         ):
-            return await execute_tool_batch(
+            return await execute_indexed_batch(
                 response.tool_calls,
                 execute=execute_one,
+                cancel_unstarted=cancel_unstarted,
+                stop=stop_event,
                 parallel_safe=(
                     self.tool_executor.parallel_safe
                     if self.tool_executor
                     else lambda _: False
                 ),
                 limit=self.config.max_parallel_tools,
+                native_run=native_run,
+                step=step,
             )
 
     def _attach_allowed_chats(
@@ -2033,12 +2017,18 @@ class AgentLoop:
         chat_address: str = "",
         user_request: str = "",
         tool_description: str = "",
-        stop_event: asyncio.Event | None = None,
+        native_run: Any | None = None,
+        index: int = 0,
+        stop_event: StopSignal | None = None,
         work: WorkItem | None = None,
         revision: int = 0,
     ) -> tuple[ToolExecutionResult, int, str]:
         if self.tool_executor is None:
             raise RuntimeError("Tool executor is not set")
+        # begin_tool_call() may have suspended for a ledger commit. Do not
+        # start an authorization review (possibly itself a model call) on stop.
+        if stop_event is not None and stop_event.is_set():
+            return self._cancelled_tool_result(), 0, "cancelled"
         # Phase A action-authorization: privileged tools require an admin
         # sender; chat-domain scoped tools require the target chat to share
         # the current chat's declared trust domain. Runs at the tool-dispatch
@@ -2108,7 +2098,9 @@ class AgentLoop:
         timeout_seconds = self.tool_executor.timeout_seconds(
             tool_call, self.config.tool_timeout_seconds
         )
-        for attempt in range(1, max_attempts + 1):
+        attempt = 0
+        while True:
+            attempt += 1
             t0 = time.perf_counter()
             logger.debug(
                 "agent_loop.tool_call_start",
@@ -2178,8 +2170,23 @@ class AgentLoop:
                     retryable=result.retryable,
                 )
 
-            if result.is_error and result.retryable and attempt < max_attempts:
-                await asyncio.sleep(self.config.tool_retry_backoff_seconds)
+            if (
+                result.is_error
+                and result.retryable
+                and (
+                    native_run.retry_tool(step, index, attempt)
+                    if native_run is not None
+                    else attempt < max_attempts
+                )
+            ):
+                delay = self.config.tool_retry_backoff_seconds
+                if stop_event is not None and delay > 0:
+                    # The next attempt checks stop before touching the tool.
+                    # Wake early to record its paired cancellation immediately.
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                else:
+                    await asyncio.sleep(delay)
                 continue
 
             phase = (
@@ -2205,16 +2212,6 @@ class AgentLoop:
             )
             return result, attempt, phase
 
-        return (
-            ToolExecutionResult.error(
-                code="tool_execution_unknown",
-                message="Tool execution finished without result",
-                retryable=False,
-            ),
-            max_attempts,
-            "failed",
-        )
-
     @staticmethod
     def _cancelled_tool_result() -> ToolExecutionResult:
         return ToolExecutionResult.error(
@@ -2228,7 +2225,7 @@ class AgentLoop:
         tool_call: ToolCall,
         *,
         timeout_seconds: float,
-        stop_event: asyncio.Event | None,
+        stop_event: StopSignal | None,
         work: WorkItem | None = None,
         revision: int = 0,
     ) -> ToolExecutionResult:
@@ -2239,6 +2236,8 @@ class AgentLoop:
         executor = self.tool_executor
 
         async def execute() -> ToolExecutionResult:
+            if stop_event is not None and stop_event.is_set():
+                return self._cancelled_tool_result()
             if work is None:
                 return await executor.execute(tool_call)
             # Recheck after authorization, retries and the side-effect barrier.
@@ -2250,7 +2249,9 @@ class AgentLoop:
                     if executor.parallel_safe(tool_call)
                     else work.lane.side_effects
                 ):
-                    if work.stop.is_set():
+                    if work.stop.is_set() or (
+                        stop_event is not None and stop_event.is_set()
+                    ):
                         return self._cancelled_tool_result()
                     if work.revision != revision:
                         return ToolExecutionResult.error(

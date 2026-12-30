@@ -51,6 +51,9 @@ class CompactionGuard:
     last_step: int | None = None
     stopped: str = ""
 
+    def summary_failed(self) -> None:
+        self.stopped = "summary_failed"
+
     def begin(self, step: int, budget: ContextBudget) -> bool:
         if self.stopped:
             return False
@@ -69,6 +72,9 @@ class CompactionGuard:
 
     def evaluate(self, before: int, after: int, budget: ContextBudget) -> bool:
         """Compare full local estimates on both sides, including fixed tool costs."""
+        if not 0 <= budget.compaction_min_savings < 1:
+            self.stopped = "invalid_min_savings"
+            return False
         if after >= before:
             self.stopped = "no_token_reduction"
             return False

@@ -2,7 +2,7 @@
 
 本分支从 `v2@f978b4b` 起步。[架构草案](../docs/design/nahida-v3-architecture.md) 的历史基线是 `aae9db4`。两者相差一笔群聊跟进与时间片更新，所以调度测试同时覆盖原生群聊和整轮兼容模式。
 
-**M3 已提供可选的 Rust 启动入口，默认仍为 Python。** `--runtime` 选择进程入口，`execution.runner_backend` 选择应用内执行池，`execution.supervisor_backend` 选择每条命令的监督进程。三项独立，切换入口不会自动切换执行后端。插件、权限和 SQLite 主库仍由 Python 管理，不新增服务或数据库迁移。Desktop 的 Cargo 工程保持独立。
+**运行后端独立选择，默认使用 Python。** `--runtime` 选择进程入口，`execution.runner_backend` 选择应用内执行池，`execution.supervisor_backend` 选择每条命令的监督进程。`agent_runtime` 下还可分别启用 [M4 会话协调](../docs/guide/session-coordination.md)、[M5 可信插件目录](../docs/guide/plugin-catalog.md)和 [M6 Agent 循环](../docs/guide/agent-loop.md)。M6 的 [agent-core](agent-core/src/lib.rs) 通过同一份 PyO3 绑定供 wheel 和嵌入式宿主使用。SQLite 主库仍由 Python 管理。Desktop 的 Cargo 工程保持独立。
 
 ## 先迁移模块，再交接主进程
 

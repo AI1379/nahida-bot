@@ -79,8 +79,13 @@ def verify_embedded_environment(expected_executable: str = "") -> dict[str, Any]
             f"Embedded Python {sys.version_info[:3]} != subprocess Python {child_version}"
         )
 
+    from nahida_bot.agent.control import compatible_agent_module
+
     return {
         "python_version": list(sys.version_info[:3]),
+        "agent_api_version": native.AGENT_API_VERSION
+        if compatible_agent_module(native)
+        else None,
         "subprocess_python": child_version,
         "sys_executable": sys.executable,
         "builtin_exec_native": True,

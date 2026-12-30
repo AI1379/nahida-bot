@@ -166,6 +166,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nahida-agent-core"
+version = "0.1.0"
+
+[[package]]
 name = "nahida-exec-native"
 version = "0.1.0"
 dependencies = [
@@ -203,6 +207,7 @@ version = "0.1.0"
 name = "nahida-py-exec-bridge"
 version = "0.1.0"
 dependencies = [
+ "nahida-agent-core",
  "nahida-exec-runner",
  "nahida-plugin-core",
  "nahida-session-core",

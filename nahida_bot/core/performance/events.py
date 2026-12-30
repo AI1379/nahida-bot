@@ -6,7 +6,7 @@ import math
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 
 Sink = Callable[[str, float, bool, str | None], None]
 METRICS = frozenset(
@@ -31,6 +31,14 @@ _sink: ContextVar[Sink | None] = ContextVar("performance_sink", default=None)
 _trace: ContextVar[str | None] = ContextVar("performance_trace", default=None)
 
 
+def background_context() -> Context:
+    """Start independent work with just this application's numeric sink."""
+    context = Context()
+    if (sink := _sink.get()) is not None:
+        context.run(_sink.set, sink)
+    return context
+
+
 @contextmanager
 def capture(sink: Sink | None) -> Iterator[None]:
     """Install one application's sink for tasks spawned in this scope."""
@@ -42,7 +50,7 @@ def capture(sink: Sink | None) -> Iterator[None]:
 
 
 @contextmanager
-def trace_scope(trace_id: str) -> Iterator[None]:
+def trace_scope(trace_id: str | None) -> Iterator[None]:
     token = _trace.set(trace_id)
     try:
         yield

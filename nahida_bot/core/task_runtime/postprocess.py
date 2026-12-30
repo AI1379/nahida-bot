@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextvars import Context
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import AsyncIterator, Awaitable, Callable
 
 import structlog
+
+from nahida_bot.core.performance.events import background_context
 
 logger = structlog.get_logger(__name__)
 
@@ -92,7 +93,7 @@ class PostprocessQueue:
                     self._worker = asyncio.create_task(
                         self._drain(),
                         name="memory-postprocess",
-                        context=Context(),
+                        context=background_context(),
                     )
             if done is not None:
                 await asyncio.shield(done)

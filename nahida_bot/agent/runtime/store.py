@@ -57,7 +57,7 @@ class AgentRunStore(ABC):
 
     @abstractmethod
     async def record_receipt(self, receipt: ExecutionReceipt) -> None:
-        """Upsert an execution receipt keyed by ``(run_id, call_id)``."""
+        """Upsert evidence only for the same run, call, tool, input and start time."""
         raise NotImplementedError
 
     @abstractmethod

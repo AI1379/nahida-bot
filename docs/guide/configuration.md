@@ -13,7 +13,7 @@ Nahida Bot 从 YAML 文件、`.env` 文件和环境变量读取配置。值的�
 
 ## 顶层设置
 
-`agent_runtime.coordination_backend` 与 `agent_runtime.plugin_backend` 分别控制[会话协调](./session-coordination.md)和[插件目录](./plugin-catalog.md)，都可选 `python` 或 `rust`，默认 `python`。两项都需要排空并重启后切换。宿主入口通过 `--runtime` 独立选择。
+`agent_runtime` 下的 `coordination_backend`、`plugin_backend` 和 `loop_backend` 分别控制[会话协调](./session-coordination.md)、[插件目录](./plugin-catalog.md)和 [Agent 循环](./agent-loop.md)。每项均可选 `python` 或 `rust`，默认 `python`。切换前需要排空任务并重启。宿主入口通过 `--runtime` 独立选择。
 
 | 键 | 类型 | 默认值 | 说明 |
 |----|------|--------|------|

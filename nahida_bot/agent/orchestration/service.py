@@ -7,11 +7,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 import structlog
 
+from nahida_bot.agent.control import resolve_agent_native
 from nahida_bot.agent.loop import AgentRunResult
 from nahida_bot.agent.memory.models import ConversationTurn
 from nahida_bot.agent.orchestration.executors import AgentRunExecutor
@@ -121,6 +122,7 @@ class AgentOrchestrator:
         config: OrchestrationConfig | None = None,
         completion_deliverer: CompletionDeliverer | None = None,
         task_graph: Any | None = None,
+        loop_backend: Literal["python", "rust"] = "python",
     ) -> None:
         self._executor = executor
         self._task_store = task_store
@@ -131,7 +133,13 @@ class AgentOrchestrator:
         )
         self._registry = AgentRegistry()
         self._closing = False
-        self._subagent_sem = asyncio.Semaphore(self._config.subagent_concurrency)
+        limit = self._config.subagent_concurrency
+        native = resolve_agent_native(loop_backend)
+        self._background = native.BackgroundQueue(limit) if native is not None else None
+        self._waiters: dict[str, asyncio.Event] = {}
+        self._subagent_sem = (
+            asyncio.Semaphore(limit) if self._background is None else None
+        )
         # Issue #41: optional channel delivery hook. When absent (tests,
         # headless runs), completion only writes to the parent session memory.
         self._deliverer = completion_deliverer
@@ -498,11 +506,31 @@ class AgentOrchestrator:
             )
         return AgentRunStatus(actual), "failed", actual, "", error
 
+    @asynccontextmanager
+    async def _child_slot(self, run_id: str) -> AsyncIterator[None]:
+        """One admission owner. A cancelled waiter can already have a grant."""
+        if self._subagent_sem is not None:
+            async with self._subagent_sem:
+                yield
+            return
+        queue = self._background
+        assert queue is not None
+        granted = queue.submit(run_id)
+        try:
+            if not granted:
+                wake = self._waiters[run_id] = asyncio.Event()
+                await wake.wait()
+            yield
+        finally:
+            self._waiters.pop(run_id, None)
+            if (next_run := queue.release(run_id)) is not None:
+                self._waiters.pop(next_run).set()
+
     async def _run_subagent(
         self, run: AgentRun, payload: AgentRunPayload, spec: SubagentSpec
     ) -> object:
         try:
-            async with self._subagent_sem:
+            async with self._child_slot(run.run_id):
                 # Cancelled while queued: the graph already holds the terminal
                 # state and the caller persisted it; never start the executor.
                 if self._task_graph is not None and not self._task_graph.start(
@@ -618,8 +646,8 @@ class AgentOrchestrator:
         if notify:
             await self._deliver_completion(run, status, summary, error)
 
-    @staticmethod
     def _map_run_result_to_task(
+        self,
         result: AgentRunResult,
     ) -> tuple[AgentRunStatus, str, str]:
         """Map the loop's trusted terminal state to a task-ledger status.
@@ -634,20 +662,24 @@ class AgentOrchestrator:
         """
         summary = result.final_response.strip()
         terminal = (result.terminal_state or "").strip()
-        if terminal == "completed":
-            if not summary:
-                return (
-                    AgentRunStatus.FAILED,
-                    "",
-                    "Subagent completed without a final response.",
-                )
-            return AgentRunStatus.SUCCEEDED, summary, ""
-        if terminal == "cancelled":
+        if self._background is not None:
+            status = AgentRunStatus(self._background.status(terminal, bool(summary)))
+        elif terminal == "completed" and summary:
+            status = AgentRunStatus.SUCCEEDED
+        elif terminal == "cancelled":
+            status = AgentRunStatus.CANCELLED
+        else:
+            status = AgentRunStatus.FAILED
+        if status is AgentRunStatus.SUCCEEDED:
+            return status, summary, ""
+        if status is AgentRunStatus.CANCELLED:
             return (
-                AgentRunStatus.CANCELLED,
+                status,
                 summary,
                 result.error or "Subagent run was cancelled.",
             )
+        if terminal == "completed":
+            return status, "", "Subagent completed without a final response."
         if terminal == "incomplete":
             reason = result.terminal_reason or "incomplete"
             return (

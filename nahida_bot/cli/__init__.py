@@ -207,6 +207,7 @@ def doctor(
     """Run diagnostic checks against the current environment and config."""
     import shutil
 
+    from nahida_bot.agent.control import AGENT_API_VERSION, require_agent_native
     from nahida_bot.core.config_validation import validate_settings
     from nahida_bot.core.preflight import check_readiness
 
@@ -317,6 +318,17 @@ def doctor(
         )
     )
 
+    native_agent = (
+        settings is not None and settings.agent_runtime.loop_backend == "rust"
+    )
+    if runtime == "python" and native_agent:
+        try:
+            require_agent_native()
+        except (RuntimeError, OSError) as exc:
+            rows.append(("M6 agent loop", "fail", str(exc)))
+        else:
+            rows.append(("M6 agent loop", "pass", f"wheel API v{AGENT_API_VERSION}"))
+
     native_plugins = (
         settings is not None and settings.agent_runtime.plugin_backend == "rust"
     )
@@ -362,6 +374,19 @@ def doctor(
         rows.append(("nahida-runtime (M3)", unavailable, detail))
     else:
         ok, detail, report = probe_runtime_binary(runtime_bin)
+        if runtime == "rust" and native_agent:
+            agent_ready = (
+                ok and report and report.get("agent_api_version") == AGENT_API_VERSION
+            )
+            rows.append(
+                (
+                    "M6 agent loop",
+                    "pass" if agent_ready else "fail",
+                    f"built-in API v{AGENT_API_VERSION}"
+                    if agent_ready
+                    else "rebuild M6 host",
+                )
+            )
         if runtime == "rust" and native_plugins:
             catalog_ready = ok and report and report.get("plugin_api_version") == 1
             rows.append(

@@ -21,6 +21,7 @@ import structlog
 
 from nahida_bot.core.performance.events import observe
 from nahida_bot.core.task_runtime.attention import GroupAttention
+from nahida_bot.core.task_runtime.stop import StopSignal, combine_stops
 
 logger = structlog.get_logger(__name__)
 
@@ -116,8 +117,10 @@ class WorkItem:
             and self.phase not in (Phase.DELIVERING, Phase.FINISHED)
         )
 
-    async def acquire(self) -> bool:
-        return await self._lease.enter_async_context(self.lane.decision(self))
+    async def acquire(self, stop: StopSignal | None = None) -> bool:
+        return await self._lease.enter_async_context(
+            self.lane.decision(self, stop=stop)
+        )
 
     async def release(self) -> None:
         await self._lease.aclose()
@@ -202,8 +205,14 @@ class SessionLane:
             ticket.ready.set_result(None)
 
     @asynccontextmanager
-    async def decision(self, item: WorkItem) -> AsyncIterator[bool]:
+    async def decision(
+        self, item: WorkItem, *, stop: StopSignal | None = None
+    ) -> AsyncIterator[bool]:
         """Remove cancelled waiters, including a cancellation racing with grant."""
+        signal = combine_stops(stop, item.stop)
+        if signal.is_set():
+            yield False
+            return
         item.phase = Phase.READY
         ticket = _Ticket(item, asyncio.get_running_loop().create_future())
         if item.proactive:
@@ -218,11 +227,11 @@ class SessionLane:
         try:
             self._dispatch()
             if not ticket.ready.done():
-                stopped = asyncio.create_task(item.stop.wait())
+                stopped = asyncio.create_task(signal.wait())
                 await asyncio.wait(
                     (ticket.ready, stopped), return_when=asyncio.FIRST_COMPLETED
                 )
-            if item.stop.is_set():
+            if signal.is_set():
                 yield False
                 return
             assert self._holder is ticket

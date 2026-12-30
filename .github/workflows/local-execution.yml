@@ -72,12 +72,13 @@ jobs:
         env:
           NAHIDA_RUNTIME_PATH: ${{ github.workspace }}/runtime/nahida-runtime/target/release/nahida-runtime${{ runner.os == 'Windows' && '.exe' || '' }}
         run: uv run --no-sync pytest tests/test_m3_runtime.py tests/test_m3_launcher.py -o addopts= -q --tb=short
-      - name: Install matching native wheel for M4 and M5 acceptance
+      - name: Install matching native wheel for M4 through M6 acceptance
         run: uv run --no-sync python scripts/build_exec_runtime.py --install
-      - name: Verify M4 grants, M5 plugin generations and dual-host recovery
+      - name: Verify M4 grants, M5 plugin generations, M6 agent loops and dual-host recovery
         env:
           NAHIDA_REQUIRE_M4: '1'
           NAHIDA_REQUIRE_M5: '1'
+          NAHIDA_REQUIRE_M6: '1'
           NAHIDA_RUNTIME_PATH: ${{ github.workspace }}/runtime/nahida-runtime/target/release/nahida-runtime${{ runner.os == 'Windows' && '.exe' || '' }}
           NAHIDA_SUPERVISOR_PATH: ${{ github.workspace }}/runtime/target/release/nahida-exec-supervisor${{ runner.os == 'Windows' && '.exe' || '' }}
         run: >-
@@ -90,3 +91,5 @@ jobs:
           tests/test_m5_dispatch.py tests/test_m5_retirement.py tests/test_m5_memory_guards.py
           tests/test_m5_history_scope.py tests/test_m4_recovery_boundaries.py
           tests/test_m5_plugin_lifecycle.py
+          tests/test_m6_loop.py tests/test_m6_invariants.py tests/test_m6_runtime.py
+          tests/test_performance_events.py tests/test_agent_run_store.py tests/test_parallel_tools.py

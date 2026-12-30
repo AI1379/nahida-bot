@@ -1,6 +1,7 @@
 """Offline checks for numeric observations at the real run boundaries."""
 
 import asyncio
+from contextvars import ContextVar
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -39,6 +40,179 @@ def events():
     rows = []
     with capture(lambda *row: rows.append(row)):
         yield rows
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+async def test_plugin_consumers_inherit_only_application_sink(tmp_path, backend):
+    from nahida_bot.core.tasks import TaskManager
+    from nahida_bot.plugins.manager import PluginManager
+    from tests.test_m5_catalog import make_plugin, require_m5
+    from tests.test_plugin_manager import _make_event_bus
+
+    if backend == "rust":
+        require_m5()
+    make_plugin(tmp_path, "consumer", "class Example(Plugin): pass")
+    bus = _make_event_bus()
+    manager = TaskManager()
+    host = PluginManager(bus, task_manager=manager, plugin_backend=backend)
+    private = ContextVar("trigger", default=None)
+    rows = []
+    observed = asyncio.Event()
+
+    async def run():
+        assert private.get() is None
+        observe("first_reply_ms", 1)
+        if len(rows) == 3:
+            observed.set()
+
+    token = private.set("private")
+    try:
+        await host.discover([tmp_path / "consumer"])
+        await host.enable("consumer")
+        api = host.get_record("consumer").instance.api
+        with capture(lambda *row: rows.append(row)), trace_scope("previous"):
+            task = api.create_background_task(run())
+            api.spawn_task("once", run())
+            api.spawn_interval_task("repeat", run, interval_seconds=60)
+        await task
+        await asyncio.wait_for(observed.wait(), timeout=2)
+        assert rows == [("first_reply_ms", 1, False, None)] * 3
+    finally:
+        private.reset(token)
+        await host.shutdown_all()
+        await manager.shutdown(timeout=1)
+        await bus.shutdown(timeout=1)
+
+
+async def test_deferred_consumer_started_during_enable_inherits_sink_only(tmp_path):
+    from nahida_bot.core.tasks import TaskManager
+    from nahida_bot.plugins.manager import PluginManager
+    from tests.test_m5_catalog import make_plugin, require_m5
+    from tests.test_plugin_manager import _make_event_bus
+
+    require_m5()
+    make_plugin(
+        tmp_path,
+        "consumer",
+        """
+    from nahida_bot.core.performance.events import observe
+    from nahida_bot.core.task_runtime import remaining_seconds
+    class Example(Plugin):
+        async def on_enable(self):
+            self.done = asyncio.Event()
+            self.api.spawn_task("reader", self.read())
+            await asyncio.sleep(0)
+            assert not self.done.is_set()
+        async def read(self):
+            self.budget = remaining_seconds()
+            observe("provider_ms", 2)
+            self.done.set()
+    """,
+    )
+    from nahida_bot.core.task_runtime import deadline_scope
+
+    bus = _make_event_bus()
+    manager = TaskManager()
+    host = PluginManager(bus, task_manager=manager, plugin_backend="rust")
+    rows = []
+    try:
+        await host.discover([tmp_path / "consumer"])
+        with (
+            capture(lambda *row: rows.append(row)),
+            trace_scope("old"),
+            deadline_scope(1),
+        ):
+            await host.enable("consumer")
+        instance = host.get_record("consumer").instance
+        await asyncio.wait_for(instance.done.wait(), timeout=2)
+        assert instance.budget is None
+        assert rows == [("provider_ms", 2, False, None)]
+    finally:
+        await host.shutdown_all()
+        await manager.shutdown(timeout=1)
+        await bus.shutdown(timeout=1)
+
+
+async def test_background_maintenance_keeps_only_its_own_application_sink():
+    from nahida_bot.core.task_runtime import deadline_scope, remaining_seconds
+    from nahida_bot.core.task_runtime.postprocess import PostprocessQueue
+    from nahida_bot.plugins.desktop_surfaces import DesktopSurfaceRegistry
+    from tests.test_desktop_surface_registry import _entry
+
+    queue = PostprocessQueue()
+    registry = DesktopSurfaceRegistry()
+    rows, inherited = [], []
+    private = ContextVar("sensitive", default=None)
+    done = asyncio.Event()
+
+    def record(duration):
+        inherited.append((private.get(), remaining_seconds()))
+        observe("db_write_ms", duration)
+
+    async def changed():
+        record(2)
+        done.set()
+
+    def schedule():
+        record(1)
+        return changed()
+
+    async def postprocess():
+        record(3)
+
+    registry.set_change_callback(schedule)
+    token = private.set("request")
+    try:
+        with (
+            capture(lambda *row: rows.append(row)),
+            trace_scope("old"),
+            deadline_scope(1),
+        ):
+            registry.register(_entry("owner", "card", priority=0, handler=AsyncMock()))
+            await queue.submit(postprocess, size_bytes=1, label="test")
+            await asyncio.wait_for(done.wait(), 2)
+            await queue.join()
+            observe("db_write_ms", 4)
+        assert inherited == [(None, None)] * 3
+        assert sorted(rows) == [
+            ("db_write_ms", 1, False, None),
+            ("db_write_ms", 2, False, None),
+            ("db_write_ms", 3, False, None),
+            ("db_write_ms", 4, False, "old"),
+        ]
+    finally:
+        private.reset(token)
+        await queue.close()
+
+
+@pytest.mark.parametrize("failure", [None, ProviderAuthError, asyncio.CancelledError])
+async def test_memory_dream_times_one_model_call_without_borrowing_an_agent_trace(
+    events, failure
+):
+    from nahida_bot.agent.memory.consolidation import LlmMemoryDreamer
+
+    chat = AsyncMock(return_value=ProviderResponse('{"add":[],"archive":[]}'))
+    if failure:
+        chat.side_effect = failure()
+    dreamer = LlmMemoryDreamer(SimpleNamespace(chat=chat))
+    with trace_scope("previous-turn"):
+        request = dreamer.dream(
+            session_id="private",
+            user_message="secret",
+            assistant_message="text",
+            existing_items=[],
+        )
+        if failure:
+            with pytest.raises(failure):
+                await request
+        else:
+            await request
+        observe("http_ms", 1)
+    chat.assert_awaited_once()
+    provider, restored = events
+    assert provider[0] == "provider_ms" and provider[1] >= 0
+    assert provider[2:] == (bool(failure), None)
+    assert restored == ("http_ms", 1, False, "previous-turn")
 
 
 def test_terminal_is_frozen_once_even_after_eviction(events, monkeypatch):

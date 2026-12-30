@@ -17,9 +17,8 @@ from nahida_bot.core.task_runtime.effects import Effect, digest
 from nahida_bot.core.tool_scope import current_tool_scope
 
 if TYPE_CHECKING:
-    from asyncio import Event
-
     from nahida_bot.agent.providers import ToolCall
+    from nahida_bot.core.task_runtime.stop import StopSignal
     from nahida_bot.core.task_runtime.slices import WorkItem
     from nahida_bot.plugins.registry import ToolEntry, ToolRegistry
     from nahida_bot.identity.authorization import AuthorizationGate
@@ -141,7 +140,7 @@ class _Dispatch:
     revision: int
     actor: str
     chat: str
-    stop: Event | None
+    stop: StopSignal | None
     gated: bool
     gate: Callable[[], AuthorizationGate | None] | None
 
@@ -202,7 +201,7 @@ def dispatch_context(
     revision: int,
     actor: str,
     chat: str,
-    stop: Event | None,
+    stop: StopSignal | None,
     calls: Sequence[ToolCall],
     gated: bool = False,
     gate: Callable[[], AuthorizationGate | None] | None = None,

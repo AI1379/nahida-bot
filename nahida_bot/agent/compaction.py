@@ -18,6 +18,7 @@ from nahida_bot.core.performance.events import timed
 from nahida_bot.core.task_runtime.deadlines import remaining_seconds
 
 if TYPE_CHECKING:
+    from nahida_bot.core.task_runtime.stop import StopSignal
     from nahida_bot.core.task_runtime.slices import WorkItem
     from nahida_bot.agent.providers.base import ChatProvider, ProviderResponse
 
@@ -139,7 +140,7 @@ class ModelCompactor:
         provider: ChatProvider,
         model: str | None = None,
         previous_summary: str = "",
-        stop_event: asyncio.Event | None = None,
+        stop_event: StopSignal | None = None,
         work: WorkItem | None = None,
     ) -> str | None:
         """Return a validated summary, or None so the caller can clip as before."""

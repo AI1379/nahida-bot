@@ -103,20 +103,20 @@ class SQLiteAgentRunStore(AgentRunStore):
     async def record_receipt(self, receipt: ExecutionReceipt) -> None:
         evidence_json = json.dumps(receipt.evidence, ensure_ascii=False, sort_keys=True)
         async with self._engine.write_lock:
-            await self._engine.execute(
+            cursor = await self._engine.execute(
                 "INSERT INTO agent_execution_receipts "
                 "(receipt_id, run_id, call_id, tool_name, status, "
                 "verification_status, input_fingerprint, evidence_json, "
                 "started_at, finished_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(run_id, call_id) DO UPDATE SET "
-                "tool_name = excluded.tool_name, "
                 "status = excluded.status, "
                 "verification_status = excluded.verification_status, "
-                "input_fingerprint = excluded.input_fingerprint, "
                 "evidence_json = excluded.evidence_json, "
-                "started_at = excluded.started_at, "
-                "finished_at = excluded.finished_at",
+                "finished_at = excluded.finished_at "
+                "WHERE agent_execution_receipts.tool_name = excluded.tool_name "
+                "AND agent_execution_receipts.input_fingerprint = excluded.input_fingerprint "
+                "AND agent_execution_receipts.started_at = excluded.started_at",
                 (
                     receipt.receipt_id,
                     receipt.run_id,
@@ -131,6 +131,10 @@ class SQLiteAgentRunStore(AgentRunStore):
                 ),
             )
             await self._engine.db.commit()
+            if cursor.rowcount == 0:
+                raise ValueError(
+                    "Execution receipt conflicts with an earlier invocation"
+                )
 
     async def finalize_run(
         self,

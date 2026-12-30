@@ -33,6 +33,7 @@ from nahida_bot.agent.memory.scope import (
     SCOPE_TYPE_CHAT,
     SCOPE_TYPE_GLOBAL,
 )
+from nahida_bot.core.performance.events import timed, trace_scope
 
 logger = structlog.get_logger(__name__)
 
@@ -250,22 +251,24 @@ class LlmMemoryDreamer:
             assistant_message=assistant_message,
             existing_items=existing_items[: self._max_existing],
         )
-        response = await self._provider.chat(
-            messages=[
-                ContextMessage(
-                    role="system",
-                    source="memory_dreaming_system",
-                    content=build_dream_system_prompt(self._app_name),
-                ),
-                ContextMessage(
-                    role="user",
-                    source="memory_dreaming_input",
-                    content=prompt,
-                ),
-            ],
-            tools=[],
-            model=self._model,
-        )
+        messages = [
+            ContextMessage(
+                role="system",
+                source="memory_dreaming_system",
+                content=build_dream_system_prompt(self._app_name),
+            ),
+            ContextMessage(
+                role="user",
+                source="memory_dreaming_input",
+                content=prompt,
+            ),
+        ]
+        # Dreaming contributes to provider timing, never to a foreground
+        # turn's provider subtraction or single/multi-step classification.
+        with trace_scope(None), timed("provider_ms"):
+            response = await self._provider.chat(
+                messages=messages, tools=[], model=self._model
+            )
         finish_reason = getattr(response, "finish_reason", None)
         if (
             finish_reason in {"length", "max_tokens", "content_filter"}

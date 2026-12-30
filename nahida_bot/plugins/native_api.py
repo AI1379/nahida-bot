@@ -7,7 +7,6 @@ facade, never the registries, engine, event bus or unrestricted service graph.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import inspect
 from collections import deque
 from collections.abc import Callable, Coroutine, Sequence
@@ -24,6 +23,7 @@ from nahida_bot_sdk.events import (
 )
 
 from nahida_bot.core.context import current_session
+from nahida_bot.core.performance.events import background_context
 from nahida_bot.plugins.api_bridge import RealBotAPI
 from nahida_bot.plugins.catalog_routes import CatalogRoutes
 from nahida_bot.plugins.manifest import PluginManifest
@@ -236,7 +236,7 @@ class NativeBotAPI:
             start, _ = self._waiting.pop(name)
             start()
         while self._deferred:
-            contextvars.Context().run(self._deferred.popleft())
+            background_context().run(self._deferred.popleft())
         self._ready.set()
 
     def _retire(self) -> None:
@@ -254,7 +254,7 @@ class NativeBotAPI:
         if self._calls.preparing:
             self._deferred.append(factory)
         else:
-            contextvars.Context().run(factory)
+            background_context().run(factory)
 
     def create_background_task(
         self, coro: Coroutine[Any, Any, Any], *, name: str | None = None
@@ -273,7 +273,7 @@ class NativeBotAPI:
         coro: Coroutine[Any, Any, Any] | None,
     ) -> None:
         def isolated() -> None:
-            contextvars.Context().run(start)
+            background_context().run(start)
 
         if self._calls.preparing:
             if name in self._waiting:

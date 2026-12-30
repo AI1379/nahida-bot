@@ -112,17 +112,14 @@ async def test_unsafe_tool_is_a_barrier_between_parallel_read_segments():
 
 
 @pytest.mark.parametrize(
-    "safe,duplicate,limit,expected",
+    "safe,limit,expected",
     [
-        (True, False, 2, 2),
-        (False, False, 4, 1),
-        (True, True, 4, 1),
-        (True, False, 1, 1),
+        (True, 2, 2),
+        (False, 4, 1),
+        (True, 1, 1),
     ],
 )
-async def test_fanout_is_bounded_and_unknown_or_duplicate_calls_are_serial(
-    safe, duplicate, limit, expected
-):
+async def test_fanout_is_bounded_and_unsafe_calls_are_serial(safe, limit, expected):
     active = peak = calls = 0
 
     async def read():
@@ -138,13 +135,30 @@ async def test_fanout_is_bounded_and_unknown_or_duplicate_calls_are_serial(
     results = await loop._execute_tools(
         response=ProviderResponse(
             content=None,
-            tool_calls=[
-                ToolCall("same" if duplicate else str(i), "read", {}) for i in range(8)
-            ],
+            tool_calls=[ToolCall(str(i), "read", {}) for i in range(8)],
         ),
         tools=definitions,
     )
     assert peak == expected and calls == len(results) == 8
+
+
+async def test_duplicate_calls_rejected_before_any_parallel_or_serial_dispatch():
+    executed = []
+
+    async def read():
+        executed.append("read")
+        return "ok"
+
+    loop, definitions = setup_tools([entry("read", read)])
+    with pytest.raises(ValueError, match="duplicate_tool_call_id"):
+        await loop._execute_tools(
+            response=ProviderResponse(
+                content=None,
+                tool_calls=[ToolCall(key, "read") for key in ("a", "same", "same")],
+            ),
+            tools=definitions,
+        )
+    assert executed == []
 
 
 async def test_stop_cleans_active_calls_and_marks_unstarted_siblings_cancelled():

@@ -64,7 +64,16 @@ class Probe(Plugin):
 
 
 @contextmanager
-def boot(tmp_path, binary, *, embedded, backend, token, plugin_backend=None):
+def boot(
+    tmp_path,
+    binary,
+    *,
+    embedded,
+    backend,
+    token,
+    plugin_backend=None,
+    loop_backend=None,
+):
     port = _free_port()
     cfg, empty = _write_minimal_config(tmp_path, port, runner_backend="python")
     data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
@@ -74,6 +83,10 @@ def boot(tmp_path, binary, *, embedded, backend, token, plugin_backend=None):
         processes={"enabled": False},
         scheduler={"memory_dreaming_enabled": False},
     )
+    if loop_backend is not None:
+        data["agent_runtime"].update(
+            loop_backend=loop_backend, canonical_ledger_enabled=True
+        )
     if plugin_backend is not None:
         data["agent_runtime"]["plugin_backend"] = plugin_backend
         data["plugin_paths"].append(str(REPO_ROOT / "plugins" / "echo"))

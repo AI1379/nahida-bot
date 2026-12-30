@@ -23,6 +23,9 @@ async def get_coordination(
     store = app.coordination_store
     return {
         **app.session_runner.run_tracker.coordination_status,
+        "loop_backend": app.agent_loop.loop_backend
+        if app.agent_loop is not None
+        else "disabled",
         "durable_effects": store is not None,
         **(await store.pending_counts() if store else {"dispatching": 0, "unknown": 0}),
     }

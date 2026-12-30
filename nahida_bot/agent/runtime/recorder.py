@@ -186,14 +186,16 @@ class RunRecorder:
             },
         )
         if protocol_anomaly:
-            await self._append(
-                "provider_anomaly",
-                {
-                    "step": step,
-                    "anomaly": protocol_anomaly,
-                    "finish_reason": finish_reason or "",
-                },
-            )
+            await self.provider_anomaly(step, protocol_anomaly, finish_reason)
+
+    async def provider_anomaly(
+        self, step: int, anomaly: str, finish_reason: str
+    ) -> None:
+        """Record a rejected response without persisting its draft or arguments."""
+        await self._append(
+            "provider_anomaly",
+            {"step": step, "anomaly": anomaly, "finish_reason": finish_reason or ""},
+        )
 
     async def begin_tool_call(self, tool_call: ToolCall) -> None:
         self._tool_started_at[tool_call.call_id] = utc_now_iso()

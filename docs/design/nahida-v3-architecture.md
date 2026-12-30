@@ -2,7 +2,7 @@
 
 > 设计草案 · 2026-12-20 修订 · 实施分支 `v3` 从 [v2 的 f978b4b](https://github.com/AI1379/nahida-bot/commit/f978b4b5e78dd49fb99ef1f7193dca436d1a1437) 分出，保留原草案基线 `aae9db4` 及历史复现链接。
 >
-> 2026-12-28 实施进度。M1 监督器、M2a 执行池、M3 进程宿主、[M4 会话协调](../guide/session-coordination.md)和 [M5 可信插件目录](../guide/plugin-catalog.md)可分别选择。Rust 目录与 SDK 的进程内路径已接入，Agent 循环、Python 回调和 SQLite 事务仍由 Python 执行。下文的独立插件宿主协议是后续可选设计，当前明确要求独立隔离的插件会在导入前被拒绝。
+> 2026-12-30 实施进度。M1 监督器、M2a 执行池、M3 进程宿主、[M4 会话协调](../guide/session-coordination.md)、[M5 可信插件目录](../guide/plugin-catalog.md)和 [M6 Agent 循环](../guide/agent-loop.md)可分别选择。M6 的 Rust 状态机在本地接管单步决策、批次、预算、终态、Cron 认领选择与后台子任务准入。Python 保留异步执行、策略、插件和 SQLite 事务。下文的独立插件宿主协议是后续可选设计，当前明确要求独立隔离的插件会在导入前被拒绝。
 
 ## 1. 决策摘要
 

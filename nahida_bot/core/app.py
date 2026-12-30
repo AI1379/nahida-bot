@@ -187,6 +187,10 @@ class Application:
 
         try:
             # Resolve the complete binding before enabling any plugin or process.
+            if self.settings.agent_runtime.loop_backend == "rust":
+                from nahida_bot.agent.control import require_agent_native
+
+                require_agent_native()
             if self.settings.agent_runtime.plugin_backend == "rust":
                 from nahida_bot.plugins.catalog import require_plugin_native
 
@@ -645,6 +649,7 @@ class Application:
             # Create a single AgentLoop with the default provider as fallback
             default_slot = self._provider_manager.default or slots[0]
             self.agent_loop = AgentLoop(
+                loop_backend=self.settings.agent_runtime.loop_backend,
                 provider=default_slot.provider,
                 context_builder=default_slot.context_builder,
                 metrics=self._metrics,
@@ -970,6 +975,7 @@ class Application:
             self._db_engine, coordinated=self._coordinator_native is not None
         )
         self.orchestration_service = AgentOrchestrator(
+            loop_backend=self.settings.agent_runtime.loop_backend,
             executor=LocalAgentRunExecutor(self.session_runner),
             task_graph=self._coordinator_native.TaskGraph()
             if self._coordinator_native
@@ -1034,7 +1040,9 @@ class Application:
                     )
                 )
 
-        repo = CronRepository(self._db_engine)
+        repo = CronRepository(
+            self._db_engine, loop_backend=self.settings.agent_runtime.loop_backend
+        )
         from nahida_bot.scheduler.models import SchedulerConfig
 
         scheduler_cfg = self.settings.scheduler

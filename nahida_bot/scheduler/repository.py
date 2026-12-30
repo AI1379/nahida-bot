@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import aiosqlite
 import structlog
 
+from nahida_bot.agent.control import resolve_agent_native
 from nahida_bot.scheduler.models import CronJob
 
 if TYPE_CHECKING:
@@ -71,8 +72,14 @@ def _row_to_job(r: aiosqlite.Row) -> CronJob:
 class CronRepository:
     """SQLite data access for scheduled cron jobs."""
 
-    def __init__(self, engine: DatabaseEngine) -> None:
+    def __init__(
+        self,
+        engine: DatabaseEngine,
+        *,
+        loop_backend: Literal["python", "rust"] = "python",
+    ) -> None:
         self._engine = engine
+        self._native = resolve_agent_native(loop_backend)
 
     async def insert_job(self, job: CronJob) -> None:
         async with self._engine.write_transaction():
@@ -138,6 +145,13 @@ class CronRepository:
             return []
 
         claimed: list[CronJob] = []
+        # The same short transaction covers candidate selection and the CAS.
+        # Rust sees only occurrence keys, never job prompts or database handles.
+        plan = None
+        if self._native is not None:
+            plan = self._native.ClaimPlan(now_iso, limit, list(exclude_job_ids))
+            limit = plan.scan_limit
+            exclude_job_ids = ()
         exclusion = (
             f"AND job_id NOT IN ({','.join('?' for _ in exclude_job_ids)})"
             if exclude_job_ids
@@ -156,6 +170,11 @@ class CronRepository:
                 """,
                 (now_iso, *exclude_job_ids, limit),
             )
+            if plan is not None:
+                indices = plan.select(
+                    [(row["job_id"], row["next_fire_at"]) for row in rows]
+                )
+                rows = [rows[i] for i in indices]
             for row in rows:
                 cursor = await self._engine.execute(
                     """

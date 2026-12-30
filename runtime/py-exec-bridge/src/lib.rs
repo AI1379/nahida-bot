@@ -3,6 +3,7 @@
 //! Used by both the M2a disk extension (`runtime/python`) and the M3 embedded
 //! host (`runtime/nahida-runtime`) so both expose the exact same contract.
 
+mod agent;
 mod graph;
 mod permits;
 mod plugins;
@@ -122,6 +123,7 @@ pub fn register_exec_native_module(module: &Bound<'_, PyModule>, embedded: bool)
     graph::register(module)?;
     permits::register(module)?;
     plugins::register(module)?;
+    agent::register(module)?;
     module.add_function(wrap_pyfunction!(runtime_metrics, module)?)?;
     module.add_class::<ExecRunner>()?;
     Ok(())

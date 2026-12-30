@@ -191,6 +191,36 @@ async def test_record_receipt_upsert(store: SQLiteAgentRunStore) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [{"input_fingerprint": "new"}, {"tool_name": "write"}, {"started_at": "t2"}],
+)
+async def test_receipt_upsert_cannot_replace_another_invocation(store, change):
+    from dataclasses import replace
+    from nahida_bot.agent.runtime.models import ExecutionReceipt
+
+    await store.create_run(_ctx(), started_at="t0")
+    receipt = ExecutionReceipt(
+        receipt_id="r1",
+        run_id="run_1",
+        call_id="c1",
+        tool_name="read",
+        status="ok",
+        input_fingerprint="first",
+        evidence={"output_hash": "original"},
+        started_at="t0",
+        finished_at="t1",
+    )
+    await store.record_receipt(receipt)
+    before = await store.list_receipts("run_1")
+    with pytest.raises(ValueError, match="receipt"):
+        await store.record_receipt(
+            replace(receipt, receipt_id="r2", status="error", **change)
+        )
+    assert await store.list_receipts("run_1") == before
+
+
+@pytest.mark.asyncio
 async def test_duplicate_sequence_rejected(store: SQLiteAgentRunStore) -> None:
     await store.create_run(_ctx(), started_at="t0")
     await store.append_event(

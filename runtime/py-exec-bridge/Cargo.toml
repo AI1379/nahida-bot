@@ -11,6 +11,7 @@ test = false
 doctest = false
 
 [dependencies]
+nahida-agent-core = { path = "../agent-core" }
 nahida-exec-runner = { path = "../exec-runner" }
 nahida-plugin-core = { path = "../plugin-core" }
 nahida-session-core = { path = "../session-core" }

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import inspect
 from collections.abc import Awaitable, Callable, MutableMapping
-from nahida_bot.plugins.catalog import NativeCatalog
 from dataclasses import dataclass
 
 import structlog
 
+from nahida_bot.core.performance.events import background_context
+from nahida_bot.plugins.catalog import NativeCatalog
 from nahida_bot_sdk.desktop import (
     DesktopSurfaceContext,
     DesktopSurfaceKind,
@@ -162,7 +162,7 @@ class DesktopSurfaceRegistry:
             return
         # A queued refresh belongs to the Desktop session, never to the
         # authorization, attachments or tool deadline of the triggering user.
-        context = contextvars.Context()
+        context = background_context()
         try:
             result = context.run(callback)
         except Exception:  # noqa: BLE001 - sync must not break plugin lifecycle

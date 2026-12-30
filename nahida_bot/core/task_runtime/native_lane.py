@@ -16,6 +16,7 @@ from nahida_bot.core.performance.events import observe
 from nahida_bot.core.task_runtime.deadlines import remaining_seconds
 from nahida_bot.core.task_runtime.effects import digest
 from nahida_bot.core.task_runtime.slices import Phase, SessionLane, WorkItem
+from nahida_bot.core.task_runtime.stop import StopSignal, combine_stops
 from nahida_bot.db.repositories.coordination import (
     CoordinationConflict,
     CoordinationStore,
@@ -169,11 +170,14 @@ class NativeSessionLane(SessionLane):
             raise RuntimeError("Duplicate decision request")
 
     @asynccontextmanager
-    async def decision(self, item: WorkItem) -> AsyncIterator[bool]:
+    async def decision(
+        self, item: WorkItem, *, stop: StopSignal | None = None
+    ) -> AsyncIterator[bool]:
         self._check()
         driver = self._drivers[item]
+        signal = combine_stops(stop, item.stop)
         remaining = remaining_seconds()
-        if item.stop.is_set() or item.invalidated or remaining == 0:
+        if signal.is_set() or item.invalidated or remaining == 0:
             item.stop.set()
             yield False
             return
@@ -190,7 +194,7 @@ class NativeSessionLane(SessionLane):
         try:
             self._pump()
             if not wake.done():
-                stopped = asyncio.create_task(item.stop.wait())
+                stopped = asyncio.create_task(signal.wait())
                 await asyncio.wait(
                     (wake, stopped),
                     timeout=remaining,
@@ -199,7 +203,7 @@ class NativeSessionLane(SessionLane):
             if (
                 not wake.done()
                 or not wake.result()
-                or item.stop.is_set()
+                or signal.is_set()
                 or item.invalidated
             ):
                 item.stop.set()
@@ -213,7 +217,7 @@ class NativeSessionLane(SessionLane):
             )
             if driver.whole:
                 await self._record(item, "turn", digest(driver.task_id, "turn"))
-            yield not item.stop.is_set()
+            yield not signal.is_set()
         finally:
             self._wakes.pop(number, None)
             if stopped is not None:
