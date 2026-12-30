@@ -250,6 +250,7 @@ function deepClone(policy: RemoteControlPolicy): RemoteControlPolicy {
           >
             <input
               :value="actor"
+              :aria-label="`允许的账号 ${index + 1}`"
               placeholder="milky:user:12345"
               spellcheck="false"
               :disabled="controlsDisabled"

@@ -40,6 +40,15 @@ const kindLabels: Record<(typeof motionDatasetKinds)[number], string> = {
   invalid: "无效记录",
 };
 
+const criterionLabels: Record<string, string> = {
+  "valid-records": "有效记录比例",
+  "decision-volume": "已关联动作决策",
+  "preference-volume": "用户偏好反馈",
+  "intent-coverage": "覆盖动作意图数",
+  "execution-linkage": "执行记录关联率",
+  "preference-linkage": "反馈记录关联率",
+};
+
 async function refreshCounts(): Promise<void> {
   const entries = await Promise.all(
     motionDatasetKinds.map(async (kind) => [
@@ -139,7 +148,7 @@ onMounted(() => void refreshCounts());
             :key="criterion.id"
             :class="{ 'is-passed': criterion.passed }"
           >
-            <span>{{ criterion.label }}</span>
+            <span>{{ criterionLabels[criterion.id] ?? criterion.label }}</span>
             <span>
               {{ criterionValue(criterion.current, criterion.unit) }} /
               {{ criterionValue(criterion.target, criterion.unit) }}

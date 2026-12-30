@@ -64,7 +64,7 @@ function countdownLabel(surface: PluginSurfaceContribution): string {
     class="plugin-surface-host"
     :data-target="target"
   >
-    <p v-if="actionError" role="alert">{{ actionError }}</p>
+    <p v-if="actionError" class="plugin-surface-host__error" role="alert">{{ actionError }}</p>
     <article
       v-for="surface in visibleSurfaces"
       :key="`${surface.ownerPluginId}:${surface.id}`"

@@ -40,4 +40,6 @@ export type PetWindowCommand =
   /** The pet window finished its emerge/retreat slide animation. */
   | { type: "transition_done"; phase: "emerge" | "retreat" }
   /** The model was double-clicked while interactive; raise the main window. */
-  | { type: "open_main_window" };
+  | { type: "open_main_window" }
+  /** Toggle the built-in Pomodoro focus session from the system tray. */
+  | { type: "toggle_pomodoro" };

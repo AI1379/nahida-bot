@@ -426,8 +426,22 @@ onBeforeUnmount(() => {
       <div class="avatar__shadow"></div>
     </div>
 
-    <div v-if="loadState !== 'ready'" class="stage__error">
-      <strong>{{ loadState === "loading" ? "Loading Live2D" : "Live2D fallback" }}</strong>
+    <div
+      v-if="loadState !== 'ready'"
+      class="stage__error"
+      :role="loadState === 'fallback' ? 'alert' : 'status'"
+    >
+      <strong>
+        {{
+          props.devChrome
+            ? loadState === "loading"
+              ? "Loading Live2D"
+              : "Live2D fallback"
+            : loadState === "loading"
+              ? "正在加载 Live2D 模型"
+              : "Live2D 兜底模式"
+        }}
+      </strong>
       <span>{{ loadError || props.model.entry }}</span>
     </div>
 

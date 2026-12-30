@@ -1,9 +1,14 @@
 .side-rail {
   min-height: 0;
-  display: grid;
-  grid-template-rows: auto auto auto auto auto minmax(160px, 1fr);
+  display: flex;
+  flex-direction: column;
   gap: 12px;
   overflow-y: auto;
+  padding-right: 2px;
+}
+
+.side-rail > .panel {
+  flex: 0 0 auto;
 }
 
 .panel {
@@ -45,7 +50,7 @@
   padding: 12px 14px 0;
 }
 
-.controls__target label,
+.controls__label,
 .controls__form label {
   color: var(--text-muted);
   font-size: 12px;
@@ -333,7 +338,7 @@
   margin-top: 10px;
 }
 
-.motion-performance__channels label {
+.motion-performance__channel-row {
   display: grid;
   grid-template-columns: 88px minmax(140px, 1fr) 72px 72px;
   align-items: center;

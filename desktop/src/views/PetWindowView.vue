@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 import Live2DStage from "@/components/Live2DStage.vue";
 import MotionFeedbackPanel from "@/components/MotionFeedbackPanel.vue";
 import ReadingBubble from "@/components/ReadingBubble.vue";
 import PluginSurfaceHost from "@/components/PluginSurfaceHost.vue";
+import { turnStatusLabel } from "@/domain/conversation";
 import type { ProximityIntent } from "@/domain/petProximity";
 import type { MotionPlaybackSummary } from "@/domain/motionTelemetry";
 import { selectPluginSurfaces } from "@/domain/pluginSurface";
@@ -21,6 +22,7 @@ import { useDesktopStore } from "@/stores/desktop";
 
 const store = useDesktopStore();
 const replyText = ref("");
+const replyInput = ref<HTMLInputElement | null>(null);
 const latestTurn = computed(() => store.currentSessionTurns[0] ?? null);
 const windowController = new PetWindowController();
 const proximityWatcher = new PetProximityWatcher();
@@ -86,7 +88,7 @@ function handleStageDoubleClick(event: MouseEvent) {
   const target = event.target as HTMLElement | null;
   if (
     target?.closest(
-      ".pet-window__composer, .pet-window__motion-feedback, .pet-window__drawer, .pet-window__drawer-toggle",
+      ".pet-window__composer, .pet-window__motion-feedback, .pet-window__drawer, .pet-window__drawer-toggle, .pet-window__reading-toggle, .pet-window__plugin-surfaces",
     )
   ) {
     return;
@@ -120,6 +122,12 @@ watch(
     if (!isInteractive || surfaceCount === 0) drawerOpen.value = false;
   },
 );
+
+watch(interactive, async (isInteractive) => {
+  if (!isInteractive) return;
+  await nextTick();
+  replyInput.value?.focus();
+});
 
 onMounted(async () => {
   unlistenLipSyncEnergy = await listenForLipSyncEnergy((energy) => {
@@ -249,15 +257,15 @@ onBeforeUnmount(() => {
         class="pet-window__message-status"
         :data-status="latestTurn.status"
       >
-        {{ latestTurn.status === "failed" ? latestTurn.error : latestTurn.status }}
+        {{ latestTurn.status === "failed" ? (latestTurn.error || turnStatusLabel(latestTurn.status)) : turnStatusLabel(latestTurn.status) }}
       </span>
       <input
+        ref="replyInput"
         v-model="replyText"
         type="text"
         :disabled="!store.connected"
         placeholder="回复纳西妲"
         aria-label="回复纳西妲"
-        autofocus
       />
       <button
         type="submit"
@@ -275,7 +283,3 @@ onBeforeUnmount(() => {
     </form>
   </main>
 </template>
-
-<style scoped>
-.pet-window__reading-toggle { position: absolute; top: 12px; left: 12px; z-index: 25; border-radius: 10px; padding: 8px 12px; background: #f8fcf7; color: #233e30; border: 1px solid #b7cbb5; pointer-events: auto; }
-</style>

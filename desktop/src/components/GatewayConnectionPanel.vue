@@ -456,11 +456,10 @@ function resetToDefaults() {
       <p
         v-if="store.gatewayConnectionError"
         class="connection-panel__error"
+        role="alert"
       >
         {{ store.gatewayConnectionError }}
       </p>
-
-      <hr v-if="draft.mode === 'gateway'" class="connection-panel__divider" />
 
       <div v-if="draft.mode === 'gateway'" class="connection-panel__pairing">
         <header class="connection-panel__pairing-header">
@@ -530,12 +529,14 @@ function resetToDefaults() {
         <p
           v-if="store.gatewayPairing.status === 'success'"
           class="connection-panel__pairing-result"
+          role="status"
         >
           {{ pairingMessage || "设备配对成功。" }}
         </p>
         <p
           v-else-if="store.gatewayPairing.status === 'error'"
           class="connection-panel__pairing-result connection-panel__pairing-result--error"
+          role="alert"
         >
           {{ pairingMessage || "设备配对失败。" }}
         </p>
@@ -581,8 +582,6 @@ function resetToDefaults() {
           </div>
         </details>
       </div>
-
-      <hr v-if="draft.mode === 'gateway'" class="connection-panel__divider" />
 
       <div v-if="draft.mode === 'gateway'" class="connection-panel__token">
         <label class="connection-panel__field">

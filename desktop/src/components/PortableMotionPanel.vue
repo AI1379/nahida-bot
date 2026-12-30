@@ -133,8 +133,8 @@ watch(
         Waiting for the active Live2D model and its parameter ranges.
       </p>
       <p v-else-if="loading" class="portable-motion__note">Reading motion file…</p>
-      <p v-if="errorMessage" class="portable-motion__error">{{ errorMessage }}</p>
-      <p v-if="result && props.previewStatus" class="portable-motion__status">
+      <p v-if="errorMessage" class="portable-motion__error" role="alert">{{ errorMessage }}</p>
+      <p v-if="result && props.previewStatus" class="portable-motion__status" role="status">
         {{ props.previewStatus }}
       </p>
 

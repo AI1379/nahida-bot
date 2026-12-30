@@ -11,12 +11,14 @@
   --surface: #ffffff;
   --surface-muted: #edf2ec;
   --line: #d8dfd6;
+  --text: #17211c;
   --text-muted: #5c6a61;
   --green: #2f7d54;
   --teal: #247a7a;
   --amber: #b66a22;
   --rose: #a84854;
   --shadow: 0 18px 42px rgb(33 43 36 / 14%);
+  --font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
 }
 
 * {

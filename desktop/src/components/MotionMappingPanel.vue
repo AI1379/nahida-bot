@@ -162,6 +162,7 @@ function updateMapping(motion: DisplayMotion, event: Event) {
         <div class="motion-map__controls">
           <select
             :id="`motion-map-${motion}`"
+            :aria-label="`Motion target for ${motion}`"
             :value="currentValue(motion)"
             @change="updateMapping(motion, $event)"
           >

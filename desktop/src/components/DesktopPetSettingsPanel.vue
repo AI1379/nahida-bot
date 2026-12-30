@@ -38,8 +38,8 @@ function updateNumber(
       <span>位置、尺寸与性能</span>
     </header>
 
-    <NotificationQuietToggle />
     <div class="desktop-pet-settings__body">
+      <NotificationQuietToggle class="desktop-pet-settings__field--wide" />
       <label class="desktop-pet-settings__field desktop-pet-settings__field--wide">
         <span>Live2D 模型</span>
         <select :value="store.selectedModelId" @change="selectModel">

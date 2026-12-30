@@ -138,9 +138,11 @@ function formatParameterTags(parameter: {
       <button type="button" @click="emit('close')">Close</button>
     </header>
 
-    <div class="live2d-debug__toolbar">
+    <div class="live2d-debug__toolbar" role="tablist" aria-label="Live2D inspector tabs">
       <button
         type="button"
+        role="tab"
+        :aria-selected="activeTab === 'playback'"
         :class="{ 'is-active': activeTab === 'playback' }"
         @click="activeTab = 'playback'"
       >
@@ -148,6 +150,8 @@ function formatParameterTags(parameter: {
       </button>
       <button
         type="button"
+        role="tab"
+        :aria-selected="activeTab === 'parts'"
         :class="{ 'is-active': activeTab === 'parts' }"
         @click="activeTab = 'parts'"
       >
@@ -155,6 +159,8 @@ function formatParameterTags(parameter: {
       </button>
       <button
         type="button"
+        role="tab"
+        :aria-selected="activeTab === 'parameters'"
         :class="{ 'is-active': activeTab === 'parameters' }"
         @click="activeTab = 'parameters'"
       >
@@ -162,6 +168,8 @@ function formatParameterTags(parameter: {
       </button>
       <button
         type="button"
+        role="tab"
+        :aria-selected="activeTab === 'drawables'"
         :class="{ 'is-active': activeTab === 'drawables' }"
         @click="activeTab = 'drawables'"
       >
@@ -170,7 +178,12 @@ function formatParameterTags(parameter: {
     </div>
 
     <div class="live2d-debug__actions">
-      <input v-model="query" type="search" placeholder="Filter id or index" />
+      <input
+        v-model="query"
+        type="search"
+        placeholder="Filter id or index"
+        aria-label="Filter id or index"
+      />
       <button type="button" @click="emit('refresh')">Refresh</button>
       <button type="button" @click="emit('resetAll')">Reset</button>
     </div>
@@ -272,6 +285,7 @@ function formatParameterTags(parameter: {
               max="1"
               step="0.05"
               :value="part.opacity"
+              :aria-label="`Opacity for part ${part.id}`"
               @input="
                 emit('setPartOpacity', {
                   index: part.index,
@@ -322,6 +336,7 @@ function formatParameterTags(parameter: {
                   :max="parameter.maximum"
                   :step="(parameter.maximum - parameter.minimum) / 100 || 0.01"
                   :value="parameter.value"
+                  :aria-label="`Value for parameter ${parameter.id}`"
                   @input="
                     emit('setParameterValue', {
                       index: parameter.index,
@@ -370,6 +385,7 @@ function formatParameterTags(parameter: {
                   :max="parameter.maximum"
                   :step="(parameter.maximum - parameter.minimum) / 100 || 0.01"
                   :value="parameter.value"
+                  :aria-label="`Value for parameter ${parameter.id}`"
                   @input="
                     emit('setParameterValue', {
                       index: parameter.index,

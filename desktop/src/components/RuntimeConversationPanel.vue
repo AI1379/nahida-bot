@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 
-import type { TurnRecord, TurnStatus } from "@/stores/desktop";
+import { turnStatusLabel, type TurnRecord } from "@/domain/conversation";
 
 const props = defineProps<{
   sessionId: string;
@@ -14,16 +14,6 @@ defineEmits<{
 }>();
 
 const chronologicalTurns = computed(() => [...props.turns].reverse());
-
-const statusLabels: Record<TurnStatus, string> = {
-  submitting: "正在发送",
-  accepted: "已进入队列",
-  generating: "正在生成回复",
-  synthesizing: "正在准备语音",
-  playing: "正在播放",
-  completed: "已完成",
-  failed: "失败",
-};
 </script>
 
 <template>
@@ -69,12 +59,12 @@ const statusLabels: Record<TurnStatus, string> = {
           v-if="turn.assistantText"
           class="runtime-conversation__message is-assistant"
         >
-          <span>Nahida</span>
+          <span>纳西妲</span>
           <p>{{ turn.assistantText }}</p>
         </div>
         <div class="runtime-conversation__progress">
           <span class="runtime-conversation__status-dot" aria-hidden="true"></span>
-          <span>{{ statusLabels[turn.status] }}</span>
+          <span>{{ turnStatusLabel(turn.status) }}</span>
           <time>{{ new Date(turn.updatedAt).toLocaleTimeString() }}</time>
         </div>
         <p v-if="turn.error" class="runtime-conversation__error" role="alert">

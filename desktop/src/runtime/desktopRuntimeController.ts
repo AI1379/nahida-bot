@@ -19,6 +19,7 @@ import { petRuntimeNeedsEmerge } from "@/domain/petRuntimeMachine";
 import type { DesktopEvent } from "@/domain/runtime";
 import { isGatewayConnectionConfigured } from "@/domain/gatewayConnection";
 import { createBuiltinDesktopPlugins } from "@/plugins/builtin";
+import { POMODORO_PLUGIN_ID } from "@/plugins/builtin/pomodoro/manifest";
 import { DesktopPluginHost } from "@/plugins/desktopPluginHost";
 import type {
   AudioPlaybackAdapter,
@@ -595,6 +596,9 @@ export function useDesktopRuntimeController(
       case "open_main_window":
         void openMainWindow();
         break;
+      case "toggle_pomodoro":
+        desktopPlugins.invokeAction(POMODORO_PLUGIN_ID, "toggle");
+        break;
       case "transition_done":
         if (command.phase === "emerge") {
           store.completePetEmerge();
@@ -650,7 +654,7 @@ export function useDesktopRuntimeController(
     } else {
       store.setGatewayConnectionStatus("auth-required");
       store.setGatewayConnectionError(
-        "Gateway authentication is required. Pair this desktop or provide a valid node token.",
+        "需要 Gateway 认证：请先配对此桌面端或填写有效的节点令牌。",
       );
     }
   });
