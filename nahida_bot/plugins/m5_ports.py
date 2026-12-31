@@ -176,9 +176,20 @@ def _models(bridge: RealBotAPI, check: Check, active: Check) -> Any:
     ) -> Any:
         if task != allowed:
             raise PermissionError("Model task not granted")
-        selected = router.resolve_for_task(
-            task, explicit=explicit, default_spec=default_spec, fallback=fallback
+        from nahida_bot.agent.providers.router import (
+            ModelRouter,
+            resolve_task_candidates,
+            run_routed_chat,
         )
+
+        candidates = resolve_task_candidates(
+            router,
+            task,
+            explicit=explicit,
+            default_spec=default_spec,
+            fallback=fallback,  # type: ignore[arg-type]
+        )
+        selected = candidates[0] if candidates else None
         if selected is None:
             return None
         slot = selected.slot
@@ -189,6 +200,16 @@ def _models(bridge: RealBotAPI, check: Check, active: Check) -> Any:
         async def invoke(*args: Any, model: str, **kwargs: Any) -> Any:
             if operation is None or model != model_name:
                 raise PermissionError("Routed model changed")
+            if not knowledge and candidates and isinstance(router, ModelRouter):
+                response, _used = await run_routed_chat(
+                    router,
+                    candidates,
+                    lambda candidate: candidate.slot.provider.chat(
+                        *args, model=candidate.effective_model, **kwargs
+                    ),
+                    task=task,
+                )
+                return response
             return await operation(*args, model=model, **kwargs)
 
         provider = _Port(

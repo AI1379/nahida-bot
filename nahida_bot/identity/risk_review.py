@@ -85,32 +85,45 @@ class ModelRiskReviewer:
         if len(payload) > self._config.max_input_chars:
             # Never silently discard an unreviewed suffix of a script.
             raise RiskReviewUnavailable("Review input too large; split the task.")
-        routed = self._router.resolve(self._config.model)
-        if routed is None:
+        from nahida_bot.agent.providers.router import (
+            resolve_spec_candidates,
+            run_routed_chat,
+        )
+
+        candidates = resolve_spec_candidates(self._router, self._config.model)
+        if not candidates:
             raise RiskReviewUnavailable("Configured risk-review model is unavailable.")
         context = current_provider_request_context.get()
         token = current_provider_request_context.set(
             replace(context, allow_builtin_tools=False)
         )
         try:
-            response = await asyncio.wait_for(
-                routed.slot.provider.chat(
-                    messages=[
-                        ContextMessage(
-                            role="system",
-                            content=_INSTRUCTION,
-                            source="risk_review_policy",
+            deadline = asyncio.get_running_loop().time() + self._config.timeout_seconds
+            async with asyncio.timeout_at(deadline):
+                response, _used = await run_routed_chat(
+                    self._router,
+                    candidates,
+                    lambda candidate: candidate.slot.provider.chat(
+                        messages=[
+                            ContextMessage(
+                                role="system",
+                                content=_INSTRUCTION,
+                                source="risk_review_policy",
+                            ),
+                            ContextMessage(
+                                role="user",
+                                content=payload,
+                                source="risk_review_request",
+                            ),
+                        ],
+                        tools=[],
+                        model=candidate.model or candidate.slot.default_model,
+                        timeout_seconds=max(
+                            0.001, deadline - asyncio.get_running_loop().time()
                         ),
-                        ContextMessage(
-                            role="user", content=payload, source="risk_review_request"
-                        ),
-                    ],
-                    tools=[],
-                    model=routed.model,
-                    timeout_seconds=self._config.timeout_seconds,
-                ),
-                timeout=self._config.timeout_seconds,
-            )
+                    ),
+                    task="authorization_review",
+                )
             if response.tool_calls or response.refusal:
                 raise ValueError("Reviewer returned no verdict")
             verdict = RiskVerdict.model_validate_json(response.content or "")

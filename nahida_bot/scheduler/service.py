@@ -837,23 +837,45 @@ class SchedulerService:
         if memory is None:
             return 0
 
-        resolved = await self._resolve_memory_dream_provider(session_id)
-        if resolved is None:
-            from nahida_bot.agent.memory.dreaming import dream_failure
+        from nahida_bot.agent.providers.router import ModelRouter, RoutedModel
 
-            await memory.update_session_meta(
-                session_id, dream_failure("No dreaming provider")
+        router = self._runner.model_router
+        candidates = (
+            router.resolve_candidates_for_task(
+                "memory_dreaming",
+                explicit=self._config.memory_dreaming_model,
+                default_spec="memory",
+                fallback="session",
             )
-            return 0
-        provider_slot, selected_model, _reason = resolved
+            if isinstance(router, ModelRouter)
+            else []
+        )
+        if not candidates:
+            resolved = await self._resolve_memory_dream_provider(session_id)
+            if resolved is None:
+                from nahida_bot.agent.memory.dreaming import dream_failure
+
+                await memory.update_session_meta(
+                    session_id, dream_failure("No dreaming provider")
+                )
+                return 0
+            candidates = [RoutedModel(*resolved)]
+
+        if isinstance(router, ModelRouter):
+            if not router.ready_candidates(candidates):
+                # Leave untouched sessions pending, including their turn cursors.
+                return 0
+            provider = router.failover_provider(candidates, task="memory_dreaming")
+        else:
+            provider = candidates[0].slot.provider
         from nahida_bot.agent.memory.dreaming import MemoryDreamingService
 
         outcome = await MemoryDreamingService(
             memory, app_name=self._app_name
         ).run_session(
             session_id,
-            provider=provider_slot.provider,
-            model=selected_model,
+            provider=provider,
+            model=candidates[0].model,
             workspace_id=workspace_id,
             turn_limit=self._config.memory_dreaming_recent_turn_limit,
         )

@@ -95,8 +95,13 @@ class LLMMotionPlanner:
         if not clean:
             return None
 
-        routed = self._router.resolve(self._model_tag)
-        if routed is None:
+        from nahida_bot.agent.providers.router import (
+            resolve_spec_candidates,
+            run_routed_chat,
+        )
+
+        candidates = resolve_spec_candidates(self._router, self._model_tag)
+        if not candidates:
             logger.warning(
                 "motion_planner.model_not_found",
                 model_tag=self._model_tag,
@@ -112,13 +117,16 @@ class LLMMotionPlanner:
         ]
 
         try:
-            response = await asyncio.wait_for(
-                routed.slot.provider.chat(
-                    messages=messages,
-                    model=routed.model or routed.slot.default_model,
-                ),
-                timeout=self._timeout,
-            )
+            async with asyncio.timeout(self._timeout):
+                response, _used = await run_routed_chat(
+                    self._router,
+                    candidates,
+                    lambda candidate: candidate.slot.provider.chat(
+                        messages=messages,
+                        model=candidate.model or candidate.slot.default_model,
+                    ),
+                    task="motion_planner",
+                )
         except TimeoutError:
             logger.warning(
                 "motion_planner.timeout",

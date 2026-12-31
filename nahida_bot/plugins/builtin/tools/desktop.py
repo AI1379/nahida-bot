@@ -419,16 +419,20 @@ class DesktopTools:
         explicit_model = (
             str(fallback_getter() or "") if callable(fallback_getter) else ""
         )
-        routed = (
-            router.resolve_for_task(
-                "desktop_screen_observe",
-                explicit=explicit_model,
-                default_spec="vision",
-                fallback="disabled",
-            )
-            if router is not None
-            else None
+        from nahida_bot.agent.providers.router import (
+            ModelRouter,
+            resolve_task_candidates,
+            run_routed_chat,
         )
+
+        candidates = resolve_task_candidates(
+            router,
+            "desktop_screen_observe",
+            explicit=explicit_model,
+            default_spec="vision",
+            fallback="disabled",
+        )
+        routed = candidates[0] if candidates else None
         if routed is None:
             return self._error(
                 "vision_unavailable",
@@ -459,10 +463,21 @@ class DesktopTools:
             ],
         )
         try:
-            response = await routed.slot.provider.chat(
-                messages=[message],
-                model=routed.model or routed.slot.default_model,
-            )
+            if candidates and isinstance(router, ModelRouter):
+                response, routed = await run_routed_chat(
+                    router,
+                    candidates,
+                    lambda candidate: candidate.slot.provider.chat(
+                        messages=[message],
+                        model=candidate.effective_model,
+                    ),
+                    task="desktop_screen_observe",
+                )
+            else:
+                response = await routed.slot.provider.chat(
+                    messages=[message],
+                    model=routed.model or routed.slot.default_model,
+                )
         except Exception as exc:  # noqa: BLE001 - provider boundary
             _logger.warning(
                 "desktop_screen_observe.vision_failed",

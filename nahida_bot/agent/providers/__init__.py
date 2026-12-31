@@ -18,6 +18,9 @@ from nahida_bot.agent.providers.errors import (
     ProviderRateLimitError,
     ProviderTimeoutError,
     ProviderTransportError,
+    failover_cooldown_seconds,
+    is_failover_eligible_error,
+    is_provider_wide_error,
 )
 from nahida_bot.agent.providers.anthropic import AnthropicProvider
 from nahida_bot.agent.providers.openai_compatible import OpenAICompatibleProvider
@@ -74,7 +77,10 @@ __all__ = [
     "current_provider_request_context",
     "create_provider",
     "extract_think_tags",
+    "failover_cooldown_seconds",
     "get_provider_class",
+    "is_failover_eligible_error",
+    "is_provider_wide_error",
     "list_providers",
     "register_provider",
     "register_runtime_provider",

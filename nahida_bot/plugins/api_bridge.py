@@ -2132,12 +2132,19 @@ class RealBotAPI(PluginServiceAPI):
         from nahida_bot.agent.context import ContextMessage
         from nahida_bot.agent.providers.base import ToolDefinition
 
-        # Resolve model spec through the router
+        from nahida_bot.agent.providers.router import (
+            ModelRouter,
+            resolve_spec_candidates,
+            run_routed_chat,
+        )
+
+        candidates: list[Any] = []
         slot = None
         resolved_model = ""
         if self._model_router is not None and model:
-            routed = self._model_router.resolve(model)
-            if routed is not None:
+            candidates = resolve_spec_candidates(self._model_router, model)
+            if candidates:
+                routed = candidates[0]
                 slot = routed.slot
                 resolved_model = routed.model or slot.default_model
                 self._logger.debug(
@@ -2146,11 +2153,16 @@ class RealBotAPI(PluginServiceAPI):
                     reason=routed.reason,
                     provider_id=slot.id,
                     model=resolved_model,
+                    candidate_count=len(candidates),
                 )
         elif self._provider_manager is not None:
             slot = self._provider_manager.default
             if slot is not None:
                 resolved_model = slot.default_model
+                if isinstance(self._model_router, ModelRouter):
+                    candidates = self._model_router.resolve_failover_chain(
+                        slot, prefer_healthy_first=True
+                    )
 
         if slot is None:
             raise RuntimeError(
@@ -2180,15 +2192,41 @@ class RealBotAPI(PluginServiceAPI):
                 for t in tools
             ]
 
-        # Build provider kwargs
-        provider_kwargs: dict[str, Any] = {
-            "messages": ctx_messages,
-            "model": resolved_model,
-        }
-        if tool_defs:
-            provider_kwargs["tools"] = tool_defs
+        if candidates and self._model_router is not None:
+            if tool_defs and isinstance(self._model_router, ModelRouter):
+                candidates = [
+                    route
+                    for route in candidates
+                    if route.slot.resolve_capabilities(
+                        route.effective_model
+                    ).tool_calling
+                ]
 
-        response: ProviderResponse = await slot.provider.chat(**provider_kwargs)
+            async def _invoke_candidate(candidate: Any) -> ProviderResponse:
+                kwargs: dict[str, Any] = {
+                    "messages": ctx_messages,
+                    "model": candidate.model or candidate.slot.default_model,
+                }
+                if tool_defs:
+                    kwargs["tools"] = tool_defs
+                return await candidate.slot.provider.chat(**kwargs)
+
+            response, used = await run_routed_chat(
+                self._model_router,
+                candidates,
+                _invoke_candidate,
+                task=f"plugin:{self._plugin_id}",
+            )
+            slot = used.slot
+            resolved_model = used.model or slot.default_model
+        else:
+            provider_kwargs: dict[str, Any] = {
+                "messages": ctx_messages,
+                "model": resolved_model,
+            }
+            if tool_defs:
+                provider_kwargs["tools"] = tool_defs
+            response = await slot.provider.chat(**provider_kwargs)
 
         # Convert ProviderResponse to SDK LLMResponse
         usage = None

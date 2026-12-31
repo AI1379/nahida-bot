@@ -95,6 +95,8 @@ system_prompt: "You are a helpful assistant."
 # 默认配置已经是多 provider。每个 provider 有独立的 api_key、base_url 和 models。
 # models 的第一个元素是该 provider 的默认模型；每个模型可以是字符串，
 # 也可以是 {name, tags, capabilities} 对象。通过 /model 命令可在聊天中切换模型。
+# 多个模型带有相同 tag 时，按配置声明顺序组成故障退避链（429/5xx/超时/402 自动切换
+# 到下一个健康候选并对失败候选短时冷却）。
 #
 # 没有配置 api_key 的 provider 会在启动时被跳过；因此可以只填写实际使用的后端。
 providers:
@@ -104,30 +106,35 @@ providers:
     base_url: "${DEEPSEEK_LLM_BASE_URL:https://api.deepseek.com}"
     # 内部使用 SSE 接收并聚合，可避免长推理期间普通读超时误判。
     stream_responses: true
+    quota:
+      adapter: deepseek-balance
     # thinking_enabled: false   # 关闭 DeepSeek thinking mode
     models:
-      - name: "deepseek-v4-pro"
+      - name: "deepseek-flash"
         tags: [primary]
-      - name: "deepseek-v4-flash"
-        tags: [cheap, memory]
-
-  siliconflow:
-    type: "openai-compatible"
-    api_key: "${SILICONFLOW_LLM_API_KEY:}"
-    base_url: "${SILICONFLOW_LLM_BASE_URL:https://api.siliconflow.cn/v1}"
-    merge_system_messages: true
-    stream_responses: true
-    models:
-      - name: "Qwen/Qwen3-Embedding-8B"
-        tags: [embedding]
-      - name: "Pro/zai-org/GLM-5"
-        tags: [vision]
-      - name: "Qwen/Qwen3.6-35B-A3B"
-        tags: [vision]
         capabilities:
           image_input: true
           max_image_count: 4
           max_image_bytes: 10485760
+      - name: "deepseek-v4-pro"
+        tags: [primary]
+
+  zai:
+    type: anthropic
+    api_key: "${ZAI_ANTHROPIC_API_KEY:}"
+    base_url: "https://api.z.ai/api/anthropic"
+    stream_responses: true
+    quota:
+      adapter: zhipu-coding-plan
+    models:
+      - name: "glm-5.3-flash"
+        tags: [cheap, memory, vision, primary]
+        capabilities:
+          image_input: true
+          max_image_count: 4
+          max_image_bytes: 10485760
+      - name: "glm-5.2"
+        tags: [primary]
 
   minimax:
     type: minimax
@@ -140,10 +147,29 @@ providers:
     max_tokens: 16000
     stream_responses: true
     models:
-      - name: "MiniMax-M2.5"
-        tags: [cheap]
-      - name: "MiniMax-M2.7"
-      - name: "MiniMax-M3"
+      - name: "MiniMax-M3.1-Flash"
+        tags: [primary, cheap, memory, vision]
+        capabilities:
+          image_input: true
+          max_image_count: 4
+          max_image_bytes: 10485760
+
+  siliconflow:
+    type: "openai-compatible"
+    api_key: "${SILICONFLOW_LLM_API_KEY:}"
+    base_url: "${SILICONFLOW_LLM_BASE_URL:https://api.siliconflow.cn/v1}"
+    merge_system_messages: true
+    stream_responses: true
+    models:
+      - name: "Qwen/Qwen3-Embedding-8B"
+        tags: [embedding]
+      - name: "Qwen/Qwen3.6-35B-A3B"
+        tags: [vision]
+        capabilities:
+          image_input: true
+          max_image_count: 4
+          max_image_bytes: 10485760
+      - "Pro/zai-org/GLM-5"
 
   # OpenAI Responses API（可选）
   # 使用 /responses 端点，支持内置工具（web_search、image_generation 等）
@@ -214,7 +240,7 @@ default_provider: deepseek-main   # 可选，默认使用 providers 中的第一
 multimodal:
   image_fallback_mode: "auto"
   media_context_policy: "cache_aware"
-  image_fallback_model: "siliconflow/Qwen/Qwen3.6-35B-A3B"
+  image_fallback_model: ""
   max_images_per_turn: 4
   max_image_bytes: 10485760
   media_cache_ttl_seconds: 3600

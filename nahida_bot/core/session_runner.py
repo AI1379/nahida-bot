@@ -271,6 +271,7 @@ class _SessionRunRuntime:
     image_descriptions: dict[str, str] = field(default_factory=dict)
     workspace_root: Any = None
     run_kwargs: dict[str, Any] = field(default_factory=dict)
+    failover_candidates: tuple[Any, ...] = ()
     input_records: list[MemoryRecord] | None = None
     work: WorkItem | None = None
 
@@ -555,34 +556,42 @@ class SessionRunner:
     def model_router(self, value: ModelRouter | None) -> None:
         self._model_router = value
 
-    def _resolve_task_model(
-        self,
-        task: str,
-        *,
-        explicit: str = "",
-        default_spec: str = "",
-        fallback: str = "disabled",
-    ) -> tuple[Any, str | None, str] | None:
-        """Resolve an internal task model from one model spec string."""
-        if self._model_router is not None:
-            result = self._model_router.resolve_for_task(
-                task,
-                explicit=explicit,
-                default_spec=default_spec,
-                fallback=fallback,  # type: ignore[arg-type]
-            )
-            if result is not None:
-                return result.slot, result.model, result.reason
-            return None
+    def _vision_candidates(self) -> list[Any]:
+        """Resolve once for both image tools and automatic descriptions."""
+        from nahida_bot.agent.providers.router import (
+            RoutedModel,
+            resolve_task_candidates,
+        )
 
-        if self._providers is None:
-            return None
-        if explicit:
-            resolved = self._providers.resolve_model_selection(explicit)
-            if resolved is not None:
-                slot, model = resolved
-                return slot, model, "explicit"
-        return None
+        assert self._multimodal_config is not None
+        explicit = self._multimodal_config.image_fallback_model
+        if self._model_router is not None:
+            return resolve_task_candidates(
+                self._model_router,
+                "image_fallback",
+                explicit=explicit,
+                default_spec="vision",
+                fallback="disabled",
+            )
+        if self._providers is not None and explicit:
+            result = self._providers.resolve_model_selection(explicit)
+            if result is not None:
+                return [RoutedModel(*result, reason="explicit")]
+        return []
+
+    async def _vision_chat(
+        self,
+        candidates: list[Any],
+        message: ContextMessage,
+        task: str,
+    ) -> tuple[Any, Any]:
+        from nahida_bot.agent.providers.router import run_routed_chat
+
+        async def invoke(candidate: Any) -> Any:
+            kwargs = {"model": candidate.model} if candidate.model else {}
+            return await candidate.slot.provider.chat(messages=[message], **kwargs)
+
+        return await run_routed_chat(self._model_router, candidates, invoke, task=task)
 
     @property
     def memory_embedding_provider(self) -> Any | None:
@@ -927,7 +936,7 @@ class SessionRunner:
     async def _resolve_session_route(self, runtime: _SessionRunRuntime) -> None:
         """Resolve the provider, model capabilities, and context budget."""
         request = runtime.request
-        provider_slot, selected_model = await self._resolve_provider(
+        provider_slot, selected_model, source = await self._provider_selection(
             request.session_id,
             provider_id=request.provider_id,
             model=request.model,
@@ -939,6 +948,42 @@ class SessionRunner:
             if provider_slot is not None
             else ""
         )
+        if provider_slot is not None and self._model_router is not None:
+            from nahida_bot.agent.providers.router import RoutedModel
+
+            is_default_route = source == "default"
+            if is_default_route:
+                chain = self._model_router.resolve_failover_chain(
+                    provider_slot, runtime.effective_model, prefer_healthy_first=True
+                )
+            else:
+                # An explicit selection can equal the default and still be pinned.
+                chain = [RoutedModel(provider_slot, runtime.effective_model, source)]
+            if (
+                chain
+                and is_default_route
+                and (
+                    chain[0].slot.id != provider_slot.id
+                    or chain[0].effective_model != runtime.effective_model
+                )
+            ):
+                logger.warning(
+                    "session_runner.route_failover_selected",
+                    session_id=request.session_id,
+                    from_provider=provider_slot.id,
+                    from_model=runtime.effective_model,
+                    to_provider=chain[0].slot.id,
+                    to_model=chain[0].effective_model,
+                )
+                provider_slot = chain[0].slot
+                runtime.provider_slot = provider_slot
+                runtime.effective_model = chain[0].effective_model
+                runtime.selected_model = (
+                    runtime.effective_model
+                    if runtime.effective_model != provider_slot.default_model
+                    else None
+                )
+            runtime.failover_candidates = tuple(chain)
         if provider_slot is not None:
             runtime.capabilities = provider_slot.resolve_capabilities(
                 runtime.effective_model
@@ -956,7 +1001,7 @@ class SessionRunner:
             "session_runner.route_selected",
             session_id=request.session_id,
             provider_id=provider_slot.id if provider_slot is not None else "",
-            selected_model=selected_model or "",
+            selected_model=runtime.selected_model or "",
             effective_model=runtime.effective_model,
             image_input=bool(runtime.capabilities and runtime.capabilities.image_input),
             context_max_tokens=(
@@ -1054,6 +1099,12 @@ class SessionRunner:
             compaction_provider=(
                 runtime.provider_slot.provider
                 if runtime.provider_slot is not None
+                and not (
+                    self._model_router
+                    and self._model_router.is_cooling_down(
+                        runtime.provider_slot.id, runtime.effective_model
+                    )
+                )
                 else None
             ),
             compaction_model=runtime.effective_model or None,
@@ -1384,7 +1435,9 @@ class SessionRunner:
         effective_tool_filter = set(request.tool_filter or ())
         if request.source_tag != "cron_trigger":
             effective_tool_filter.add("desktop_announce")
-        if runtime.work and runtime.work.attention_only:
+        if (runtime.work and runtime.work.attention_only) or (
+            runtime.capabilities is not None and not runtime.capabilities.tool_calling
+        ):
             runtime.tools = []
         else:
             runtime.tools = self._collect_tools(
@@ -1475,10 +1528,25 @@ class SessionRunner:
                 "update_group_work silently. Otherwise converse naturally or choose "
                 "NO_REPLY. Never claim to have acted without an accepted change."
             )
+        # Older transcripts do not identify the signature owner. When a healthy
+        # peer was selected before the loop, don't replay unowned signatures there.
+        history = runtime.history
+        if (
+            runtime.failover_candidates
+            and self._providers is not None
+            and self._providers.default is not None
+            and runtime.provider_slot is not self._providers.default
+            and runtime.failover_candidates[0].reason == "tag:primary"
+        ):
+            from nahida_bot.agent.loop import AgentLoop
+
+            history = AgentLoop._messages_for_provider(
+                history, runtime.provider_slot.id, crossing=True
+            )
         run_kwargs: dict[str, Any] = {
             "user_message": runtime.visible_user_message,
             "system_prompt": effective_system_prompt,
-            "history_messages": runtime.history,
+            "history_messages": history,
             "session_id": request.session_id,
             "workspace_id": request.workspace_id,
             "origin": request.source_tag,
@@ -1507,6 +1575,10 @@ class SessionRunner:
             run_kwargs["provider_id"] = runtime.provider_slot.id
         if runtime.selected_model is not None:
             run_kwargs["model"] = runtime.selected_model
+        if runtime.failover_candidates:
+            run_kwargs["failover_candidates"] = runtime.failover_candidates
+        if self._model_router is not None:
+            run_kwargs["model_router"] = self._model_router
         session_context = current_session.get()
         run_kwargs["sender_account_key"] = (
             session_context.actor_account_key if session_context is not None else ""
@@ -1666,15 +1738,9 @@ class SessionRunner:
         if self._multimodal_config is None:
             return "Error: multimodal not configured"
 
-        routed = self._resolve_task_model(
-            "image_fallback",
-            explicit=self._multimodal_config.image_fallback_model,
-            default_spec="vision",
-            fallback="disabled",
-        )
-        if routed is None:
+        candidates = self._vision_candidates()
+        if not candidates:
             return "Error: no fallback vision model configured"
-        slot, fallback_model, _reason = routed
 
         # Load recent turns to find the attachment
 
@@ -1718,14 +1784,9 @@ class SessionRunner:
             parts=content_parts,
         )
 
-        chat_kwargs: dict[str, Any] = {}
-        if fallback_model:
-            chat_kwargs["model"] = fallback_model
-
         try:
-            response = await slot.provider.chat(
-                messages=[vision_msg],
-                **chat_kwargs,
+            response, _ = await self._vision_chat(
+                candidates, vision_msg, "image_understand"
             )
             return response.content or "Error: empty response from vision provider"
         except Exception as exc:
@@ -1740,13 +1801,26 @@ class SessionRunner:
         provider_id: str | None = None,
         model: str | None = None,
     ) -> tuple[Any, str | None]:
+        slot, selected, _ = await self._provider_selection(
+            session_id, provider_id=provider_id, model=model
+        )
+        return slot, selected
+
+    async def _provider_selection(
+        self,
+        session_id: str,
+        *,
+        provider_id: str | None = None,
+        model: str | None = None,
+    ) -> tuple[Any, str | None, str]:
+        """Keep route provenance independent of the provider-local model override."""
         if self._providers is None:
             logger.debug(
                 "session_runner.provider_resolved",
                 session_id=session_id,
                 reason="no_provider_manager",
             )
-            return None, None
+            return None, None, "default"
         direct_model = str(model or "").strip()
         direct_provider_id = str(provider_id or "").strip()
         if direct_provider_id:
@@ -1771,7 +1845,7 @@ class SessionRunner:
                         effective_model=provider_model,
                         default_model=slot.default_model,
                     )
-                    return slot, override
+                    return slot, override, "request"
                 if not provider_model:
                     logger.debug(
                         "session_runner.provider_resolved",
@@ -1780,7 +1854,7 @@ class SessionRunner:
                         provider_id=slot.id,
                         default_model=slot.default_model,
                     )
-                    return slot, None
+                    return slot, None, "request"
                 logger.warning(
                     "session_runner.direct_provider_model_mismatch",
                     session_id=session_id,
@@ -1789,7 +1863,7 @@ class SessionRunner:
                     provider_model=provider_model,
                     available_models=slot.available_models,
                 )
-                return slot, None
+                return slot, None, "request"
             else:
                 logger.debug(
                     "session_runner.direct_provider_id_not_found",
@@ -1814,7 +1888,7 @@ class SessionRunner:
                     effective_model=provider_model,
                     default_model=slot.default_model,
                 )
-                return slot, override
+                return slot, override, "request"
             logger.debug(
                 "session_runner.direct_model_not_found",
                 session_id=session_id,
@@ -1856,7 +1930,7 @@ class SessionRunner:
                                 effective_model=provider_model,
                                 default_model=slot.default_model,
                             )
-                            return slot, override
+                            return slot, override, "session"
                         if provider_model:
                             logger.warning(
                                 "session_runner.provider_model_mismatch",
@@ -1874,7 +1948,7 @@ class SessionRunner:
                                 provider_id=slot.id,
                                 default_model=slot.default_model,
                             )
-                            return slot, None
+                            return slot, None, "session"
                     else:
                         logger.debug(
                             "session_runner.provider_id_not_found",
@@ -1901,7 +1975,7 @@ class SessionRunner:
                             effective_model=provider_model,
                             default_model=slot.default_model,
                         )
-                        return slot, override
+                        return slot, override, "session"
                     logger.debug(
                         "session_runner.provider_model_not_found",
                         session_id=session_id,
@@ -1915,7 +1989,7 @@ class SessionRunner:
             provider_id=slot.id if slot is not None else "",
             default_model=slot.default_model if slot is not None else "",
         )
-        return slot, None
+        return slot, None, "default"
 
     async def _load_history(
         self,
@@ -3432,20 +3506,17 @@ class SessionRunner:
         if self._providers is None or self._multimodal_config is None:
             return attachment.alt_text or f"[Image: {attachment.platform_id}]"
 
-        routed = self._resolve_task_model(
-            "image_fallback",
-            explicit=self._multimodal_config.image_fallback_model,
-            default_spec="vision",
-            fallback="disabled",
-        )
-        if routed is None:
+        candidates = self._vision_candidates()
+        if not candidates:
             logger.debug(
                 "session_runner.fallback_vision_skipped",
                 reason="missing_fallback_model",
                 media_id=attachment.platform_id,
             )
             return attachment.alt_text or f"[Image: {attachment.platform_id}]"
-        slot, fallback_model, route_reason = routed
+        slot = candidates[0].slot
+        fallback_model = candidates[0].model
+        route_reason = candidates[0].reason
 
         resolved = await self._resolve_attachment(attachment)
 
@@ -3486,10 +3557,6 @@ class SessionRunner:
             parts=content_parts,
         )
 
-        chat_kwargs: dict[str, Any] = {}
-        if fallback_model:
-            chat_kwargs["model"] = fallback_model
-
         try:
             logger.debug(
                 "session_runner.fallback_vision_call",
@@ -3497,9 +3564,14 @@ class SessionRunner:
                 fallback_provider=slot.id,
                 fallback_model=fallback_model or slot.default_model,
                 route_reason=route_reason,
+                candidate_count=len(candidates),
                 image_part_type=content_parts[-1].type,
             )
-            response = await slot.provider.chat(messages=[vision_msg], **chat_kwargs)
+            response, used = await self._vision_chat(
+                candidates, vision_msg, "image_fallback"
+            )
+            slot = used.slot
+            fallback_model = used.model
             if response.content:
                 logger.debug(
                     "session_runner.fallback_vision_success",
@@ -3762,6 +3834,11 @@ class SessionRunner:
             reasoning = getattr(message, "reasoning", None)
             if isinstance(reasoning, str) and reasoning:
                 metadata["reasoning"] = reasoning
+            owner = (getattr(message, "metadata", None) or {}).get(
+                "reasoning_provider_id"
+            )
+            if isinstance(owner, str) and owner:
+                metadata["reasoning_provider_id"] = owner
             reasoning_signature = getattr(message, "reasoning_signature", None)
             if isinstance(reasoning_signature, str) and reasoning_signature:
                 metadata["reasoning_signature"] = reasoning_signature

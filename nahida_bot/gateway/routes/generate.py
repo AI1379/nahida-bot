@@ -235,17 +235,19 @@ async def generate_text(
     # The client decides which model generates; its request spec wins, the
     # gateway-side webapi.generate.model is the server default.
     model_spec = (body.model or getattr(generate_cfg, "model", "") or "").strip()
-    routed = (
-        model_router.resolve_for_task(
-            "text_generate",
-            explicit=model_spec,
-            default_spec="primary",
-            fallback="default",
-        )
-        if model_router is not None
-        else None
+    from nahida_bot.agent.providers.router import (
+        resolve_task_candidates,
+        run_routed_chat,
     )
-    if routed is None:
+
+    candidates = resolve_task_candidates(
+        model_router,
+        "text_generate",
+        explicit=model_spec,
+        default_spec="primary",
+        fallback="default",
+    )
+    if not candidates or model_router is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=(
@@ -261,9 +263,14 @@ async def generate_text(
     text = ""
     for _ in range(GENERATION_ATTEMPTS):
         try:
-            response = await routed.slot.provider.chat(
-                messages=list(messages),
-                model=routed.model or routed.slot.default_model,
+            response, _used = await run_routed_chat(
+                model_router,
+                candidates,
+                lambda candidate: candidate.slot.provider.chat(
+                    messages=list(messages),
+                    model=candidate.model or candidate.slot.default_model,
+                ),
+                task="text_generate",
             )
         except Exception as exc:  # noqa: BLE001 - provider boundary
             logger.warning(

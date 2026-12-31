@@ -30,7 +30,7 @@ class TestPresets:
         entry = PROVIDER_PRESETS["deepseek"].render_entry()
         assert entry["type"] == "deepseek"
         assert entry["api_key"] == "${DEEPSEEK_LLM_API_KEY:}"
-        assert {"name": "deepseek-chat", "tags": ["primary"]} in entry["models"]
+        assert {"name": "deepseek-flash", "tags": ["primary"]} in entry["models"]
 
     def test_render_entry_omits_api_key_for_oauth_only_types(self) -> None:
         entry = PROVIDER_PRESETS["codex"].render_entry()

@@ -49,7 +49,8 @@ class ProviderManager:
         self._slots: dict[str, ProviderSlot] = {s.id: s for s in slots}
         self._quota_cache: dict[str, tuple[float, QuotaReport]] = {}
         self._quota_locks: dict[str, asyncio.Lock] = {}
-        if default_id:
+        # A configured provider may have been skipped at startup (e.g. no key).
+        if default_id in self._slots:
             self._default_id = default_id
         elif slots:
             self._default_id = slots[0].id

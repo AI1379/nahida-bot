@@ -57,7 +57,7 @@ PROVIDER_PRESETS: dict[str, ProviderTemplate] = {
         base_url="https://api.deepseek.com",
         key_env="DEEPSEEK_LLM_API_KEY",
         key_label="DeepSeek API key",
-        models=[{"name": "deepseek-chat", "tags": ["primary"]}],
+        models=[{"name": "deepseek-flash", "tags": ["primary"]}],
     ),
     "siliconflow": ProviderTemplate(
         label="SiliconFlow (OpenAI-compatible)",
@@ -99,7 +99,7 @@ PROVIDER_PRESETS: dict[str, ProviderTemplate] = {
         base_url="https://api.minimaxi.com/anthropic",
         key_env="MINIMAX_LLM_API_KEY",
         key_label="MiniMax API key",
-        models=[{"name": "MiniMax-M3", "tags": ["primary", "vision"]}],
+        models=[{"name": "MiniMax-M3.1-Flash", "tags": ["primary", "vision"]}],
         extra={"stream_responses": True},
     ),
     "groq": ProviderTemplate(

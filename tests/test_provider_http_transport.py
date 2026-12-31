@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+
 import httpx
 import pytest
 
@@ -40,9 +43,31 @@ def test_buffered_status_mapping_includes_response_context(
     transport = _Transport()
     response = httpx.Response(status_code, text="upstream detail")
 
-    expected_detail = None if status_code == 429 else "upstream detail"
+    expected_detail = "upstream detail"
     with pytest.raises(error_type, match=expected_detail):
         transport._raise_for_status(response)
+
+
+def test_rate_limit_preserves_body_and_retry_after_header() -> None:
+    transport = _Transport()
+    response = httpx.Response(
+        429,
+        text='{"error":{"message":"Token Plan limit (2056)"}}',
+        headers={"Retry-After": "45"},
+    )
+    with pytest.raises(ProviderRateLimitError, match="2056") as exc_info:
+        transport._raise_for_status(response)
+    assert exc_info.value.retry_after_seconds == 45.0
+
+
+def test_bad_response_exposes_http_status_code() -> None:
+    transport = _Transport()
+    response = httpx.Response(402, text="insufficient balance")
+    with pytest.raises(
+        ProviderBadResponseError, match="insufficient balance"
+    ) as exc_info:
+        transport._raise_for_status(response)
+    assert exc_info.value.status_code == 402
 
 
 @pytest.mark.asyncio
@@ -89,3 +114,23 @@ async def test_post_json_normalizes_timeout() -> None:
     finally:
         await transport.close()
     assert transport._client is None
+
+
+@pytest.mark.parametrize("raw", ["invalid", "nan", ""])
+def test_malformed_retry_after_falls_back(raw):
+    with pytest.raises(ProviderRateLimitError) as caught:
+        _Transport()._raise_for_status(
+            httpx.Response(429, headers={"Retry-After": raw})
+        )
+    assert caught.value.retry_after_seconds is None
+
+
+async def test_stream_rate_limit_http_date_and_upper_bound():
+    deadline = format_datetime(datetime.now(UTC) + timedelta(minutes=2), usegmt=True)
+    for raw, expected in [(deadline, 120), ("9000", 3600)]:
+        response = httpx.Response(
+            429, headers={"Retry-After": raw}, stream=httpx.ByteStream(b"limit")
+        )
+        with pytest.raises(ProviderRateLimitError) as caught:
+            await _Transport()._raise_for_stream_status(response)
+        assert expected - 3 <= caught.value.retry_after_seconds <= expected

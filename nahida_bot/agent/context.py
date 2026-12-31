@@ -301,6 +301,22 @@ class ContextBudget:
             self.usable_tokens,
         )
 
+    def for_model(self, capabilities: ModelCapabilities) -> ContextBudget:
+        """Apply model limits on top of the configured, provider-neutral budget."""
+        window = capabilities.resolved_context_window()
+        limit = capabilities.resolved_auto_compact_token_limit()
+        budget = self
+        if window is not None:
+            percent = capabilities.normalized_effective_context_window_percent()
+            budget = replace(
+                self,
+                max_tokens=window,
+                reserved_tokens=window - window * percent // 100,
+            )
+        if limit is not None:
+            budget = replace(budget, auto_compact_token_limit=limit)
+        return budget
+
 
 def build_context_budget(
     cfg: ContextConfig,
@@ -316,21 +332,9 @@ def build_context_budget(
     policy = _policy_map.get(cfg.reasoning_policy, ReasoningPolicy.BUDGET)
     max_tokens = cfg.max_tokens
     reserved_tokens = cfg.reserved_tokens
-    auto_compact_token_limit: int | None = None
+    auto_compact_token_limit = (max_tokens * 9) // 10 if cfg.max_chars is None else None
 
-    if capabilities is not None:
-        context_window = capabilities.resolved_context_window()
-        if context_window is not None:
-            max_tokens = context_window
-            percent = capabilities.normalized_effective_context_window_percent()
-            usable = (max_tokens * percent) // 100
-            reserved_tokens = max(0, max_tokens - usable)
-        auto_compact_token_limit = capabilities.resolved_auto_compact_token_limit()
-
-    if auto_compact_token_limit is None and cfg.max_chars is None:
-        auto_compact_token_limit = (max_tokens * 9) // 10
-
-    return ContextBudget(
+    budget = ContextBudget(
         max_tokens=max_tokens,
         reserved_tokens=reserved_tokens,
         auto_compact_token_limit=auto_compact_token_limit,
@@ -349,6 +353,7 @@ def build_context_budget(
         reasoning_policy=policy,
         max_reasoning_tokens=cfg.max_reasoning_tokens,
     )
+    return budget.for_model(capabilities) if capabilities is not None else budget
 
 
 class ContextBuilder:

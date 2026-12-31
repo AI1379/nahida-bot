@@ -695,6 +695,8 @@ class Application:
 
         for pid, old, new, builder in changes:
             manager.rebind(pid, new, builder)
+            if self._model_router is not None:
+                self._model_router.clear_cooldowns(pid)
             self._providers_to_close = [
                 new if provider is old else provider
                 for provider in self._providers_to_close

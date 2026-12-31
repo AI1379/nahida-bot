@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Sequence
 from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -61,18 +61,23 @@ from nahida_bot.core.config import AgentConfig
 from nahida_bot.agent.providers import (
     ChatProvider,
     ProviderError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
     ProviderRequestContext,
     ProviderResponse,
     TokenUsage,
     ToolCall,
     ToolDefinition,
     current_provider_request_context,
+    is_failover_eligible_error,
+    is_provider_wide_error,
 )
 
 if TYPE_CHECKING:
     # AuthorizationGate is referenced only in annotations + duck-typed at
     # runtime (self.authorization.authorize). Imported under TYPE_CHECKING to
     # avoid a top-level loop → identity → plugins → loop circular import.
+    from nahida_bot.agent.providers.router import ModelRouter, RoutedModel
     from nahida_bot.identity.authorization import AuthorizationGate
 
 logger = structlog.get_logger(__name__)
@@ -262,6 +267,8 @@ class _LoopRequest:
     chat_address: str
     group_reply_first: bool = False
     work: WorkItem | None = None
+    failover_candidates: tuple[RoutedModel, ...] = ()
+    model_router: ModelRouter | None = None
 
 
 @dataclass(slots=True)
@@ -280,6 +287,8 @@ class _LoopRuntime:
     outputs: ToolOutputWindow
     control: Control
     compaction: CompactionGuard | NativeCompaction
+    active_model: str | None = None
+    active_provider_id: str = ""
     prefix_tokens: int = 0
     measurement: InputMeasurement | None = None
     tool_messages: list[ContextMessage] = field(default_factory=list)
@@ -356,6 +365,9 @@ class AgentLoop:
         context_builder: ContextBuilder | None = None,
         model: str | None = None,
         stop_event: asyncio.Event | None = None,
+        provider_id: str | None = None,
+        failover_candidates: Sequence[RoutedModel] | None = None,
+        model_router: ModelRouter | None = None,
     ) -> AgentRunResult:
         """Run the agent loop until terminal assistant response is produced.
 
@@ -375,6 +387,9 @@ class AgentLoop:
             context_builder=context_builder,
             model=model,
             stop_event=stop_event,
+            provider_id=provider_id,
+            failover_candidates=failover_candidates,
+            model_router=model_router,
         ):
             if event.type == "done":
                 return AgentRunResult.from_done_event(event)
@@ -401,6 +416,8 @@ class AgentLoop:
         chat_address: str = "",
         group_reply_first: bool = False,
         work: WorkItem | None = None,
+        failover_candidates: Sequence[RoutedModel] | None = None,
+        model_router: ModelRouter | None = None,
     ) -> AsyncIterator[LoopEvent]:
         """Run the agent loop, yielding :class:`LoopEvent` as progress happens.
 
@@ -428,6 +445,8 @@ class AgentLoop:
             chat_address=chat_address,
             group_reply_first=group_reply_first,
             work=work,
+            failover_candidates=tuple(failover_candidates or ()),
+            model_router=model_router,
         )
         trace = self.metrics.new_trace() if self.metrics else None
         runtime = None
@@ -839,30 +858,17 @@ class AgentLoop:
             context_summary=self._message_summary(prompt_messages),
             usage_delta=delta,
             candidate_input_tokens=estimate + base.budget.tool_tokens + delta,
-            model_override=request.model or "",
+            model_override=runtime.active_model or "",
         )
-        estimated_messages = base._estimate_tokens(prompt_messages)
-        response = await self._call_provider_with_retry(
+        return await self._call_provider_with_retry(
+            runtime=runtime,
             messages=prompt_messages,
             tools=tools,
             step=runtime.step,
-            trace=runtime.trace,
-            provider=runtime.provider,
-            model=request.model,
-            stop_event=request.stop_event,
-            session_id=request.session_id,
-            estimated_message_tokens=estimated_messages,
-            estimated_tool_tokens=base.budget.tool_tokens,
-            work=request.work,
-            native_run=runtime.native_run,
+            prefix=prefix,
+            history=runtime.history,
+            builder=base,
         )
-        runtime.measurement = InputMeasurement.capture(
-            prompt_messages,
-            estimated_messages + base.budget.tool_tokens,
-            response.usage,
-            getattr(runtime.provider, "api_family", ""),
-        )
-        return response
 
     async def _group_reply(self, runtime: _LoopRuntime) -> ProviderResponse | None:
         """Answer conversational turns directly, or request the normal task loop.
@@ -883,27 +889,25 @@ class AgentLoop:
         if runtime.choices and request.work:
             tools.append(work_selector(runtime.choices, request.work))
         builder = runtime.context_builder.for_run(runtime.provider, tools)
+        system = runtime.effective_system_prompt + "\n\n" + GROUP_REPLY_INSTRUCTION
+        prefix = builder.build_prefix(
+            system_prompt=system, workspace_root=request.workspace_root
+        )
+        history = conversation_history(runtime.history)
         messages = builder.build_context(
-            system_prompt=runtime.effective_system_prompt
-            + "\n\n"
-            + GROUP_REPLY_INSTRUCTION,
-            workspace_root=request.workspace_root,
-            history_messages=conversation_history(runtime.history),
+            system_prompt=system,
+            prefix_messages=prefix,
+            history_messages=history,
             protected_messages=runtime.active_prompt_messages,
         )
         response = await self._call_provider_with_retry(
+            runtime=runtime,
             messages=messages,
             tools=tools,
             step=0,
-            trace=runtime.trace,
-            provider=runtime.provider,
-            model=request.model,
-            stop_event=request.stop_event,
-            session_id=request.session_id,
-            estimated_message_tokens=builder._estimate_tokens(messages),
-            estimated_tool_tokens=builder.budget.tool_tokens,
-            work=request.work,
-            native_run=runtime.native_run,
+            prefix=prefix,
+            history=history,
+            builder=builder,
         )
         task = bool(response.tool_calls)
         logger.info(
@@ -944,6 +948,18 @@ class AgentLoop:
         )
         assistant_message = self._build_assistant_message(response)
         if assistant_message is not None:
+            if runtime.active_provider_id and (
+                assistant_message.reasoning_signature
+                or assistant_message.has_redacted_thinking
+                or "response_output" in (assistant_message.metadata or {})
+            ):
+                assistant_message = replace(
+                    assistant_message,
+                    metadata={
+                        **(assistant_message.metadata or {}),
+                        "reasoning_provider_id": runtime.active_provider_id,
+                    },
+                )
             runtime.assistant_messages.append(assistant_message)
             runtime.active_turn_messages.append(assistant_message)
             runtime.active_prompt_messages.append(assistant_message)
@@ -964,6 +980,12 @@ class AgentLoop:
         budget = builder.budget
         guard = runtime.compaction
         if not budget.model_compaction_enabled or guard.stopped:
+            return False
+        router = runtime.request.model_router
+        if router and router.is_cooling_down(
+            runtime.active_provider_id,
+            runtime.active_model or getattr(runtime.provider, "model", ""),
+        ):
             return False
         groups = tool_transcript_groups(runtime.active_prompt_messages[1:])
         # Preserve the live user request and newest complete call/result group.
@@ -996,7 +1018,7 @@ class AgentLoop:
         summary = await ModelCompactor(builder).summarize(
             [*runtime.history, *older],
             provider=runtime.provider,
-            model=runtime.request.model,
+            model=runtime.active_model,
             stop_event=runtime.request.stop_event,
             work=work,
         )
@@ -1141,6 +1163,8 @@ class AgentLoop:
             history=history,
             active_turn_messages=active_turn_messages,
             active_prompt_messages=list(active_turn_messages),
+            active_model=request.model,
+            active_provider_id=request.provider_id or "",
             outputs=ToolOutputWindow(
                 active_builder.tokenizer,
                 self.config,
@@ -1382,60 +1406,211 @@ class AgentLoop:
             return system_prompt
         return f"{system_prompt.rstrip()}\n\n{self.config.tool_use_system_prompt}"
 
+    @staticmethod
+    def _messages_for_provider(
+        messages: list[ContextMessage], provider_id: str, *, crossing: bool
+    ) -> list[ContextMessage]:
+        """Project signatures for the recipient without rewriting the ledger."""
+        projected = []
+        for message in messages:
+            meta = message.metadata or {}
+            owner = meta.get("reasoning_provider_id")
+            foreign = owner != provider_id if owner else crossing
+            if (
+                foreign
+                and message.role == "assistant"
+                and (
+                    message.reasoning_signature
+                    or message.has_redacted_thinking
+                    or "response_output" in meta
+                )
+            ):
+                meta = dict(meta)
+                for key in (
+                    "reasoning_provider_id",
+                    "reasoning_signature",
+                    "has_redacted_thinking",
+                    "response_id",
+                    "response_output",
+                ):
+                    meta.pop(key, None)
+                message = replace(
+                    message,
+                    reasoning_signature=None,
+                    has_redacted_thinking=False,
+                    metadata=meta or None,
+                )
+            projected.append(message)
+        return projected
+
+    @staticmethod
+    def _build_call_candidates(
+        runtime: _LoopRuntime,
+        messages: list[ContextMessage],
+        tools: list[ToolDefinition] | None,
+    ) -> list[tuple[ChatProvider, str | None, str, RoutedModel | None]]:
+        request = runtime.request
+        active = (
+            runtime.provider,
+            runtime.active_model,
+            runtime.active_provider_id,
+            None,
+        )
+        if not request.failover_candidates:
+            return [active]
+        images = [
+            p
+            for m in messages
+            for p in m.parts
+            if p.type in ("image_base64", "image_url")
+        ]
+        require_tools = bool(tools) or any(
+            m.role == "tool" or (m.metadata or {}).get("tool_calls") for m in messages
+        )
+        eligible = []
+        first = None
+        for route in request.failover_candidates:
+            caps = route.slot.resolve_capabilities(route.effective_model)
+            if require_tools and not caps.tool_calling:
+                continue
+            if images and (
+                not caps.image_input
+                or (caps.max_image_count > 0 and len(images) > caps.max_image_count)
+                or any(
+                    p.mime_type
+                    and caps.supported_image_mime_types
+                    and p.mime_type not in caps.supported_image_mime_types
+                    for p in images
+                )
+                or (
+                    caps.max_image_bytes > 0
+                    and any(
+                        len(p.data) * 3 // 4 - p.data.count("=") > caps.max_image_bytes
+                        for p in images
+                        if p.type == "image_base64"
+                    )
+                )
+            ):
+                continue
+            if route.slot.provider is runtime.provider and route.effective_model == (
+                runtime.active_model or route.slot.default_model
+            ):
+                first = route
+                eligible.insert(0, route)
+            else:
+                eligible.append(route)
+        if not eligible:
+            raise ProviderError(
+                "provider_incompatible", "No model supports this request"
+            )
+        router = request.model_router
+        if router:
+            ready = router.ready_candidates(
+                eligible,
+                foreground=request.origin
+                not in {
+                    "cron_trigger",
+                    "proactive_join",
+                },
+            )
+            if not ready:
+                raise router.cooldown_error(eligible)
+            eligible = ready
+        return [
+            (runtime.provider, runtime.active_model, item.slot.id, None)
+            if item is first
+            else (item.slot.provider, item.effective_model, item.slot.id, item)
+            for item in eligible
+        ]
+
     async def _call_provider_with_retry(
         self,
         *,
+        runtime: _LoopRuntime,
         messages: list[ContextMessage],
         tools: list[ToolDefinition] | None,
-        step: int = 0,
-        trace: Trace | None = None,
-        provider: ChatProvider | None = None,
-        model: str | None = None,
-        stop_event: StopSignal | None = None,
-        session_id: str | None = None,
-        estimated_message_tokens: int = 0,
-        estimated_tool_tokens: int = 0,
-        work: WorkItem | None = None,
-        native_run: Any | None = None,
+        step: int,
+        prefix: list[ContextMessage],
+        history: list[ContextMessage],
+        builder: ContextBuilder,
     ) -> ProviderResponse:
-        active_provider = provider or self.provider
+        request = runtime.request
+        model_router, stop_event = request.model_router, request.stop_event
+        trace, native_run = runtime.trace, runtime.native_run
+        session_id, work = request.session_id, request.work
+        candidates = self._build_call_candidates(runtime, messages, tools)
+        candidate_idx = 0
+        skipped_providers: set[str] = set()
         attempts = 0
         while True:
             attempts += 1
+            cand_provider, cand_model, cand_provider_id, cand_routed = candidates[
+                candidate_idx
+            ]
+            crossing = cand_provider is not (request.provider or self.provider)
+            call_builder = builder
+            if cand_routed is not None:
+                slot = cand_routed.slot
+                # The slot holds the neutral config. Account for both the target
+                # context window and the actual tools, even on the first retry.
+                caps = slot.resolve_capabilities(cand_model)
+                call_builder = slot.context_builder.for_run(cand_provider, tools)
+                call_builder.budget = call_builder.budget.for_model(caps)
+                call_messages = call_builder.build_context(
+                    system_prompt=runtime.effective_system_prompt,
+                    prefix_messages=prefix,
+                    history_messages=self._messages_for_provider(
+                        history, slot.id, crossing=crossing
+                    ),
+                    protected_messages=self._messages_for_provider(
+                        runtime.active_prompt_messages, slot.id, crossing=crossing
+                    ),
+                )
+            else:
+                call_messages = self._messages_for_provider(
+                    messages, cand_provider_id, crossing=crossing
+                )
+            estimated_message_tokens = call_builder._estimate_tokens(call_messages)
+            estimated_tool_tokens = call_builder.budget.tool_tokens
             t0 = time.perf_counter()
             try:
-                effective_model = model or getattr(active_provider, "model", "")
+                effective_model = cand_model or getattr(cand_provider, "model", "")
+                admitted = (
+                    model_router.cooldown_state(cand_provider_id, effective_model)
+                    if model_router
+                    else None
+                )
                 request_id = str(uuid4())
                 logger.debug(
                     "agent_loop.provider_call_start",
                     trace_id=trace.trace_id if trace else "",
                     request_id=request_id,
-                    provider_name=getattr(active_provider, "name", ""),
-                    provider_api_family=getattr(active_provider, "api_family", ""),
-                    provider_default_model=getattr(active_provider, "model", ""),
-                    requested_model=model or "",
+                    provider_name=getattr(cand_provider, "name", ""),
+                    provider_api_family=getattr(cand_provider, "api_family", ""),
+                    provider_default_model=getattr(cand_provider, "model", ""),
+                    requested_model=cand_model or "",
                     effective_model=effective_model,
                     step=step,
                     attempt=attempts,
-                    message_count=len(messages),
+                    message_count=len(call_messages),
                     tool_count=len(tools or []),
-                    roles=[m.role for m in messages],
-                    sources=[m.source for m in messages],
+                    roles=[m.role for m in call_messages],
+                    sources=[m.source for m in call_messages],
                 )
                 response = await self._call_chat_interruptible(
-                    active_provider,
+                    cand_provider,
                     request_id=request_id,
-                    messages=messages,
+                    messages=call_messages,
                     tools=tools,
                     timeout_seconds=self.config.provider_timeout_seconds,
-                    model=model,
+                    model=cand_model,
                     stop_event=stop_event,
                     session_id=session_id,
                 )
                 logger.debug(
                     "agent_loop.provider_call_done",
                     trace_id=trace.trace_id if trace else "",
-                    provider_name=getattr(active_provider, "name", ""),
+                    provider_name=getattr(cand_provider, "name", ""),
                     effective_model=effective_model,
                     step=step,
                     attempt=attempts,
@@ -1473,6 +1648,27 @@ class AgentLoop:
                     self.metrics.record_provider_call(
                         trace, step=step, latency_seconds=time.perf_counter() - t0
                     )
+                if model_router is not None and cand_provider_id:
+                    model_router.record_success(
+                        cand_provider_id, effective_model, admitted=admitted
+                    )
+                if cand_routed is not None:
+                    runtime.provider = cand_provider
+                    runtime.active_model = cand_model
+                    runtime.active_provider_id = cand_provider_id
+                    runtime.context_builder = call_builder.for_run(
+                        cand_provider, request.tools
+                    )
+                    runtime.outputs.count = call_builder.tokenizer.count_tokens
+                    runtime.prefix_tokens = call_builder._estimate_tokens(prefix)
+                    runtime.measurement = None
+                if step:
+                    runtime.measurement = InputMeasurement.capture(
+                        call_messages,
+                        estimated_message_tokens + estimated_tool_tokens,
+                        response.usage,
+                        getattr(cand_provider, "api_family", ""),
+                    )
                 return response
             except ProviderError as exc:
                 if trace is not None and self.metrics is not None:
@@ -1483,7 +1679,40 @@ class AgentLoop:
                         error_code=exc.code,
                         retryable=exc.retryable,
                     )
-                can_retry = exc.retryable and (
+                effective_model = cand_model or getattr(cand_provider, "model", "")
+                cooldown = 0.0
+                if (
+                    model_router is not None
+                    and cand_provider_id
+                    and is_failover_eligible_error(exc)
+                ):
+                    cooldown = model_router.record_failure(
+                        cand_provider_id, effective_model, exc
+                    )
+                if is_provider_wide_error(exc) and cand_provider_id:
+                    skipped_providers.add(cand_provider_id)
+                next_candidate_idx: int | None = None
+                if is_failover_eligible_error(exc):
+                    for idx in range(candidate_idx + 1, len(candidates)):
+                        _, next_model, next_id, next_route = candidates[idx]
+                        if next_id in skipped_providers:
+                            continue
+                        if model_router and model_router.is_cooling_down(
+                            next_id,
+                            next_route.effective_model if next_route else next_model,
+                        ):
+                            continue
+                        next_candidate_idx = idx
+                        break
+                has_next_candidate = next_candidate_idx is not None
+                # Never spend spare retries on the just-cooled last candidate.
+                # Legacy calls without a router still respect explicit Retry-After.
+                blocked = cooldown > 0 or (
+                    isinstance(exc, ProviderRateLimitError)
+                    and bool(exc.retry_after_seconds)
+                )
+                should_retry = has_next_candidate or (exc.retryable and not blocked)
+                can_retry = should_retry and (
                     native_run.retry_model(attempts)
                     if native_run is not None
                     else attempts <= self.config.retry_attempts
@@ -1491,10 +1720,10 @@ class AgentLoop:
                 logger.warning(
                     "agent_loop.provider_call_failed",
                     trace_id=trace.trace_id if trace else "",
-                    provider_name=getattr(active_provider, "name", ""),
-                    provider_api_family=getattr(active_provider, "api_family", ""),
-                    requested_model=model or "",
-                    effective_model=model or getattr(active_provider, "model", ""),
+                    provider_name=getattr(cand_provider, "name", ""),
+                    provider_api_family=getattr(cand_provider, "api_family", ""),
+                    requested_model=cand_model or "",
+                    effective_model=effective_model,
                     step=step,
                     attempt=attempts,
                     max_attempts=self.config.retry_attempts + 1,
@@ -1503,10 +1732,33 @@ class AgentLoop:
                     error=str(exc),
                     retryable=exc.retryable,
                     will_retry=can_retry,
+                    failover_available=has_next_candidate,
                     exc_info=not can_retry,
                 )
                 if not can_retry:
                     raise
+                if next_candidate_idx is not None:
+                    candidate_idx = next_candidate_idx
+                    nxt_provider, nxt_model, nxt_provider_id, _ = candidates[
+                        candidate_idx
+                    ]
+                    logger.warning(
+                        "agent_loop.provider_failover",
+                        trace_id=trace.trace_id if trace else "",
+                        step=step,
+                        attempt=attempts,
+                        from_provider=cand_provider_id
+                        or getattr(cand_provider, "name", ""),
+                        from_model=effective_model,
+                        to_provider=nxt_provider_id
+                        or getattr(nxt_provider, "name", ""),
+                        to_model=nxt_model or getattr(nxt_provider, "model", ""),
+                        error_code=exc.code,
+                        cooldown_seconds=round(cooldown, 1),
+                    )
+                    if stop_event is not None and stop_event.is_set():
+                        raise _StopRequested
+                    continue
                 if work:
                     await work.release()
                 if stop_event is not None:
@@ -1611,6 +1863,8 @@ class AgentLoop:
             with suppress(asyncio.CancelledError):
                 await stop_task
             return chat_task.result()
+        except TimeoutError as exc:
+            raise ProviderTimeoutError() from exc
         finally:
             current_provider_request_context.reset(context_token)
 

@@ -40,13 +40,19 @@ class GatewayVoiceResponder:
     async def respond(self, text: str) -> VoiceReply:
         application = self._state.application
         config = self._state.generate_config
-        routed = application.model_router.resolve_for_task(
+        from nahida_bot.agent.providers.router import (
+            resolve_task_candidates,
+            run_routed_chat,
+        )
+
+        candidates = resolve_task_candidates(
+            application.model_router,
             "text_generate",
             explicit=getattr(config, "model", ""),
             default_spec="primary",
             fallback="default",
         )
-        if routed is None:
+        if not candidates:
             raise ValueError("Gateway has no configured chat model")
         workspace_id = ""
         manager = getattr(application, "workspace_manager", None)
@@ -70,9 +76,14 @@ class GatewayVoiceResponder:
             ),
             *self._history,
         ]
-        response = await routed.slot.provider.chat(
-            messages=messages,
-            model=routed.model or routed.slot.default_model,
+        response, _used = await run_routed_chat(
+            application.model_router,
+            candidates,
+            lambda candidate: candidate.slot.provider.chat(
+                messages=messages,
+                model=candidate.model or candidate.slot.default_model,
+            ),
+            task="voice_reply",
         )
         answer = (response.content or "").strip()[:max_chars]
         if not answer:

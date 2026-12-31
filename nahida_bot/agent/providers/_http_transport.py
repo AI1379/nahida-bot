@@ -6,6 +6,8 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import TypeVar
 
 import httpx
@@ -159,7 +161,14 @@ class HttpProviderTransportMixin:
                 status_code=response.status_code,
             )
         if response.status_code == 429:
-            raise ProviderRateLimitError()
+            body_hint = response.text[:200] if response.text else ""
+            retry_after = _parse_retry_after(response.headers)
+            message = (
+                f"Provider rate limit reached — {body_hint}"
+                if body_hint
+                else "Provider rate limit reached"
+            )
+            raise ProviderRateLimitError(message, retry_after_seconds=retry_after)
         if _input_policy_rejection(response):
             raise ProviderInputRejectedError()
         if response.status_code >= 500:
@@ -170,7 +179,8 @@ class HttpProviderTransportMixin:
         if response.status_code >= 400:
             body_hint = response.text[:300] if response.text else ""
             raise ProviderBadResponseError(
-                f"Provider rejected request: status {response.status_code} — {body_hint}"
+                f"Provider rejected request: status {response.status_code} — {body_hint}",
+                status_code=response.status_code,
             )
 
     async def _raise_for_stream_status(self, response: httpx.Response) -> None:
@@ -194,3 +204,26 @@ def _input_policy_rejection(response: httpx.Response) -> bool:
         return True
     base = payload.get("base_resp")
     return isinstance(base, dict) and base.get("status_code") == 1026
+
+
+def _parse_retry_after(headers: Mapping[str, str]) -> float | None:
+    """Parse HTTP Retry-After header (delta-seconds or HTTP-date), clamped to [0, 3600]."""
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        seconds = (dt - datetime.now(UTC)).total_seconds()
+    if seconds != seconds:  # NaN guard
+        return None
+    return max(0.0, min(seconds, 3600.0))
