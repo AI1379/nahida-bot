@@ -267,6 +267,7 @@ function handleCursorSample(sample: PetCursorSample): void {
     Boolean(document.activeElement.closest(".pet-window__composer"));
 
   const shouldCapturePointer =
+    dragState !== null ||
     dragging.value ||
     contextMenu.value.open ||
     (insideWindow &&
@@ -331,6 +332,7 @@ function handleStagePointerDown(event: PointerEvent) {
     lastActivity: 0,
   };
   host.setPointerCapture(event.pointerId);
+  void windowController.setDynamicClickThrough(false);
 }
 
 async function handleStagePointerMove(event: PointerEvent) {

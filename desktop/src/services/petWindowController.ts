@@ -23,6 +23,10 @@ interface PetWindowUpdate {
 
 type DragTarget = NonNullable<ReturnType<typeof petDragTarget>>;
 
+function followsModelHover(status: PetRuntimeStatus | null): boolean {
+  return status === "emerged" || status === "speaking";
+}
+
 export class PetWindowController {
   private readonly displays: () => PetDisplay[];
   private initialized = false;
@@ -36,6 +40,7 @@ export class PetWindowController {
   private latest: PetWindowUpdate | null = null;
   private lastAlwaysOnTop: boolean | null = null;
   private lastClickThrough: boolean | null = null;
+  private pendingHover: boolean | null = null;
   private lastClipKey = "";
   private lastStatus: PetRuntimeStatus | null = null;
   private layout: PetProximityLayout | null = null;
@@ -65,14 +70,23 @@ export class PetWindowController {
   }
 
   async setDynamicClickThrough(ignore: boolean): Promise<void> {
-    if (this.disposed || !this.initialized || this.lastClickThrough === ignore) return;
-    this.lastClickThrough = ignore;
+    if (this.disposed || !this.initialized || this.grab || this.pendingDrag) return;
+    if (!this.busy && this.lastClickThrough === ignore) return;
+    // Keep only the latest sample, including a reversal of an in-flight write.
+    this.pendingHover = ignore;
+    if (!this.busy) await this.drainUpdates();
+  }
+
+  private async applyClickThrough(ignore: boolean): Promise<void> {
+    if (this.lastClickThrough === ignore) return;
+    this.lastClickThrough = null;
     try {
       await invoke("set_pet_click_through", { ignore });
     } catch {
       await getCurrentWindow().setIgnoreCursorEvents(ignore);
-      await invoke("polish_pet_window").catch(() => {});
+      await invoke("polish_pet_window");
     }
+    this.lastClickThrough = ignore;
   }
 
   async reportHitRect(rect: LocalClipRect | null): Promise<void> {
@@ -85,6 +99,7 @@ export class PetWindowController {
 
   beginDrag(grab: PhysicalPoint): void {
     if (this.disposed || !this.layout) return;
+    this.pendingHover = null;
     this.grab = grab;
     this.lastDrag = null;
     this.generation++;
@@ -133,13 +148,14 @@ export class PetWindowController {
 
   dispose(): void {
     this.disposed = true;
+    this.pendingHover = null;
     this.grab = null;
     this.pendingDrag = this.pending = null;
     this.generation++;
   }
 
-  // Serialize native size and position writes. Mouse moves can arrive faster
-  // than WebView IPC replies, so keep only the latest target during a drag.
+  // Geometry and click-through share a single writer. Finish the final snap
+  // before accepting hit tests for the new position.
   private async drainUpdates(): Promise<void> {
     this.busy = true;
     try {
@@ -147,22 +163,32 @@ export class PetWindowController {
         if (this.pendingDrag && this.latest) {
           const target = this.pendingDrag;
           this.pendingDrag = null;
+          if (this.lastClickThrough !== false) await this.applyClickThrough(false);
+          if (this.disposed) break;
           await this.moveFrame({
             position: target.position, physicalSize: target.size, display: target.display,
             displays: this.displays(), edge: target.placement.edge, mode: this.latest.state.mode,
           });
           continue;
         }
-        if (this.grab || !this.pending) break;
-        const update = this.pending;
-        this.pending = null;
-        await this.apply(update, this.generation);
+        if (this.grab) break;
+        if (this.pending) {
+          const update = this.pending;
+          this.pending = null;
+          await this.apply(update, this.generation);
+          continue;
+        }
+        if (this.pendingHover === null) break;
+        const ignore = this.pendingHover;
+        this.pendingHover = null;
+        await this.applyClickThrough(ignore);
       }
     } catch (error) {
       console.error("Failed to update the pet window", error);
     } finally {
       this.busy = false;
-      if (!this.disposed && (this.pendingDrag || (this.pending && !this.grab))) {
+      const waiting = this.pending || this.pendingHover !== null;
+      if (!this.disposed && (this.pendingDrag || (!this.grab && waiting))) {
         void this.drainUpdates();
       }
     }
@@ -183,6 +209,9 @@ export class PetWindowController {
     if (resize || previous?.position.x !== position.x || previous?.position.y !== position.y) {
       await move();
     }
+    // Any hover received before the move completed used the previous frame.
+    // Let the next cursor poll decide whether the new location is transparent.
+    this.pendingHover = null;
     this.layout = layout;
   }
 
@@ -214,6 +243,11 @@ export class PetWindowController {
       petSlideOffset(placement.edge, status, size, state.exposedPx * scale, standing);
     const target = offsetFor(runtime.status);
     const oldStatus = this.lastStatus;
+    // Speech does not change the hit target. If tao rewrites the style during
+    // a topmost update, restore the actual hover decision, not the default.
+    const keepInput = oldStatus === runtime.status ||
+      (followsModelHover(oldStatus) && followsModelHover(runtime.status));
+    const ignore = keepInput ? this.lastClickThrough ?? runtime.clickThrough : runtime.clickThrough;
     const previous = this.layout;
     const sameEdge = previous?.display.id === display.id &&
       previous.edge === placement.edge && previous.mode === state.mode;
@@ -242,10 +276,8 @@ export class PetWindowController {
       this.initialized = true;
       if (token !== this.generation) return;
     }
-    if (this.lastClickThrough === null || oldStatus !== runtime.status) {
-      await this.setDynamicClickThrough(runtime.clickThrough);
-      if (token !== this.generation) return;
-    }
+    await this.applyClickThrough(ignore);
+    if (token !== this.generation) return;
     this.lastStatus = runtime.status;
     if (animate) {
       const duration = peek ? desktopWindowDefaults.peekSlideDurationMs : desktopWindowDefaults.slideDurationMs;
