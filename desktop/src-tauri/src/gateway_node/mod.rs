@@ -139,7 +139,8 @@ enum ClientCommand {
         text: String,
         respond_to: oneshot::Sender<Result<NodeEnvelope, String>>,
     },
-    PluginCall {
+    PluginRequest {
+        method: &'static str,
         payload: Value,
         respond_to: oneshot::Sender<Result<NodeEnvelope, String>>,
     },
@@ -269,18 +270,22 @@ impl GatewayNodeManager {
             .map_err(|_| "node.input.submit response channel closed".to_string())?
     }
 
-    async fn plugin_call(&self, payload: Value) -> Result<NodeEnvelope, String> {
+    async fn plugin_request(
+        &self,
+        method: &'static str,
+        payload: Value,
+    ) -> Result<NodeEnvelope, String> {
         if !self.status.lock().await.registered {
             return Err("gateway node is not registered".to_string());
         }
         let tx = self.inner.lock().await.tx.clone()
             .ok_or_else(|| "gateway node is not running".to_string())?;
         let (respond_to, response) = oneshot::channel();
-        tx.send(ClientCommand::PluginCall { payload, respond_to }).await
+        tx.send(ClientCommand::PluginRequest { method, payload, respond_to }).await
             .map_err(|_| "gateway node command loop closed".to_string())?;
         timeout(Duration::from_secs(20), response).await
-            .map_err(|_| "plugin call timed out; refresh before retrying".to_string())?
-            .map_err(|_| "plugin response channel closed".to_string())?
+            .map_err(|_| format!("{method} timed out; refresh before retrying"))?
+            .map_err(|_| format!("{method} response channel closed"))?
     }
 
     async fn complete_capability(&self, result: CapabilityExecutionResult) -> Result<(), String> {
@@ -339,7 +344,14 @@ pub async fn gateway_node_complete_capability(
 pub async fn gateway_node_plugin_call(
     state: State<'_, GatewayNodeManager>, payload: Value,
 ) -> Result<NodeEnvelope, String> {
-    state.plugin_call(payload).await
+    state.plugin_request("plugin.service.call", payload).await
+}
+
+#[tauri::command]
+pub async fn gateway_node_plugin_page_fetch(
+    state: State<'_, GatewayNodeManager>, payload: Value,
+) -> Result<NodeEnvelope, String> {
+    state.plugin_request("plugin.page.fetch", payload).await
 }
 
 async fn client_loop(
@@ -383,7 +395,7 @@ async fn client_loop(
                 match command {
                     Some(ClientCommand::Stop) | None => break,
                     Some(ClientCommand::SubmitInput { respond_to, .. })
-                    | Some(ClientCommand::PluginCall { respond_to, .. }) => {
+                    | Some(ClientCommand::PluginRequest { respond_to, .. }) => {
                         let _ = respond_to.send(Err("gateway node is reconnecting".to_string()));
                     }
                 }
@@ -500,9 +512,9 @@ async fn run_once(
                         let _ = write.close().await;
                         return Ok(RunExit::Stopped);
                     }
-                    Some(ClientCommand::PluginCall { payload, respond_to }) => {
+                    Some(ClientCommand::PluginRequest { method, payload, respond_to }) => {
                         let request_id = next_request_id("plugin");
-                        let request = build_request("plugin.service.call", request_id.clone(), Some(payload));
+                        let request = build_request(method, request_id.clone(), Some(payload));
                         pending.insert(request_id.clone(), respond_to);
                         if let Err(error) = send_envelope(&mut write, &request).await {
                             if let Some(respond_to) = pending.remove(&request_id) {
@@ -583,7 +595,7 @@ async fn wait_for_register_response(
                         return Err("gateway node stopped before registration completed".to_string());
                     }
                     Some(ClientCommand::SubmitInput { respond_to, .. })
-                    | Some(ClientCommand::PluginCall { respond_to, .. }) => {
+                    | Some(ClientCommand::PluginRequest { respond_to, .. }) => {
                         let _ = respond_to.send(Err("gateway node is not registered".to_string()));
                     }
                 }

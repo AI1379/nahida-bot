@@ -1,6 +1,7 @@
 mod computer_use;
 mod desktop_context;
 mod gateway_node;
+mod global_hotkeys;
 mod motion_dataset;
 mod pet_displays;
 #[cfg(windows)]
@@ -8,13 +9,91 @@ mod pet_mouse_hook;
 mod remote_control;
 mod secure_storage;
 
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrayLabels {
+    pomodoro_toggle: &'static str,
+    pomodoro_pause: &'static str,
+    pomodoro_pause_enabled: bool,
+    quiet: &'static str,
+}
+
+fn format_tray_labels(
+    pomodoro_phase: Option<&str>,
+    pomodoro_paused: bool,
+    quiet: bool,
+) -> TrayLabels {
+    let active = matches!(pomodoro_phase, Some("working" | "breaking"));
+    let pomodoro_toggle = match pomodoro_phase {
+        Some("working") => "停止专注",
+        Some("breaking") => "停止计时",
+        _ => "开始专注",
+    };
+    let pomodoro_pause = match (pomodoro_phase, pomodoro_paused) {
+        (Some("breaking"), true) => "继续休息",
+        (Some("breaking"), false) => "暂停休息",
+        (Some("working"), true) => "继续专注",
+        _ => "暂停专注",
+    };
+    let quiet_label = if quiet {
+        "通知勿扰：开启"
+    } else {
+        "通知勿扰：关闭"
+    };
+    TrayLabels {
+        pomodoro_toggle,
+        pomodoro_pause,
+        pomodoro_pause_enabled: active,
+        quiet: quiet_label,
+    }
+}
+
+struct TrayMenuState {
+    pomodoro: MenuItem<tauri::Wry>,
+    pomodoro_pause: MenuItem<tauri::Wry>,
+    quiet: MenuItem<tauri::Wry>,
+}
+
+impl TrayMenuState {
+    fn apply(
+        &self,
+        pomodoro_phase: Option<&str>,
+        pomodoro_paused: Option<bool>,
+        quiet: Option<bool>,
+    ) {
+        if let Some(phase) = pomodoro_phase {
+            let labels = format_tray_labels(
+                Some(phase),
+                pomodoro_paused.unwrap_or(false),
+                quiet.unwrap_or(false),
+            );
+            let _ = self.pomodoro.set_text(labels.pomodoro_toggle);
+            let _ = self.pomodoro_pause.set_text(labels.pomodoro_pause);
+            let _ = self.pomodoro_pause.set_enabled(labels.pomodoro_pause_enabled);
+        }
+        if let Some(is_quiet) = quiet {
+            let labels = format_tray_labels(None, false, is_quiet);
+            let _ = self.quiet.set_text(labels.quiet);
+        }
+    }
+}
 
 #[tauri::command]
 fn runtime_mode() -> &'static str {
     "mock"
+}
+
+#[tauri::command]
+fn update_tray_state(
+    state: tauri::State<'_, TrayMenuState>,
+    pomodoro_phase: Option<String>,
+    pomodoro_paused: Option<bool>,
+    quiet: Option<bool>,
+) {
+    state.apply(pomodoro_phase.as_deref(), pomodoro_paused, quiet);
 }
 
 /// Remove the latent caption styles from the pet window.
@@ -117,12 +196,12 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
-fn emit_pet_command(app: &tauri::AppHandle, command_type: &str) {
-    let _ = app.emit_to(
-        "main",
-        "nahida://desktop/pet-command",
-        serde_json::json!({ "type": command_type }),
-    );
+pub(crate) fn emit_pet_command(app: &tauri::AppHandle, command_type: &str) {
+    emit_pet_command_payload(app, serde_json::json!({ "type": command_type }));
+}
+
+fn emit_pet_command_payload(app: &tauri::AppHandle, payload: serde_json::Value) {
+    let _ = app.emit_to("main", "nahida://desktop/pet-command", payload);
 }
 
 /// Match tao's pair of click-through flags without triggering its
@@ -245,6 +324,111 @@ fn set_pet_hit_rect(
     let _ = (left, top, right, bottom);
 }
 
+fn toggle_tray_quiet(app: &tauri::AppHandle) {
+    let next = !desktop_context::is_quiet(app);
+    if let Err(error) = desktop_context::set_quiet(app, next) {
+        eprintln!("Failed to save notification quiet mode: {error}");
+        return;
+    }
+    if let Some(tray_state) = app.try_state::<TrayMenuState>() {
+        tray_state.apply(None, None, Some(next));
+    }
+    emit_pet_command_payload(
+        app,
+        serde_json::json!({ "type": "sync_quiet", "quiet": next }),
+    );
+}
+
+fn handle_tray_menu_event(app: &tauri::AppHandle, id: &str) {
+    match id {
+        "show-main" => show_main_window(app),
+        "show-pet" => emit_pet_command(app, "emerge"),
+        "chat" => emit_pet_command(app, "enter_chat"),
+        "hide-pet" => emit_pet_command(app, "retreat"),
+        "pomodoro" => emit_pet_command(app, "toggle_pomodoro"),
+        "pomodoro-pause" => emit_pet_command(app, "toggle_pomodoro_pause"),
+        "toggle-quiet" => toggle_tray_quiet(app),
+        "quit" => app.exit(0),
+        _ => {}
+    }
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let initial_quiet = desktop_context::is_quiet(app.handle());
+    let initial_labels = format_tray_labels(None, false, initial_quiet);
+    let show_main = MenuItem::with_id(app, "show-main", "打开主窗口", true, None::<&str>)?;
+    let show_pet = MenuItem::with_id(app, "show-pet", "唤出桌宠", true, None::<&str>)?;
+    let chat = MenuItem::with_id(app, "chat", "打开对话", true, None::<&str>)?;
+    let hide_pet = MenuItem::with_id(app, "hide-pet", "收起桌宠", true, None::<&str>)?;
+    let sep_pet = PredefinedMenuItem::separator(app)?;
+    let pomodoro = MenuItem::with_id(
+        app,
+        "pomodoro",
+        initial_labels.pomodoro_toggle,
+        true,
+        None::<&str>,
+    )?;
+    let pomodoro_pause = MenuItem::with_id(
+        app,
+        "pomodoro-pause",
+        initial_labels.pomodoro_pause,
+        initial_labels.pomodoro_pause_enabled,
+        None::<&str>,
+    )?;
+    let toggle_quiet = MenuItem::with_id(
+        app,
+        "toggle-quiet",
+        initial_labels.quiet,
+        true,
+        None::<&str>,
+    )?;
+    let sep_quit = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+
+    app.manage(TrayMenuState {
+        pomodoro: pomodoro.clone(),
+        pomodoro_pause: pomodoro_pause.clone(),
+        quiet: toggle_quiet.clone(),
+    });
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_main,
+            &show_pet,
+            &chat,
+            &hide_pet,
+            &sep_pet,
+            &pomodoro,
+            &pomodoro_pause,
+            &toggle_quiet,
+            &sep_quit,
+            &quit,
+        ],
+    )?;
+    let mut tray = TrayIconBuilder::with_id("nahida-tray")
+        .tooltip("Nahida Desktop")
+        .menu(&menu)
+        // Right click opens the menu; left click reopens the main window.
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| handle_tray_menu_event(app, event.id.as_ref()))
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // tokio-tungstenite pulls rustls without a default crypto provider;
@@ -259,9 +443,11 @@ pub fn run() {
         .manage(gateway_node::GatewayNodeManager::default())
         .invoke_handler(tauri::generate_handler![
             runtime_mode,
+            update_tray_state,
             desktop_context::desktop_context_read,
             desktop_context::desktop_context_set_quiet,
             gateway_node::gateway_node_plugin_call,
+            gateway_node::gateway_node_plugin_page_fetch,
             polish_pet_window,
             pet_displays::pet_displays,
             set_pet_click_through,
@@ -295,45 +481,8 @@ pub fn run() {
             }
             #[cfg(windows)]
             pet_mouse_hook::install(app);
-            let show_main = MenuItem::with_id(app, "show-main", "打开主窗口", true, None::<&str>)?;
-            let show_pet = MenuItem::with_id(app, "show-pet", "唤出桌宠", true, None::<&str>)?;
-            let chat = MenuItem::with_id(app, "chat", "打开对话", true, None::<&str>)?;
-            let hide_pet = MenuItem::with_id(app, "hide-pet", "收起桌宠", true, None::<&str>)?;
-            let pomodoro =
-                MenuItem::with_id(app, "pomodoro", "开始 / 暂停专注", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(
-                app,
-                &[&show_main, &show_pet, &chat, &hide_pet, &pomodoro, &quit],
-            )?;
-            let mut tray = TrayIconBuilder::with_id("nahida-tray")
-                .tooltip("Nahida Desktop")
-                .menu(&menu)
-                // Right click opens the menu; left click reopens the main window.
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show-main" => show_main_window(app),
-                    "show-pet" => emit_pet_command(app, "emerge"),
-                    "chat" => emit_pet_command(app, "enter_chat"),
-                    "hide-pet" => emit_pet_command(app, "retreat"),
-                    "pomodoro" => emit_pet_command(app, "toggle_pomodoro"),
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        show_main_window(tray.app_handle());
-                    }
-                });
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            tray.build(app)?;
+            global_hotkeys::install(app);
+            setup_tray(app)?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -362,10 +511,46 @@ pub fn run() {
                     code: None, api, ..
                 } => api.prevent_exit(),
                 RunEvent::Exit => {
+                    global_hotkeys::uninstall();
                     #[cfg(windows)]
                     pet_mouse_hook::uninstall();
                 }
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_tray_labels;
+
+    #[test]
+    fn tray_labels_reflect_idle_working_paused_break_and_quiet_states() {
+        let idle = format_tray_labels(Some("idle"), false, false);
+        assert_eq!(idle.pomodoro_toggle, "开始专注");
+        assert_eq!(idle.pomodoro_pause, "暂停专注");
+        assert!(!idle.pomodoro_pause_enabled);
+        assert_eq!(idle.quiet, "通知勿扰：关闭");
+
+        let working = format_tray_labels(Some("working"), false, true);
+        assert_eq!(working.pomodoro_toggle, "停止专注");
+        assert_eq!(working.pomodoro_pause, "暂停专注");
+        assert!(working.pomodoro_pause_enabled);
+        assert_eq!(working.quiet, "通知勿扰：开启");
+
+        let paused = format_tray_labels(Some("working"), true, false);
+        assert_eq!(paused.pomodoro_toggle, "停止专注");
+        assert_eq!(paused.pomodoro_pause, "继续专注");
+        assert!(paused.pomodoro_pause_enabled);
+
+        let resting = format_tray_labels(Some("breaking"), false, false);
+        assert_eq!(resting.pomodoro_toggle, "停止计时");
+        assert_eq!(resting.pomodoro_pause, "暂停休息");
+        assert!(resting.pomodoro_pause_enabled);
+
+        let paused_break = format_tray_labels(Some("breaking"), true, true);
+        assert_eq!(paused_break.pomodoro_pause, "继续休息");
+        assert!(paused_break.pomodoro_pause_enabled);
+        assert_eq!(paused_break.quiet, "通知勿扰：开启");
+    }
 }

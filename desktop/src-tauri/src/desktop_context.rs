@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 use tauri_plugin_store::StoreExt;
 
 #[derive(Default)]
@@ -10,9 +10,24 @@ pub struct DesktopContext {
     quiet: AtomicBool,
 }
 
+pub fn is_quiet(app: &AppHandle) -> bool {
+    app.state::<DesktopContext>().quiet.load(Ordering::Relaxed)
+}
+
+pub fn set_quiet(app: &AppHandle, quiet: bool) -> Result<(), String> {
+    let store = app.store("desktop-context.json").map_err(|error| error.to_string())?;
+    store.set("quiet", json!(quiet));
+    if let Err(error) = store.save() {
+        store.set("quiet", json!(is_quiet(app)));
+        return Err(error.to_string());
+    }
+    app.state::<DesktopContext>().quiet.store(quiet, Ordering::Relaxed);
+    Ok(())
+}
+
 pub fn snapshot(app: &AppHandle, sequence: u64) -> Value {
     let (locked, activity) = native_presence();
-    let quiet = app.state::<DesktopContext>().quiet.load(Ordering::Relaxed);
+    let quiet = is_quiet(app);
     let visible = ["main", "pet"].iter().any(|label| {
         app.get_webview_window(label)
             .and_then(|window| window.is_focused().ok())
@@ -28,12 +43,8 @@ pub fn desktop_context_read(app: AppHandle) -> Value {
 }
 
 #[tauri::command]
-pub fn desktop_context_set_quiet(app: AppHandle, state: State<'_, DesktopContext>, quiet: bool) -> Result<(), String> {
-    let store = app.store("desktop-context.json").map_err(|error| error.to_string())?;
-    store.set("quiet", json!(quiet));
-    store.save().map_err(|error| error.to_string())?;
-    state.quiet.store(quiet, Ordering::Relaxed);
-    Ok(())
+pub fn desktop_context_set_quiet(app: AppHandle, quiet: bool) -> Result<(), String> {
+    set_quiet(&app, quiet)
 }
 
 pub fn restore(app: &AppHandle) -> Result<(), String> {
