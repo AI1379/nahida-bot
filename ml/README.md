@@ -12,6 +12,13 @@ Isolated offline ML workspace for training, evaluating, and exporting compact lo
 
 ## Quick Start
 
+Run the commands below from the repository root. For personalized training, pass
+`--feedback-jsonl <absolute-path>` to both training and evaluation using the same
+snapshot. Evaluation verifies both partitions against the exported model. Retrain
+older artifacts that lack this fingerprint before reporting held-out metrics.
+Keep feedback and generated model files local because their vocabulary can contain
+fragments of personal conversations.
+
 ```powershell
 # Sync isolated environment under ml/.venv
 uv sync --project ml

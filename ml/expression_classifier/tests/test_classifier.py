@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import math
+import sys
 from pathlib import Path
+
+import pytest
 
 from expression_classifier.dataset import (
     DEFAULT_ADVERSARIAL_EVAL,
     DEFAULT_SEED_CORPUS,
     load_desktop_feedback_samples,
     load_jsonl_samples,
+    split_fingerprint,
 )
+from expression_classifier.evaluate import main as evaluate
 from expression_classifier.features import (
     extract_feature_weights,
     split_contrast_clauses,
@@ -21,6 +26,7 @@ from expression_classifier.taxonomy import EXPRESSION_LABELS
 from expression_classifier.train import (
     CANDIDATES,
     fit_portable_model,
+    load_split,
     samples_to_csr,
 )
 
@@ -133,6 +139,36 @@ def test_artifact_json_roundtrip_preserves_predictions(tmp_path: Path) -> None:
         p2 = reloaded.predict(text)
         assert p1.label == p2.label
         assert math.isclose(p1.confidence, p2.confidence, abs_tol=1e-3)
+
+
+def test_evaluation_requires_the_original_feedback_split(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    feedback = tmp_path / "feedback.jsonl"
+    feedback.write_text(
+        '{"type":"motion_preference","preferenceId":"p1","assistantText":"单独的测试纠正样本",'
+        '"correction":{"emotion":"happy"}}',
+        encoding="utf-8",
+    )
+    train, test = load_split(DEFAULT_SEED_CORPUS, feedback, 0.2, 42)
+    assert sum(s.source == "feedback" for s in train + test) == 1
+    portable, _ = fit_portable_model(
+        train,
+        CANDIDATES[2],
+        temperature=1.0,
+        prune_top_k=None,
+        metadata={"split_fingerprint": split_fingerprint(train, test)},
+    )
+    out = tmp_path / "model.json"
+    portable.save(out)
+    args = ["evaluate", "--model", str(out), "--adversarial", str(tmp_path / "absent")]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit, match="2"):
+        evaluate()
+    assert "Cannot reproduce training split" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", [*args, "--feedback-jsonl", str(feedback)])
+    evaluate()
+    assert "Held-out Stratified Test Split" in capsys.readouterr().out
 
 
 def test_desktop_feedback_loader_respects_retractions(tmp_path: Path) -> None:

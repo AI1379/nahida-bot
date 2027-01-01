@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -120,7 +121,10 @@ def _feedback_record_to_sample(
     pref_id = record.get("preferenceId")
     if isinstance(pref_id, str) and pref_id in retracted_ids:
         return None
-    text = str(record.get("assistantText", "")).strip()
+    raw_text = record.get("assistantText")
+    if not isinstance(raw_text, str):
+        return None
+    text = raw_text.strip()
     correction = record.get("correction")
     if not text or not isinstance(correction, dict):
         return None
@@ -168,3 +172,12 @@ def deduplicate_samples(samples: list[Sample]) -> list[Sample]:
         if existing is None or sample.weight > existing.weight:
             seen[key] = sample
     return list(seen.values())
+
+
+def split_fingerprint(train: list[Sample], test: list[Sample]) -> str:
+    """Identify both partitions without storing user feedback in metadata."""
+    partitions = [
+        [(sample.text, sample.label, sample.weight) for sample in part]
+        for part in (train, test)
+    ]
+    return sha256(json.dumps(partitions, separators=(",", ":")).encode()).hexdigest()

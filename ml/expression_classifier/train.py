@@ -26,6 +26,7 @@ from expression_classifier.dataset import (
     deduplicate_samples,
     load_desktop_feedback_samples,
     load_jsonl_samples,
+    split_fingerprint,
 )
 from expression_classifier.features import (
     FeatureConfig,
@@ -377,6 +378,23 @@ def cross_validate_candidate(
     )
 
 
+def load_split(
+    corpus: Path, feedback: Path | None, test_size: float, seed: int
+) -> tuple[list[Sample], list[Sample]]:
+    """Reproduce the same corpus, corrections and split during evaluation."""
+    samples = load_jsonl_samples(corpus)
+    if feedback is not None:
+        samples.extend(load_desktop_feedback_samples(feedback))
+    samples = deduplicate_samples(samples)
+    train, test = train_test_split(
+        samples,
+        test_size=test_size,
+        stratify=[s.label for s in samples],
+        random_state=seed,
+    )
+    return train, test
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Train and export the local Nahida expression classifier."
@@ -414,25 +432,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    samples = load_jsonl_samples(args.corpus)
-    if args.feedback_jsonl is not None:
-        fb = load_desktop_feedback_samples(args.feedback_jsonl)
-        print(
-            f"Loaded {len(fb)} Desktop feedback corrections from {args.feedback_jsonl}"
-        )
-        samples.extend(fb)
-    samples = deduplicate_samples(samples)
-
-    labels = [s.label for s in samples]
-    train_samples, test_samples = train_test_split(
-        samples,
-        test_size=args.test_size,
-        stratify=labels,
-        random_state=args.seed,
+    train_samples, test_samples = load_split(
+        args.corpus, args.feedback_jsonl, args.test_size, args.seed
     )
 
     print(
-        f"Dataset: {len(samples)} unique samples "
+        f"Dataset: {len(train_samples) + len(test_samples)} unique samples "
         f"(train={len(train_samples)}, held-out test={len(test_samples)})"
     )
     print("\n5-fold Stratified Cross-Validation (on train split):")
@@ -483,6 +488,7 @@ def main() -> None:
         prune_top_k=args.prune_top_k,
         metadata={
             "split_seed": args.seed,
+            "split_fingerprint": split_fingerprint(train_samples, test_samples),
             "test_size": args.test_size,
             "cv_macro_f1": round(best_res.mean_macro_f1, 4),
             "cv_raw_nll": round(best_res.raw_nll, 4),

@@ -21,18 +21,17 @@ from sklearn.metrics import (
     confusion_matrix,
     f1_score,
 )
-from sklearn.model_selection import train_test_split
 
 from expression_classifier.dataset import (
     DEFAULT_ADVERSARIAL_EVAL,
     DEFAULT_SEED_CORPUS,
     Sample,
-    deduplicate_samples,
     load_jsonl_samples,
+    split_fingerprint,
 )
 from expression_classifier.model import PortableExpressionClassifier
 from expression_classifier.taxonomy import EXPRESSION_LABELS
-from expression_classifier.train import DEFAULT_ARTIFACT_PATH
+from expression_classifier.train import DEFAULT_ARTIFACT_PATH, load_split
 
 
 def _print_confusion_matrix(y_true: list[str], y_pred: list[str]) -> None:
@@ -133,8 +132,7 @@ def benchmark_latency(
     print(
         f"\n=== Pure-Python Portable Latency ===\n"
         f"{len(texts) * rounds} predictions in {elapsed_ms:.1f} ms "
-        f"-> {per_utterance_ms:.4f} ms / sentence "
-        f"(Rust will be ~10-20x faster)"
+        f"-> {per_utterance_ms:.4f} ms / sentence"
     )
     return per_utterance_ms
 
@@ -174,6 +172,11 @@ def main() -> None:
         help="Path to seed corpus (reproduces held-out test split).",
     )
     parser.add_argument(
+        "--feedback-jsonl",
+        type=Path,
+        help="The same Desktop feedback snapshot used for training.",
+    )
+    parser.add_argument(
         "--adversarial",
         type=Path,
         default=DEFAULT_ADVERSARIAL_EVAL,
@@ -201,13 +204,16 @@ def main() -> None:
 
     seed = int(model.metadata.get("split_seed", 42))
     test_size = float(model.metadata.get("test_size", 0.20))
-    all_samples = deduplicate_samples(load_jsonl_samples(args.corpus))
-    _, test_samples = train_test_split(
-        all_samples,
-        test_size=test_size,
-        stratify=[s.label for s in all_samples],
-        random_state=seed,
+    train_samples, test_samples = load_split(
+        args.corpus, args.feedback_jsonl, test_size, seed
     )
+    if model.metadata.get("split_fingerprint") != split_fingerprint(
+        train_samples, test_samples
+    ):
+        parser.error(
+            "Cannot reproduce training split. Use the original --corpus and "
+            "--feedback-jsonl snapshots or retrain the model."
+        )
 
     evaluate_split(
         model,
@@ -225,6 +231,11 @@ def main() -> None:
 
     if args.adversarial.exists():
         adv_samples = load_jsonl_samples(args.adversarial, default_source="adversarial")
+        seen = {" ".join(s.text.lower().split()) for s in train_samples}
+        if any(" ".join(s.text.lower().split()) in seen for s in adv_samples):
+            parser.error("Adversarial samples overlap the training split.")
+        if not adv_samples:
+            parser.error("The adversarial corpus is empty.")
         evaluate_split(
             model,
             "Unseen Adversarial & OOD Benchmark (with neutral fallback)",
