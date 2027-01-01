@@ -13,6 +13,7 @@ from nahida_bot.gateway.node_protocol.schemas import (
 from nahida_bot.gateway.node_protocol.sessions import NodeSession, NodeSessionState
 from nahida_bot.gateway.services.desktop_delivery import DesktopDeliveryService
 from nahida_bot.gateway.services.node_registry import NodeRegistry
+from nahida_bot.plugins.manager import PluginState
 from nahida_bot.plugins.services import PluginServiceRegistry, ServiceEntry
 from nahida_bot_sdk.services import PluginServiceContext
 
@@ -118,3 +119,122 @@ async def test_transport_filters_other_actors_and_expired_context():
     )
     assert not result["ok"]
     invoker.invoke.assert_not_called()
+
+
+async def test_plugin_page_fetch_validates_target_and_enabled_state(tmp_path):
+    plugin_dir = tmp_path / "demo"
+    plugin_dir.mkdir()
+    (plugin_dir / "desktop.html").write_text("<main>desktop</main>", encoding="utf-8")
+    (plugin_dir / "admin.html").write_text("<main>admin</main>", encoding="utf-8")
+    (tmp_path / "escape.html").write_text("<main>escape</main>", encoding="utf-8")
+
+    record = SimpleNamespace(
+        state=PluginState.ENABLED,
+        plugin_dir=plugin_dir,
+        manifest=SimpleNamespace(
+            id="demo.plugin",
+            name="Demo Plugin",
+            contributes=SimpleNamespace(
+                pages=[
+                    SimpleNamespace(
+                        id="main",
+                        target="desktop.main",
+                        entry="desktop.html",
+                        title="Demo Main",
+                    ),
+                    SimpleNamespace(
+                        id="admin",
+                        target="webui.admin",
+                        entry="admin.html",
+                        title="Admin",
+                    ),
+                    SimpleNamespace(
+                        id="escape",
+                        target="desktop.main",
+                        entry="../escape.html",
+                        title="Escape",
+                    ),
+                ]
+            ),
+        ),
+    )
+    manager = SimpleNamespace(
+        get_record=lambda plugin_id: record if plugin_id == "demo.plugin" else None
+    )
+    session = NodeSession(
+        "session",
+        "pc",
+        node_type="desktop",
+        state=NodeSessionState.ONLINE,
+        actor_account_key="milky:user:123",
+    )
+    dispatcher = NodeDispatcher(session)
+    register_plugin_handlers(dispatcher, None, manager)
+
+    ok_result = await dispatcher.handle_inbound(
+        build_request(
+            "plugin.page.fetch",
+            "1",
+            {"plugin_id": "demo.plugin", "page_id": "main"},
+        )
+    )
+    assert ok_result.ok
+    assert ok_result.payload["html"] == "<main>desktop</main>"
+    for request_id, content, reason in (
+        ("large", b"x" * (1024 * 1024 + 1), "1 MiB"),
+        ("encoding", b"\xff", "UTF-8"),
+    ):
+        (plugin_dir / "desktop.html").write_bytes(content)
+        result = await dispatcher.handle_inbound(
+            build_request(
+                "plugin.page.fetch",
+                request_id,
+                {"plugin_id": "demo.plugin", "page_id": "main"},
+            )
+        )
+        assert not result.ok and result.error is not None
+        assert result.error.code == "plugin_page_error"
+        assert reason in result.error.message
+    (plugin_dir / "desktop.html").write_bytes(b"<main>desktop</main>")
+    assert ok_result.payload["target"] == "desktop.main"
+
+    admin_result = await dispatcher.handle_inbound(
+        build_request(
+            "plugin.page.fetch",
+            "2",
+            {"plugin_id": "demo.plugin", "page_id": "admin"},
+        )
+    )
+    assert not admin_result.ok
+    assert admin_result.error is not None
+    assert admin_result.error.code == "plugin_page_error"
+
+    escape_result = await dispatcher.handle_inbound(
+        build_request(
+            "plugin.page.fetch",
+            "3",
+            {"plugin_id": "demo.plugin", "page_id": "escape"},
+        )
+    )
+    assert not escape_result.ok
+
+    record.state = PluginState.DISABLED
+    disabled_result = await dispatcher.handle_inbound(
+        build_request(
+            "plugin.page.fetch",
+            "4",
+            {"plugin_id": "demo.plugin", "page_id": "main"},
+        )
+    )
+    assert not disabled_result.ok
+
+    record.state = PluginState.ENABLED
+    session.node_type = "mobile"
+    wrong_node_result = await dispatcher.handle_inbound(
+        build_request(
+            "plugin.page.fetch",
+            "5",
+            {"plugin_id": "demo.plugin", "page_id": "main"},
+        )
+    )
+    assert not wrong_node_result.ok

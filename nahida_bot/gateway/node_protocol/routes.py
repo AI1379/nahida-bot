@@ -247,7 +247,11 @@ async def node_websocket(websocket: WebSocket) -> None:
     )
 
     manager = getattr(getattr(app.state, "application", None), "plugin_manager", None)
-    register_plugin_handlers(dispatcher, getattr(manager, "service_registry", None))
+    register_plugin_handlers(
+        dispatcher,
+        getattr(manager, "service_registry", None),
+        plugin_manager=manager,
+    )
 
     heartbeat_task = asyncio.create_task(
         _heartbeat_loop(
