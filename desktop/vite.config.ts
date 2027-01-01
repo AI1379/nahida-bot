@@ -186,18 +186,19 @@ function live2DModelServer(): Plugin {
     configurePreviewServer(server) {
       server.middlewares.use("/live2d_model", serveLive2DModel);
     },
-    closeBundle() {
-      copyLive2DModelsForBuild();
+    writeBundle({ dir }) {
+      // Honor Vite's resolved output directory, including isolated builds.
+      if (dir) copyLive2DModelsForBuild(dir);
     },
   };
 }
 
-function copyLive2DModelsForBuild(): void {
+function copyLive2DModelsForBuild(outputDir: string): void {
   if (!existsSync(modelRoot)) {
     throw new Error(`Live2D model root does not exist: ${modelRoot}`);
   }
 
-  const destination = resolve(buildOutputRoot, "live2d_model");
+  const destination = resolve(outputDir, "live2d_model");
   mkdirSync(destination, { recursive: true });
   cpSync(modelRoot, destination, {
     recursive: true,
