@@ -356,3 +356,137 @@ async def test_desktop_cannot_call_transport_or_submit_arbitrary_notifications(h
         await call(host, "host.desktop:v1", "deliver", {})
     with pytest.raises(PermissionError):
         await call(host, "notification-router:notifications.v1", "submit", {})
+
+
+async def test_brief_generate_is_idempotent_unless_forced_and_preserves_submitted(host):
+    from zoneinfo import ZoneInfo
+
+    local_today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    await create_task(host, title="第一项任务", planned_on=local_today)
+
+    first = await call(host, "daily-brief:briefs.v1", "generate", {})
+    assert first["generated"] is True
+    assert "第一项任务" in first["brief"]["body"]
+    assert first["brief"]["submitted"] is False
+
+    repeated = await call(host, "daily-brief:briefs.v1", "generate", {})
+    assert repeated["generated"] is False
+    assert repeated["brief"]["created_at"] == first["brief"]["created_at"]
+
+    brief_plugin = instance(host, "daily-brief")
+    brief_key = brief_plugin.brief_key(
+        OWNER, datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    )
+    stored = await brief_plugin.api.plugin_data_get(brief_key)
+    await brief_plugin.api.plugin_data_compare_and_set(
+        brief_key, stored, {**stored, "submitted": True}
+    )
+
+    await create_task(
+        host, title="第二项任务", planned_on=local_today, operation_id="create-2"
+    )
+    forced = await call(host, "daily-brief:briefs.v1", "generate", {"force": True})
+    assert forced["generated"] is True
+    assert "第一项任务" in forced["brief"]["body"]
+    assert "第二项任务" in forced["brief"]["body"]
+    assert forced["brief"]["submitted"] is True
+
+    with pytest.raises(ValueError, match="Unknown generate arguments"):
+        await call(host, "daily-brief:briefs.v1", "generate", {"extra": 1})
+    with pytest.raises(ValueError, match="boolean"):
+        await call(host, "daily-brief:briefs.v1", "generate", {"force": "yes"})
+
+
+async def test_manual_brief_stays_stable_until_router_receipt_is_saved(
+    host, monkeypatch
+):
+    from zoneinfo import ZoneInfo
+
+    plugin = instance(host, "daily-brief")
+    preferences = BriefPreferences(enabled=True)
+    now = datetime.now(ZoneInfo(preferences.timezone)).replace(hour=8, minute=1)
+    service = "daily-brief:briefs.v1"
+    await call(host, service, "generate")
+    refreshed = await call(host, service, "generate", {"force": True})
+    assert refreshed["generated"]
+    original = plugin.api.call_plugin_service
+
+    async def lose_receipt(*args, **kwargs):
+        await original(*args, **kwargs)
+        raise TimeoutError("lost receipt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plugin.api, "call_plugin_service", lose_receipt)
+        with pytest.raises(TimeoutError, match="lost receipt"):
+            await plugin.run_due(OWNER, preferences, now)
+    with pytest.raises(ValueError, match="delivery is pending"):
+        await call(host, service, "generate", {"force": True})
+    await plugin.run_due(OWNER, preferences, now)
+    assert (await call(host, service, "today"))["brief"]["submitted"] is True
+    assert (await call(host, service, "generate", {"force": True}))["generated"]
+    items = (await call(host, "notification-router:notifications.v1", "list"))["items"]
+    assert len(items) == 1
+    assert items[0]["request"]["body"] == refreshed["brief"]["body"]
+
+
+async def test_brief_history_returns_descending_scoped_records(host):
+    from datetime import date
+
+    brief_plugin = instance(host, "daily-brief")
+    for day_str in ("2026-10-28", "2026-10-30", "2026-10-29"):
+        key = brief_plugin.brief_key(OWNER, date.fromisoformat(day_str))
+        await brief_plugin.api.plugin_data_compare_and_set(
+            key,
+            None,
+            {
+                "owner": OWNER,
+                "date": day_str,
+                "body": f"body-{day_str}",
+                "created_at": f"{day_str}T00:00:00+00:00",
+                "expires_at": f"{day_str}T03:00:00+00:00",
+                "submitted": True,
+            },
+        )
+    other_key = brief_plugin.brief_key(OTHER, date(2026, 10, 31))
+    await brief_plugin.api.plugin_data_compare_and_set(
+        other_key,
+        None,
+        {
+            "owner": OTHER,
+            "date": "2026-10-31",
+            "body": "other-body",
+            "created_at": "2026-10-31T00:00:00+00:00",
+            "expires_at": "2026-10-31T03:00:00+00:00",
+            "submitted": True,
+        },
+    )
+
+    history = await call(host, "daily-brief:briefs.v1", "history", {"limit": 2})
+    assert [item["date"] for item in history["items"]] == ["2026-10-30", "2026-10-29"]
+
+    for bad_limit in (0, 31, True, "5"):
+        with pytest.raises(ValueError, match="limit"):
+            await call(host, "daily-brief:briefs.v1", "history", {"limit": bad_limit})
+
+
+async def test_todo_surface_formats_due_at_in_local_time(host):
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("Asia/Shanghai")
+    now_local = datetime.now(tz).replace(hour=18, minute=30, second=0, microsecond=0)
+    due_utc = now_local.astimezone(UTC).isoformat()
+    await create_task(
+        host,
+        title="提交周报",
+        planned_on=None,
+        due_at=due_utc,
+        operation_id="due-at-1",
+    )
+    plugin = instance(host, "todo")
+    view = await plugin.surface(
+        DesktopSurfaceContext(node_id="pc", actor_account_key=OWNER)
+    )
+    assert view is not None
+    assert len(view.items) == 1
+    assert view.items[0].detail == f"截止 {now_local:%m-%d %H:%M}"
+    assert "T" not in view.items[0].detail

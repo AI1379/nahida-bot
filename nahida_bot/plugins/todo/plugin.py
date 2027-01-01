@@ -124,7 +124,7 @@ class TodoPlugin(Plugin):
             items=[
                 DesktopSurfaceItem(
                     text=t.title[:200],
-                    detail=f"截止 {t.due_at.isoformat()}"
+                    detail=f"截止 {t.due_at.astimezone(self.timezone):%m-%d %H:%M}"
                     if t.due_at
                     else f"截止 {t.due_date}"
                     if t.due_date

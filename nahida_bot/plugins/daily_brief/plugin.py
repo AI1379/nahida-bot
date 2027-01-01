@@ -62,27 +62,108 @@ class DailyBriefPlugin(Plugin):
         key = f"preferences:{owner_key(context.actor_account_key)}"
         stored = await self.api.plugin_data_get(key)
         if operation in ("preferences", "configure"):
-            preferences = BriefPreferences.model_validate(
-                {**((stored or {}).get("preferences", {})), **arguments}
+            return await self._handle_preferences(
+                operation, key, stored, arguments, context.actor_account_key
             )
-            if operation == "configure":
-                value = {
-                    "owner": context.actor_account_key,
-                    "preferences": preferences.model_dump(),
-                }
-                if not await self.api.plugin_data_compare_and_set(key, stored, value):
-                    raise ValueError("Preferences changed; retry")
-            return preferences.model_dump()
+        preferences = BriefPreferences.model_validate(
+            (stored or {}).get("preferences", {})
+        )
         if operation == "today":
-            preferences = BriefPreferences.model_validate(
-                (stored or {}).get("preferences", {})
-            )
             day = datetime.now(ZoneInfo(preferences.timezone)).date()
             value = await self.api.plugin_data_get(
                 self.brief_key(context.actor_account_key, day)
             )
             return {"brief": value}
+        if operation == "generate":
+            return await self._handle_generate(
+                arguments, context.actor_account_key, preferences
+            )
+        if operation == "history":
+            return await self._handle_history(arguments, context.actor_account_key)
         raise ValueError("Unknown briefing operation")
+
+    async def _handle_preferences(
+        self,
+        operation: str,
+        key: str,
+        stored: Any,
+        arguments: dict[str, Any],
+        owner: str,
+    ) -> dict[str, Any]:
+        preferences = BriefPreferences.model_validate(
+            {**((stored or {}).get("preferences", {})), **arguments}
+        )
+        if operation == "configure":
+            value = {"owner": owner, "preferences": preferences.model_dump()}
+            if not await self.api.plugin_data_compare_and_set(key, stored, value):
+                raise ValueError("Preferences changed; retry")
+        return preferences.model_dump()
+
+    async def _handle_generate(
+        self,
+        arguments: dict[str, Any],
+        owner: str,
+        preferences: BriefPreferences,
+    ) -> dict[str, Any]:
+        if set(arguments) - {"force"}:
+            raise ValueError("Unknown generate arguments")
+        force = arguments.get("force", False)
+        if not isinstance(force, bool):
+            raise ValueError("force must be a boolean")
+        now = datetime.now(UTC)
+        local_day = now.astimezone(ZoneInfo(preferences.timezone)).date()
+        brief_key = self.brief_key(owner, local_day)
+        existing = await self.api.plugin_data_get(brief_key)
+        if existing is not None and not force:
+            return {"brief": existing, "generated": False}
+        # A scheduled snapshot can already be in the router even if we have
+        # not persisted its receipt yet. Its key must keep the same payload.
+        if existing and not existing["submitted"] and not existing.get("draft"):
+            raise ValueError("Brief delivery is pending; retry after submission")
+        _, expiry = preferences.window(now)
+        body = await self.build_body(owner, local_day, timezone=preferences.timezone)
+        proposed = {
+            "owner": owner,
+            "date": local_day.isoformat(),
+            "body": body,
+            "created_at": now.isoformat(),
+            "expires_at": expiry.isoformat(),
+            "submitted": bool(existing.get("submitted")) if existing else False,
+        }
+        if not proposed["submitted"]:
+            proposed["draft"] = True
+        if not await self.api.plugin_data_compare_and_set(
+            brief_key, existing, proposed
+        ):
+            saved = await self.api.plugin_data_get(brief_key)
+            return {"brief": saved, "generated": False}
+        self.refresh()
+        return {"brief": proposed, "generated": True}
+
+    async def _handle_history(
+        self, arguments: dict[str, Any], owner: str
+    ) -> dict[str, Any]:
+        if set(arguments) - {"limit"}:
+            raise ValueError("Unknown history arguments")
+        raw_limit = arguments.get("limit", 14)
+        if (
+            isinstance(raw_limit, bool)
+            or not isinstance(raw_limit, int)
+            or not 1 <= raw_limit <= 30
+        ):
+            raise ValueError("limit must be an integer between 1 and 30")
+        prefix = f"brief:{owner_key(owner)}:"
+        records = await self.api.plugin_data_list(prefix)
+        briefs = sorted(
+            (
+                item
+                for item in records.values()
+                if isinstance(item, dict) and item.get("owner") == owner
+            ),
+            key=lambda item: str(item.get("date", "")),
+            reverse=True,
+        )
+        return {"items": briefs[:raw_limit]}
 
     @staticmethod
     def brief_key(owner: str, day: date) -> str:
@@ -127,6 +208,14 @@ class DailyBriefPlugin(Plugin):
             raise RuntimeError("Brief storage did not retain the snapshot")
         if brief["submitted"]:
             return
+        if brief.get("draft"):
+            # Freeze a manually generated brief before the first attempt. A
+            # simultaneous refresh that wins this CAS is picked up next tick.
+            frozen = {**brief, "expires_at": expiry.isoformat()}
+            del frozen["draft"]
+            if not await self.api.plugin_data_compare_and_set(key, brief, frozen):
+                return
+            brief = frozen
         # Durable reconciliation across plugin stores: a restart between these
         # writes resubmits the same immutable key/content to the router.
         await self.api.call_plugin_service(
