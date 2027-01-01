@@ -1,0 +1,19 @@
+[project]
+name = "nahida-ml"
+version = "0.1.0"
+description = "Offline training and evaluation pipelines for Nahida Desktop local models"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0.0",
+    "scikit-learn>=1.6.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.4.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["expression_classifier/tests"]
+addopts = ["-ra", "-q"]
