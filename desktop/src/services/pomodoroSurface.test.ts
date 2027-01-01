@@ -33,4 +33,27 @@ describe("surfaceFromPomodoroState", () => {
       },
     });
   });
+
+  it("projects a paused timer as a warning badge without an active deadline", () => {
+    expect(
+      surfaceFromPomodoroState({
+        phase: "working",
+        paused: true,
+        round: 1,
+        totalRounds: 3,
+        startedAt: "2026-08-30T00:00:00.000Z",
+        expiresAt: null,
+        remainingSeconds: 615,
+      }),
+    ).toMatchObject({
+      kind: "badge",
+      view: {
+        title: "专注",
+        status: "已暂停",
+        detail: "10:15 · 1/3",
+        expiresAt: "",
+        tone: "warning",
+      },
+    });
+  });
 });

@@ -41,8 +41,12 @@ export type PetWindowCommand =
   | { type: "transition_done"; phase: "emerge" | "retreat" }
   /** The model was double-clicked while interactive; raise the main window. */
   | { type: "open_main_window" }
-  /** Toggle the built-in Pomodoro focus session from the system tray. */
+  /** Start or stop the built-in Pomodoro focus session from the system tray. */
   | { type: "toggle_pomodoro" }
+  /** Pause or resume an active Pomodoro focus session from the system tray. */
+  | { type: "toggle_pomodoro_pause" }
+  /** Sync notification quiet mode changed from the native system tray. */
+  | { type: "sync_quiet"; quiet: boolean }
   | { type: "set_placement_mode"; mode: PetPlacementMode }
   | { type: "place_pet"; displayId: string; placement: PetPlacement; bind: boolean }
   /** Persist a dragged edge offset or edge switch initiated from the pet window. */

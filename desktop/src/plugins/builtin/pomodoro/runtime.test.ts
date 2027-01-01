@@ -41,9 +41,19 @@ describe("Pomodoro Desktop plugin", () => {
     );
 
     expect(record.status).toBe("active");
+    expect(host.todayWidgets()).toHaveLength(1);
+    expect(host.headerWidgets()).toHaveLength(1);
     expect(host.invokeAction(POMODORO_PLUGIN_ID, "start")).toMatchObject({
       ok: true,
       result: { applied: "start" },
+    });
+    expect(host.invokeAction(POMODORO_PLUGIN_ID, "pause")).toMatchObject({
+      ok: true,
+      result: { applied: "pause", state: { phase: "working", paused: true } },
+    });
+    expect(host.invokeAction(POMODORO_PLUGIN_ID, "resume")).toMatchObject({
+      ok: true,
+      result: { applied: "resume", state: { phase: "working", paused: false } },
     });
     expect(upsertSurface).toHaveBeenCalledWith(
       expect.objectContaining({

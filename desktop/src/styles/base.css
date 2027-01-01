@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "./globals.css";
 @import "./layout.css";
+@import "./today.css";
 @import "./stage.css";
 @import "./live2d-debug.css";
 @import "./motion-feedback.css";

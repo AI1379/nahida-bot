@@ -15,6 +15,7 @@ import {
 } from "@/config/desktopRuntimeDefaults";
 
 export type PerformanceMode = "power_saver" | "balanced" | "active";
+export type ThemePreference = "system" | "light" | "dark";
 export type PetWindowEdge = "left" | "right" | "top" | "bottom";
 export type PetPlacementMode = "dock" | "stand";
 export interface PetPlacement {
@@ -123,6 +124,7 @@ export interface LocalDesktopConfig {
   modelConfigs: Record<string, ModelMappingConfig>;
   windowState: DesktopWindowState;
   performanceMode: PerformanceMode;
+  themePreference: ThemePreference;
   ttsSettings: TtsSettings;
   petTriggers: PetTriggerSettings;
   motionDataCollectionEnabled: boolean;
@@ -176,6 +178,7 @@ export function createDefaultLocalDesktopConfig(
       interactionMode: desktopWindowDefaults.interactionMode,
     },
     performanceMode: desktopWindowDefaults.performanceMode,
+    themePreference: "system",
     ttsSettings: { ...ttsDefaults },
     petTriggers: { ...petTriggerDefaults },
     motionDataCollectionEnabled: true,

@@ -6,8 +6,11 @@ import type {
 } from "@/domain/pluginRuntime";
 import type { CapabilityExecutionResult } from "@/domain/runtime";
 import type {
-  ActiveRemotePluginPage,
+  ActiveDesktopPluginHeaderWidget,
   ActiveDesktopPluginSettingsPanel,
+  ActiveDesktopPluginTodayWidget,
+  ActiveDesktopPluginWorkspacePage,
+  ActiveRemotePluginPage,
   DesktopPluginContext,
   DesktopPluginDefinition,
   DesktopPluginFacetManifest,
@@ -28,12 +31,16 @@ import {
 } from "./desktopPluginValidation";
 
 export type {
+  ActiveDesktopPluginHeaderWidget,
   ActiveDesktopPluginSettingsPanel,
+  ActiveDesktopPluginTodayWidget,
+  ActiveDesktopPluginWorkspacePage,
   ActiveRemotePluginPage,
   DesktopPluginContext,
   DesktopPluginDefinition,
   DesktopPluginFacetManifest,
   DesktopPluginHandler,
+  DesktopPluginHeaderWidgetContribution,
   DesktopPluginHostAdapter,
   DesktopPluginRecord,
   DesktopPluginReconcileResult,
@@ -43,6 +50,8 @@ export type {
   DesktopPluginSettingsSection,
   DesktopPluginSurfaceDeclaration,
   DesktopPluginSyncIssue,
+  DesktopPluginTodayWidgetContribution,
+  DesktopPluginWorkspacePageContribution,
 } from "./desktopPluginContract";
 
 /**
@@ -220,6 +229,7 @@ export class DesktopPluginHost {
   }
 
   getRuntime(pluginId: string): DesktopPluginRuntime | null {
+    void this.revision.value;
     const record = this.records.get(pluginId);
     return record?.status === "active" ? record.runtime : null;
   }
@@ -284,6 +294,70 @@ export class DesktopPluginHost {
         left.ownerPluginId.localeCompare(right.ownerPluginId) ||
         left.contribution.id.localeCompare(right.contribution.id),
     );
+  }
+
+  workspacePages(): ActiveDesktopPluginWorkspacePage[] {
+    return this.collectOrderedContributions(
+      (manifest) => manifest.contributes.workspacePages,
+    );
+  }
+
+  todayWidgets(): ActiveDesktopPluginTodayWidget[] {
+    return this.collectOrderedContributions(
+      (manifest) => manifest.contributes.todayWidgets,
+    );
+  }
+
+  headerWidgets(): ActiveDesktopPluginHeaderWidget[] {
+    return this.collectOrderedContributions(
+      (manifest) => manifest.contributes.headerWidgets,
+    );
+  }
+
+  private collectOrderedContributions<
+    T extends { id: string; order: number },
+  >(
+    select: (manifest: DesktopPluginFacetManifest) => T[] | undefined,
+  ): Array<{
+    ownerPluginId: string;
+    pluginName: string;
+    contribution: T;
+    runtime: DesktopPluginRuntime;
+  }> {
+    void this.revision.value;
+    const collected: Array<{
+      ownerPluginId: string;
+      pluginName: string;
+      contribution: T;
+      runtime: DesktopPluginRuntime;
+    }> = [];
+    for (const record of this.records.values()) {
+      if (record.status !== "active" || !record.runtime) continue;
+      for (const contribution of select(record.manifest) ?? []) {
+        collected.push({
+          ownerPluginId: record.manifest.id,
+          pluginName: record.manifest.name,
+          contribution,
+          runtime: record.runtime,
+        });
+      }
+    }
+    return collected.toSorted(
+      (left, right) =>
+        left.contribution.order - right.contribution.order ||
+        left.ownerPluginId.localeCompare(right.ownerPluginId) ||
+        left.contribution.id.localeCompare(right.contribution.id),
+    );
+  }
+
+  supersededHomeSurfaceKeys(): Set<string> {
+    const keys = new Set<string>();
+    for (const widget of this.todayWidgets()) {
+      for (const surfaceId of widget.contribution.supersedesHomeSurfaceIds ?? []) {
+        keys.add(`${widget.ownerPluginId}:${surfaceId}`);
+      }
+    }
+    return keys;
   }
 
   deactivate(pluginId: string): boolean {

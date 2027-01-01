@@ -1,9 +1,23 @@
 <script setup lang="ts">
-import { onMounted } from "vue";
-import { useNotificationQuiet } from "@/runtime/useNotificationQuiet";
+import { onBeforeUnmount, onMounted } from "vue";
+import {
+  subscribeNotificationQuiet,
+  useNotificationQuiet,
+} from "@/runtime/useNotificationQuiet";
 
 const { inTauri, quiet, pending, error, refresh, toggle } = useNotificationQuiet();
-onMounted(refresh);
+let unsubscribe: (() => void) | null = null;
+
+onMounted(() => {
+  unsubscribe = subscribeNotificationQuiet((value) => {
+    quiet.value = value;
+  });
+  void refresh();
+});
+
+onBeforeUnmount(() => {
+  unsubscribe?.();
+});
 </script>
 
 <template>

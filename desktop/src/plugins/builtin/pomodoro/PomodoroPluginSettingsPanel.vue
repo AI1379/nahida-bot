@@ -28,7 +28,7 @@ function updateSettings(next: ReturnType<typeof sanitizePomodoroSettings>): void
   store.updateDesktopPluginSettings(POMODORO_PLUGIN_ID, next);
 }
 
-function invoke(action: "start" | "stop"): void {
+function invoke(action: "start" | "pause" | "resume" | "skip" | "stop"): void {
   props.host.invokeAction(props.pluginId, action);
 }
 </script>
@@ -39,6 +39,9 @@ function invoke(action: "start" | "stop"): void {
     :state="state"
     @update="updateSettings"
     @start="invoke('start')"
+    @pause="invoke('pause')"
+    @resume="invoke('resume')"
+    @skip="invoke('skip')"
     @stop="invoke('stop')"
   />
 </template>

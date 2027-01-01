@@ -5,6 +5,7 @@ export interface ReadingNotification {
   id: string;
   title: string;
   body: string;
+  receivedAt?: string;
 }
 
 export function parseReadingNotification(args: Record<string, unknown>): ReadingNotification {
@@ -14,7 +15,7 @@ export function parseReadingNotification(args: Record<string, unknown>): Reading
       typeof body !== "string" || !body.trim() || body.length > 12000) {
     throw new Error("Invalid reading notification");
   }
-  return { id, title, body };
+  return { id, title, body, receivedAt: new Date().toISOString() };
 }
 
 async function scopeKey(scope: string): Promise<string> {
@@ -24,11 +25,41 @@ async function scopeKey(scope: string): Promise<string> {
 
 export async function readNotificationInbox(scope: string): Promise<ReadingNotification[]> {
   if (!isTauri()) return [];
+  await deliveryChain;
   const storage = await load("personal-notifications.json", { autoSave: false, defaults: {} });
   return await storage.get<ReadingNotification[]>(await scopeKey(scope)) ?? [];
 }
 
 let deliveryChain: Promise<unknown> = Promise.resolve();
+
+function deleteFromInbox(
+  scope: string,
+  id?: string,
+): Promise<void> {
+  if (!isTauri()) return Promise.resolve();
+  const next = deliveryChain.then(async () => {
+    const storage = await load("personal-notifications.json", { autoSave: false, defaults: {} });
+    const key = await scopeKey(scope);
+    const inbox = await storage.get<ReadingNotification[]>(key) ?? [];
+    await storage.set(key, id === undefined ? [] : inbox.filter((item) => item.id !== id));
+    try {
+      await storage.save();
+    } catch (error) {
+      await storage.set(key, inbox);
+      throw error;
+    }
+  });
+  deliveryChain = next.catch(() => undefined);
+  return next;
+}
+
+export function removeReadingNotificationFromInbox(scope: string, id: string): Promise<void> {
+  return deleteFromInbox(scope, id);
+}
+
+export function clearReadingNotificationInbox(scope: string): Promise<void> {
+  return deleteFromInbox(scope);
+}
 
 /** Accepted means durably saved locally. It makes no claim about user attention. */
 export function acceptReadingNotification(

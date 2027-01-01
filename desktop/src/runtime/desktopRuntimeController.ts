@@ -10,7 +10,7 @@ import {
 } from "vue";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 
 import {
   desktopWindowDefaults,
@@ -26,7 +26,9 @@ import type { DesktopEvent } from "@/domain/runtime";
 import { isGatewayConnectionConfigured } from "@/domain/gatewayConnection";
 import { createBuiltinDesktopPlugins } from "@/plugins/builtin";
 import { POMODORO_PLUGIN_ID } from "@/plugins/builtin/pomodoro/manifest";
+import type { PomodoroDesktopPluginRuntime } from "@/plugins/builtin/pomodoro/runtime";
 import { DesktopPluginHost } from "@/plugins/desktopPluginHost";
+import { broadcastNotificationQuiet } from "@/runtime/useNotificationQuiet";
 import type {
   AudioPlaybackAdapter,
   AudioPlaybackRequest,
@@ -406,7 +408,7 @@ export function useDesktopRuntimeController(
         : "";
       store.setGatewayPairingState({
         status: "success",
-        message: `Paired as ${result.nodeId}${whitelistNote}.`,
+        message: `已配对为 ${result.nodeId}${whitelistNote}。`,
       });
     } else {
       store.setGatewayPairingState({
@@ -424,9 +426,9 @@ export function useDesktopRuntimeController(
    */
   async function describeWhitelistUpdate(actorAccountKey: string): Promise<string> {
     const update = await addPairedActorToRemoteControlPolicy(actorAccountKey);
-    if (update.added) return "; actor added to the remote-control whitelist";
+    if (update.added) return "；已将该账号加入远程控制白名单";
     if (update.error) {
-      return `; remote-control whitelist not updated (${update.error})`;
+      return `；远程控制白名单未更新（${update.error}）`;
     }
     return "";
   }
@@ -461,18 +463,18 @@ export function useDesktopRuntimeController(
         adminBearerToken: adminBearerToken?.trim() ?? "",
       });
       const authHint = result.usedAdminBearer
-        ? " (via admin token)"
-        : " (no admin token required)";
+        ? "（使用管理员令牌）"
+        : "（无需管理员令牌）";
       const boundActor = result.actorAccountKey ?? actorAccountKey?.trim();
       const actorHint = boundActor
-        ? ` bound to ${boundActor}`
-        : " without an actor binding (chat submit will be rejected)";
+        ? `，已绑定账号 ${boundActor}`
+        : "，未绑定账号（聊天发送将被拒绝）";
       const whitelistNote = boundActor
         ? await describeWhitelistUpdate(boundActor)
         : "";
       store.setGatewayPairingState({
         status: "success",
-        message: `Paired as ${result.nodeId}${authHint}${actorHint}${whitelistNote}.`,
+        message: `已配对为 ${result.nodeId}${authHint}${actorHint}${whitelistNote}。`,
       });
     } else {
       store.setGatewayPairingState({
@@ -652,6 +654,13 @@ export function useDesktopRuntimeController(
       case "toggle_pomodoro":
         desktopPlugins.invokeAction(POMODORO_PLUGIN_ID, "toggle");
         break;
+      case "toggle_pomodoro_pause":
+        desktopPlugins.invokeAction(POMODORO_PLUGIN_ID, "togglePause");
+        break;
+      case "sync_quiet":
+        store.setQuietMode(command.quiet);
+        broadcastNotificationQuiet(command.quiet);
+        break;
       case "set_placement_mode":
         store.updateDesktopWindowState({ mode: command.mode });
         break;
@@ -724,6 +733,29 @@ export function useDesktopRuntimeController(
       void publishPluginSurfaces({ surfaces, revision });
     },
     { deep: true, immediate: true },
+  );
+
+  watch(
+    () => {
+      const runtime = desktopPlugins.getRuntime(
+        POMODORO_PLUGIN_ID,
+      ) as PomodoroDesktopPluginRuntime | null;
+      const state = runtime?.state.value;
+      return [
+        state?.phase ?? "idle",
+        Boolean(state?.paused),
+        store.quietMode,
+      ] as const;
+    },
+    ([pomodoroPhase, pomodoroPaused, quiet]) => {
+      if (!isTauri()) return;
+      void invoke("update_tray_state", {
+        pomodoroPhase,
+        pomodoroPaused,
+        quiet,
+      }).catch(() => undefined);
+    },
+    { immediate: true },
   );
 
   onMounted(async () => {

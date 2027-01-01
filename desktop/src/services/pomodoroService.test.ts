@@ -255,6 +255,47 @@ describe("PomodoroService", () => {
 
     expect(reminders(events)).toHaveLength(1);
   });
+
+  it("pauses and resumes while preserving remaining time", () => {
+    const { service } = createService();
+
+    service.start();
+    vi.advanceTimersByTime(10 * 60_000);
+    service.pause();
+
+    expect(service.state.phase).toBe("working");
+    expect(service.state.paused).toBe(true);
+    expect(service.state.expiresAt).toBeNull();
+    expect(service.state.remainingSeconds).toBe(15 * 60);
+
+    vi.advanceTimersByTime(30 * 60_000);
+    expect(service.state.phase).toBe("working");
+    expect(service.state.remainingSeconds).toBe(15 * 60);
+
+    service.resume();
+    expect(service.state.paused).toBe(false);
+    expect(service.state.expiresAt).not.toBeNull();
+
+    vi.advanceTimersByTime(15 * 60_000);
+    expect(service.state.phase).toBe("breaking");
+    expect(service.completedRoundsToday).toBe(1);
+  });
+
+  it("skips the current phase without counting skipped work as completed", () => {
+    const { service } = createService({ totalRounds: 2 });
+
+    service.start();
+    service.skip();
+    expect(service.state.phase).toBe("breaking");
+    expect(service.completedRoundsToday).toBe(0);
+
+    service.skip();
+    expect(service.state.phase).toBe("working");
+    expect(service.state.round).toBe(2);
+
+    vi.advanceTimersByTime(WORK_MS);
+    expect(service.completedRoundsToday).toBe(1);
+  });
 });
 
 describe("applyPomodoroCapability", () => {
@@ -353,6 +394,30 @@ describe("applyPomodoroCapability", () => {
     const status = applyPomodoroCapability(context, { action: "status" });
     expect(status.ok).toBe(true);
     expect(updated).toHaveLength(0);
+  });
+
+  it("supports pause, resume, and skip capability actions", () => {
+    const { context } = createContext();
+
+    context.service.start();
+    expect(
+      applyPomodoroCapability(context, { action: "pause" }),
+    ).toMatchObject({
+      ok: true,
+      result: { applied: "pause", state: { phase: "working", paused: true } },
+    });
+    expect(
+      applyPomodoroCapability(context, { action: "resume" }),
+    ).toMatchObject({
+      ok: true,
+      result: { applied: "resume", state: { phase: "working", paused: false } },
+    });
+    expect(
+      applyPomodoroCapability(context, { action: "skip" }),
+    ).toMatchObject({
+      ok: true,
+      result: { applied: "skip", state: { phase: "breaking", paused: false } },
+    });
   });
 
   it("configures dynamicText alongside the other switches", () => {

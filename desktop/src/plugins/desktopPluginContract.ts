@@ -11,7 +11,10 @@ import type {
 } from "@/domain/runtime";
 import type { RemotePluginPage } from "@/domain/pluginRuntime";
 
-export type DesktopPluginSettingsPlacement = "settings" | "workbench";
+export type DesktopPluginSettingsPlacement =
+  | "settings"
+  | "workbench"
+  | "notifications";
 
 export interface DesktopPluginSettingsSection {
   id: string;
@@ -24,6 +27,31 @@ export interface DesktopPluginSettingsPanelContribution {
   id: string;
   section: DesktopPluginSettingsSection;
   placements: DesktopPluginSettingsPlacement[];
+  component: Component;
+}
+
+export interface DesktopPluginWorkspacePageContribution {
+  id: string;
+  label: string;
+  hint?: string;
+  icon?: string;
+  order: number;
+  component: Component;
+}
+
+export interface DesktopPluginTodayWidgetContribution {
+  id: string;
+  title: string;
+  order: number;
+  size?: "compact" | "wide";
+  /** Surface IDs owned by this plugin that this rich widget replaces on Today. */
+  supersedesHomeSurfaceIds?: string[];
+  component: Component;
+}
+
+export interface DesktopPluginHeaderWidgetContribution {
+  id: string;
+  order: number;
   component: Component;
 }
 
@@ -46,6 +74,9 @@ export interface DesktopPluginFacetManifest {
     actions: string[];
     surfaces: DesktopPluginSurfaceDeclaration[];
     settingsPanels: DesktopPluginSettingsPanelContribution[];
+    workspacePages?: DesktopPluginWorkspacePageContribution[];
+    todayWidgets?: DesktopPluginTodayWidgetContribution[];
+    headerWidgets?: DesktopPluginHeaderWidgetContribution[];
   };
 }
 
@@ -88,6 +119,27 @@ export interface DesktopPluginHostAdapter {
 export interface ActiveDesktopPluginSettingsPanel {
   ownerPluginId: string;
   contribution: DesktopPluginSettingsPanelContribution;
+  runtime: DesktopPluginRuntime;
+}
+
+export interface ActiveDesktopPluginWorkspacePage {
+  ownerPluginId: string;
+  pluginName: string;
+  contribution: DesktopPluginWorkspacePageContribution;
+  runtime: DesktopPluginRuntime;
+}
+
+export interface ActiveDesktopPluginTodayWidget {
+  ownerPluginId: string;
+  pluginName: string;
+  contribution: DesktopPluginTodayWidgetContribution;
+  runtime: DesktopPluginRuntime;
+}
+
+export interface ActiveDesktopPluginHeaderWidget {
+  ownerPluginId: string;
+  pluginName: string;
+  contribution: DesktopPluginHeaderWidgetContribution;
   runtime: DesktopPluginRuntime;
 }
 

@@ -2,7 +2,7 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { computed, ref, watch } from "vue";
 
-import type { GatewayConnectionMode, TtsSourcePreference } from "@/domain/gatewayConnection";
+import type { GatewayConnectionMode } from "@/domain/gatewayConnection";
 import {
   isNodeToken,
   isPairingToken,
@@ -461,17 +461,20 @@ function resetToDefaults() {
         {{ store.gatewayConnectionError }}
       </p>
 
-      <div v-if="draft.mode === 'gateway'" class="connection-panel__pairing">
-        <header class="connection-panel__pairing-header">
-          <div>
-            <strong>配对这台设备</strong>
-            <p class="connection-panel__pairing-hint">
-              桌面端会向 Gateway 申请一次性凭据，并换取长期节点令牌。若 Gateway
-              启用了管理员验证，请填入 <code>config.yaml</code> 中的
-              <code>webapi.auth_token</code>；否则留空即可。
-            </p>
-          </div>
-        </header>
+      <details
+        v-if="draft.mode === 'gateway'"
+        class="connection-panel__pairing"
+        :open="!draft.nodeToken"
+      >
+        <summary class="connection-panel__pairing-summary">
+          <strong>{{ draft.nodeToken ? "重新配对或更换绑定账号" : "配对这台设备" }}</strong>
+        </summary>
+        <div class="connection-panel__pairing-content">
+          <p class="connection-panel__pairing-hint">
+            桌面端会向 Gateway 申请一次性凭据，并换取长期节点令牌。若 Gateway
+            启用了管理员验证，请填入 <code>config.yaml</code> 中的
+            <code>webapi.auth_token</code>；否则留空即可。
+          </p>
 
         <label class="connection-panel__field">
           <span>关联账号（推荐）</span>
@@ -581,7 +584,8 @@ function resetToDefaults() {
             </button>
           </div>
         </details>
-      </div>
+        </div>
+      </details>
 
       <div v-if="draft.mode === 'gateway'" class="connection-panel__token">
         <label class="connection-panel__field">
@@ -652,29 +656,6 @@ function resetToDefaults() {
         >
           忘记管理员令牌
         </button>
-      </div>
-
-      <div v-if="draft.mode === 'gateway'" class="connection-panel__tts-source">
-        <label class="connection-panel__field">
-          <span>语音来源</span>
-          <select
-            :value="draft.ttsSource"
-            @change="draft.ttsSource = ($event.target as HTMLSelectElement).value as TtsSourcePreference; saveDraft()"
-          >
-            <option value="auto">
-              自动（优先 Gateway GPT-SoVITS，失败时使用系统语音）
-            </option>
-            <option value="gateway">
-              Gateway（需要管理员 API 令牌）
-            </option>
-            <option value="system">
-              仅使用系统语音
-            </option>
-          </select>
-        </label>
-        <small v-if="draft.ttsSource !== 'system' && !draft.adminBearerToken" class="connection-panel__hint">
-          Gateway 语音需要管理员 API 令牌，请先使用管理员令牌完成配对。
-        </small>
       </div>
     </div>
   </section>

@@ -656,4 +656,67 @@ describe("desktop store pet transitions", () => {
     expect(store.petRuntime.emotion).toBe("neutral");
     expect(store.petRuntime.expressionKey).toBe("neutral");
   });
+
+  it("suppresses OS notifications and speech while quietMode is active and stores them in the inbox", () => {
+    const store = useDesktopStore();
+    store.setQuietMode(true);
+
+    store.applyDesktopEvent({
+      type: "notification.reminder",
+      source: "local",
+      at: "2026-12-31T02:00:00.000Z",
+      message: "该休息一下了",
+      ttsEnabled: true,
+      dedupeKey: "pomodoro:break:1",
+    });
+    store.applyCapabilityInvoke("desktop.notification.show", {
+      title: "日程提醒",
+      message: "十点开会",
+    });
+
+    expect(showDesktopNotification).not.toHaveBeenCalled();
+    expect(store.pendingPresentations).toHaveLength(0);
+    expect(store.readingInbox).toHaveLength(2);
+    expect(store.unreadNotificationCount).toBe(2);
+  });
+
+  it("drops evicted unread IDs and closes the pet bubble when clearing the inbox", () => {
+    const store = useDesktopStore();
+    store.readingInbox = Array.from({ length: 200 }, (_, index) => ({
+      id: String(index), title: "通知", body: "内容",
+    }));
+    store.markNotificationUnread("0");
+    store.markNotificationUnread("1");
+    store.openHostReading({ id: "new", title: "新通知", body: "内容" });
+    expect(store.unreadNotificationIds).toEqual(["1"]);
+    store.openReadingBubble({ id: "other", title: "另一条", body: "内容" });
+    expect(store.unreadNotificationCount).toBe(0);
+    store.clearReadingInbox();
+    expect(store.readingBubble).toBeNull();
+    expect(store.hostReadingNotification).toBeNull();
+  });
+
+  it("manages host inline reading drawer, unread state, inbox cleanup, and theme preference", () => {
+    const store = useDesktopStore();
+    const item = {
+      id: "brief-1",
+      title: "今日简报",
+      body: "今天有两项安排",
+    };
+
+    store.recordSilentNotification(item);
+    expect(store.unreadNotificationCount).toBe(1);
+
+    store.openHostReading(item);
+    expect(store.hostReadingNotification).toEqual(item);
+    expect(store.readingBubble).toBeNull();
+    expect(store.unreadNotificationCount).toBe(0);
+
+    store.removeReadingNotification("brief-1");
+    expect(store.hostReadingNotification).toBeNull();
+    expect(store.readingInbox).toHaveLength(0);
+
+    store.updateThemePreference("dark");
+    expect(store.localConfig.themePreference).toBe("dark");
+  });
 });

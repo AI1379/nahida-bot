@@ -6,9 +6,6 @@
  * `notification.reminder` events are emitted. Starting the timer itself is
  * always allowed so the UI can drive it from the actual run state instead of
  * guessing from persisted settings.
- *
- * Audio clips can be pre-synthesised and cached via the Gateway TTS adapter
- * so that voice playback on trigger is instant (zero network latency).
  */
 
 import type { DesktopEvent } from "@/domain/runtime";
@@ -24,18 +21,21 @@ export type PomodoroReminderKind =
 
 export interface PomodoroState {
   phase: PomodoroPhase;
+  /** True while the active phase timer is paused with remaining time preserved. */
+  paused?: boolean;
   /** 1-based round number of the current run; 0 when idle. */
   round: number;
   /** Rounds captured from settings when the run started; 0 when idle. */
   totalRounds: number;
   startedAt: string | null;
-  /** ISO timestamp when the current phase will end (null when idle). */
+  /** ISO timestamp when the current phase will end (null when idle or paused). */
   expiresAt: string | null;
   remainingSeconds: number;
 }
 
 export const idlePomodoroState: PomodoroState = {
   phase: "idle",
+  paused: false,
   round: 0,
   totalRounds: 0,
   startedAt: null,
@@ -55,27 +55,55 @@ export interface PomodoroServiceCallbacks {
   getReminderText?: (kind: PomodoroReminderKind) => string | null;
 }
 
+function localDateKey(date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
 export class PomodoroService {
   private phase: PomodoroPhase = "idle";
+  private paused = false;
+  private pausedRemainingMs = 0;
   private round = 0;
   private totalRounds = 0;
   private startedAt: string | null = null;
   private expiresAt: string | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private completedDateKey = "";
+  private completedWorkCount = 0;
   private readonly callbacks: PomodoroServiceCallbacks;
 
   constructor(callbacks: PomodoroServiceCallbacks) {
     this.callbacks = callbacks;
   }
 
+  get completedRoundsToday(): number {
+    const today = localDateKey();
+    if (this.completedDateKey !== today) {
+      this.completedDateKey = today;
+      this.completedWorkCount = 0;
+    }
+    return this.completedWorkCount;
+  }
+
   get state(): PomodoroState {
     const now = Date.now();
     const remaining =
-      this.expiresAt && this.phase !== "idle"
-        ? Math.max(0, Math.round((new Date(this.expiresAt).getTime() - now) / 1000))
-        : 0;
+      this.phase === "idle"
+        ? 0
+        : this.paused
+          ? Math.max(0, Math.round(this.pausedRemainingMs / 1000))
+          : this.expiresAt
+            ? Math.max(
+                0,
+                Math.round((new Date(this.expiresAt).getTime() - now) / 1000),
+              )
+            : 0;
     return {
       phase: this.phase,
+      paused: this.paused,
       round: this.round,
       totalRounds: this.totalRounds,
       startedAt: this.startedAt,
@@ -89,15 +117,59 @@ export class PomodoroService {
 
     const settings = this.callbacks.getSettings();
     this.round = 0;
+    this.paused = false;
+    this.pausedRemainingMs = 0;
     // Snapshot the configured rounds so mid-run setting edits do not
     // retroactively change how long this run goes.
     this.totalRounds = settings.totalRounds;
     this.beginRound();
   }
 
+  pause(): void {
+    if (this.phase === "idle" || this.paused) return;
+    const deadline = this.expiresAt ? new Date(this.expiresAt).getTime() : Date.now();
+    this.pausedRemainingMs = Math.max(1000, deadline - Date.now());
+    this.clearTimer();
+    this.paused = true;
+    this.expiresAt = null;
+    this.notifyStateChange();
+  }
+
+  resume(): void {
+    if (this.phase === "idle" || !this.paused) return;
+    const remainingMs = Math.max(1000, this.pausedRemainingMs);
+    this.paused = false;
+    this.pausedRemainingMs = 0;
+    this.expiresAt = new Date(Date.now() + remainingMs).toISOString();
+    this.timer = setTimeout(() => this.onPhaseEnd(false), remainingMs);
+    this.notifyStateChange();
+  }
+
+  togglePause(): void {
+    if (this.phase === "idle") {
+      this.start();
+      return;
+    }
+    if (this.paused) {
+      this.resume();
+    } else {
+      this.pause();
+    }
+  }
+
+  skip(): void {
+    if (this.phase === "idle") return;
+    this.clearTimer();
+    this.paused = false;
+    this.pausedRemainingMs = 0;
+    this.onPhaseEnd(true);
+  }
+
   stop(): void {
     this.clearTimer();
     this.phase = "idle";
+    this.paused = false;
+    this.pausedRemainingMs = 0;
     this.round = 0;
     this.totalRounds = 0;
     this.startedAt = null;
@@ -128,16 +200,29 @@ export class PomodoroService {
     this.clearTimer();
     const now = new Date();
     this.phase = phase;
+    this.paused = false;
+    this.pausedRemainingMs = 0;
     this.startedAt = now.toISOString();
     this.expiresAt = new Date(now.getTime() + durationMinutes * 60_000).toISOString();
-    this.timer = setTimeout(() => this.onPhaseEnd(), durationMinutes * 60_000);
+    this.timer = setTimeout(
+      () => this.onPhaseEnd(false),
+      durationMinutes * 60_000,
+    );
     this.notifyStateChange();
   }
 
-  private onPhaseEnd(): void {
+  private onPhaseEnd(skipped: boolean): void {
     const settings = this.callbacks.getSettings();
 
     if (this.phase === "working") {
+      if (!skipped) {
+        const today = localDateKey();
+        if (this.completedDateKey !== today) {
+          this.completedDateKey = today;
+          this.completedWorkCount = 0;
+        }
+        this.completedWorkCount += 1;
+      }
       this.beginPhase("breaking", settings.breakDurationMinutes);
       this.emitReminder("break-start", settings.breakStartText);
     } else if (this.phase === "breaking") {
@@ -147,6 +232,8 @@ export class PomodoroService {
       } else {
         this.emitReminder("rounds-done", settings.roundsDoneText);
         this.phase = "idle";
+        this.paused = false;
+        this.pausedRemainingMs = 0;
         this.round = 0;
         this.totalRounds = 0;
         this.startedAt = null;

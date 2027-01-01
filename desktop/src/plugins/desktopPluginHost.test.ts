@@ -256,4 +256,73 @@ describe("DesktopPluginHost", () => {
       }),
     ).toMatchObject({ applied: true, activated: ["example.focus"] });
   });
+
+  it("exposes workspace pages, today widgets, header widgets, and superseded home surfaces reactively", () => {
+    const { host } = createHost();
+    const richPlugin: DesktopPluginDefinition = {
+      manifest: {
+        ...manifest("example.todo", "example.todo.sync"),
+        contributes: {
+          capabilities: ["example.todo.sync"],
+          actions: ["refresh"],
+          surfaces: [],
+          settingsPanels: [],
+          workspacePages: [
+            {
+              id: "tasks",
+              label: "待办",
+              icon: "check-square",
+              order: 20,
+              component: {} as Component,
+            },
+          ],
+          todayWidgets: [
+            {
+              id: "today-card",
+              title: "今日待办",
+              order: 10,
+              supersedesHomeSurfaceIds: ["today"],
+              component: {} as Component,
+            },
+          ],
+          headerWidgets: [
+            {
+              id: "quick-badge",
+              order: 15,
+              component: {} as Component,
+            },
+          ],
+        },
+      },
+      activate() {
+        return {
+          capabilities: {
+            "example.todo.sync": () => ({ ok: true, result: {} }),
+          },
+          actions: {
+            refresh: () => ({ ok: true, result: {} }),
+          },
+          dispose: vi.fn(),
+        };
+      },
+    };
+
+    const pageCount = computed(() => host.workspacePages().length);
+    const widgetCount = computed(() => host.todayWidgets().length);
+    const headerCount = computed(() => host.headerWidgets().length);
+
+    expect(host.activate(richPlugin).status).toBe("active");
+    expect(pageCount.value).toBe(1);
+    expect(widgetCount.value).toBe(1);
+    expect(headerCount.value).toBe(1);
+    expect(host.supersededHomeSurfaceKeys().has("example.todo:today")).toBe(
+      true,
+    );
+
+    expect(host.deactivate("example.todo")).toBe(true);
+    expect(pageCount.value).toBe(0);
+    expect(widgetCount.value).toBe(0);
+    expect(headerCount.value).toBe(0);
+    expect(host.supersededHomeSurfaceKeys().size).toBe(0);
+  });
 });

@@ -247,4 +247,36 @@ describe("useDesktopRuntimeController pet commands", () => {
       app.unmount();
     }
   });
+
+  it("handles toggle_pomodoro_pause and sync_quiet tray commands", async () => {
+    const { app, store, controller } = mountRuntime();
+    try {
+      await vi.waitFor(() => {
+        expect(bridgeState.petCommandHandler).not.toBeNull();
+      });
+
+      const pomodoroRuntime = controller.desktopPlugins.getRuntime(
+        POMODORO_PLUGIN_ID,
+      ) as PomodoroDesktopPluginRuntime;
+
+      bridgeState.petCommandHandler!({ type: "toggle_pomodoro" });
+      expect(pomodoroRuntime.state.value.phase).toBe("working");
+      expect(pomodoroRuntime.state.value.paused).toBe(false);
+
+      bridgeState.petCommandHandler!({ type: "toggle_pomodoro_pause" });
+      expect(pomodoroRuntime.state.value.phase).toBe("working");
+      expect(pomodoroRuntime.state.value.paused).toBe(true);
+
+      bridgeState.petCommandHandler!({ type: "toggle_pomodoro_pause" });
+      expect(pomodoroRuntime.state.value.paused).toBe(false);
+
+      expect(store.quietMode).toBe(false);
+      bridgeState.petCommandHandler!({ type: "sync_quiet", quiet: true });
+      expect(store.quietMode).toBe(true);
+      bridgeState.petCommandHandler!({ type: "sync_quiet", quiet: false });
+      expect(store.quietMode).toBe(false);
+    } finally {
+      app.unmount();
+    }
+  });
 });

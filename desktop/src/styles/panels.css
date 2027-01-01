@@ -111,8 +111,8 @@
 }
 
 .tts-settings__warning {
-  color: #6b421d;
-  background: #fff4e8;
+  color: var(--warning-text);
+  background: var(--warning-bg);
 }
 
 .tts-settings__note {
@@ -182,7 +182,7 @@
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 9px;
-  background: #fbfcfa;
+  background: var(--surface-elevated);
 }
 
 .expression-map__label,
@@ -218,7 +218,7 @@
 }
 
 .motion-map__label strong {
-  color: #1f3529;
+  color: var(--text);
 }
 
 .motion-map__label span {
@@ -263,12 +263,12 @@
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 9px;
-  background: #fbfcfa;
+  background: var(--surface-elevated);
 }
 
 .plan__segments li.is-active {
-  border-color: #8abf98;
-  background: #edf8f0;
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
 }
 
 .plan__segments div,
@@ -511,13 +511,13 @@
 }
 
 .portable-motion__status {
-  color: var(--green);
-  background: #edf8f0;
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .portable-motion__error {
-  color: var(--rose);
-  background: #fff0f0;
+  color: var(--danger-text);
+  background: var(--danger-bg);
 }
 
 .portable-motion__curves,
@@ -554,8 +554,8 @@
 }
 
 .portable-motion__curves li.is-missing {
-  border-color: #e8b9b9;
-  background: #fff7f7;
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
 }
 
 .portable-motion__curve-label,

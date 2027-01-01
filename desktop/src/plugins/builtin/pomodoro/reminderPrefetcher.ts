@@ -35,9 +35,11 @@ export class PomodoroReminderPrefetcher {
 
   schedule(next: {
     phase: PomodoroPhase;
+    paused?: boolean;
     round: number;
     totalRounds: number;
   }): void {
+    if (next.paused) return;
     if (next.phase === "working") {
       void this.prefetch(["break-start"]);
       return;

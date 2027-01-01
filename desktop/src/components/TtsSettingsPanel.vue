@@ -2,10 +2,14 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 
 import type { TtsSettings } from "@/domain/config";
+import type { TtsSourcePreference } from "@/domain/gatewayConnection";
+import { useDesktopStore } from "@/stores/desktop";
 
 const props = defineProps<{
   settings: TtsSettings;
 }>();
+
+const store = useDesktopStore();
 
 const emit = defineEmits<{
   update: [settings: TtsSettings];
@@ -57,6 +61,12 @@ function changeVoice(event: Event) {
   update({ voiceUri: (event.target as HTMLSelectElement).value });
 }
 
+function changeTtsSource(event: Event) {
+  store.updateGatewayConnection({
+    ttsSource: (event.target as HTMLSelectElement).value as TtsSourcePreference,
+  });
+}
+
 function changeNumber(
   key: "rate" | "pitch" | "volume",
   event: Event,
@@ -81,13 +91,41 @@ onBeforeUnmount(() => {
 <template>
   <section class="panel tts-settings" aria-label="语音设置">
     <header class="panel__header">
-      <h2>系统语音</h2>
+      <h2>语音播放与合成</h2>
       <span>{{ status }}</span>
     </header>
 
     <div class="tts-settings__body">
+      <label v-if="store.gatewayConnection.mode === 'gateway'">
+        <span>语音来源</span>
+        <select
+          :value="store.gatewayConnection.ttsSource"
+          @change="changeTtsSource"
+        >
+          <option value="auto">
+            自动（优先 Gateway GPT-SoVITS，失败时使用系统语音）
+          </option>
+          <option value="gateway">
+            仅 Gateway（需要管理员 API 令牌）
+          </option>
+          <option value="system">
+            仅使用本机系统语音
+          </option>
+        </select>
+      </label>
+      <p
+        v-if="
+          store.gatewayConnection.mode === 'gateway' &&
+          store.gatewayConnection.ttsSource !== 'system' &&
+          !store.gatewayConnection.adminBearerToken
+        "
+        class="tts-settings__warning"
+      >
+        Gateway 语音合成需要管理员 API 令牌，请先在「连接」页配对时填入管理员令牌。
+      </p>
+
       <label>
-        <span>语言</span>
+        <span>系统语音语言</span>
         <select :value="settings.language" @change="changeLanguage">
           <option v-for="language in languages" :key="language" :value="language">
             {{ language }}

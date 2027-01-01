@@ -134,6 +134,9 @@ export const useDesktopStore = defineStore("desktop", {
           playback.motionPlanId === state.activeMotionFeedbackPlaybackId,
       ) ?? null;
     },
+    unreadNotificationCount(state): number {
+      return state.unreadNotificationIds.length;
+    },
   },
   actions: {
     async hydratePersistentState() {
@@ -150,7 +153,7 @@ export const useDesktopStore = defineStore("desktop", {
           legacyPluginSettings,
         );
       } catch (error) {
-        this.persistenceError = `Could not read desktop settings: ${persistenceErrorMessage(error)}`;
+        this.persistenceError = `无法读取桌面设置：${persistenceErrorMessage(error)}`;
       }
 
       let secureTokens = {
@@ -165,7 +168,7 @@ export const useDesktopStore = defineStore("desktop", {
             storedTokens.adminBearerToken || secureTokens.adminBearerToken,
         };
       } catch (error) {
-        this.persistenceError = `Could not read secure credentials: ${persistenceErrorMessage(error)}`;
+        this.persistenceError = `无法读取安全凭据：${persistenceErrorMessage(error)}`;
       }
 
       this.localConfig = persisted?.localConfig ?? legacyLocalConfig;
@@ -181,7 +184,7 @@ export const useDesktopStore = defineStore("desktop", {
       try {
         this.turns = await readConversationHistory();
       } catch (error) {
-        this.persistenceError = `Could not read conversation history: ${persistenceErrorMessage(error)}`;
+        this.persistenceError = `无法读取对话记录：${persistenceErrorMessage(error)}`;
       }
 
       let settingsSaved = false;
@@ -193,14 +196,14 @@ export const useDesktopStore = defineStore("desktop", {
         );
         settingsSaved = true;
       } catch (error) {
-        this.persistenceError = `Could not save desktop settings: ${persistenceErrorMessage(error)}`;
+        this.persistenceError = `无法保存桌面设置：${persistenceErrorMessage(error)}`;
       }
       let secureTokensSaved = false;
       try {
         await writeSecureTokens(secureTokens);
         secureTokensSaved = true;
       } catch (error) {
-        this.persistenceError = `Could not save secure credentials: ${persistenceErrorMessage(error)}`;
+        this.persistenceError = `无法保存安全凭据：${persistenceErrorMessage(error)}`;
       }
 
       if (settingsSaved && secureTokensSaved) {
@@ -215,7 +218,7 @@ export const useDesktopStore = defineStore("desktop", {
     },
     persistConversationHistory() {
       void writeConversationHistory(this.turns).catch((error) => {
-        this.persistenceError = `Could not save conversation history: ${persistenceErrorMessage(error)}`;
+        this.persistenceError = `无法保存对话记录：${persistenceErrorMessage(error)}`;
       });
     },
     beginUserTurn(
@@ -376,7 +379,7 @@ export const useDesktopStore = defineStore("desktop", {
           this.desktopPluginSettings,
         );
       } catch (error) {
-        this.persistenceError = `Could not save desktop settings: ${persistenceErrorMessage(error)}`;
+        this.persistenceError = `无法保存桌面设置：${persistenceErrorMessage(error)}`;
       }
     },
     async persistGatewayTokens() {
@@ -386,7 +389,7 @@ export const useDesktopStore = defineStore("desktop", {
           adminBearerToken: this.gatewayConnection.adminBearerToken,
         });
       } catch (error) {
-        this.persistenceError = `Could not save secure credentials: ${persistenceErrorMessage(error)}`;
+        this.persistenceError = `无法保存安全凭据：${persistenceErrorMessage(error)}`;
       }
     },
     syncPetRuntime(partial: Partial<PetRuntimeState>) {
@@ -561,13 +564,72 @@ export const useDesktopStore = defineStore("desktop", {
       });
       this.motionMapVersion += 1;
     },
+    rememberReadingNotification(notification: ReadingNotification) {
+      this.readingInbox = [
+        ...this.readingInbox.filter((item) => item.id !== notification.id),
+        notification,
+      ].slice(-200);
+      const kept = new Set(this.readingInbox.map((item) => item.id));
+      this.unreadNotificationIds = this.unreadNotificationIds.filter((id) => kept.has(id));
+    },
     openReadingBubble(notification: ReadingNotification) {
       this.readingBubble = notification;
-      this.readingInbox = [...this.readingInbox.filter((item) => item.id !== notification.id), notification].slice(-200);
+      this.rememberReadingNotification(notification);
       this.enterPetChat();
     },
     closeReadingBubble() {
       this.readingBubble = null;
+    },
+    openHostReading(notification: ReadingNotification) {
+      this.hostReadingNotification = notification;
+      this.rememberReadingNotification(notification);
+      this.markNotificationRead(notification.id);
+    },
+    closeHostReading() {
+      this.hostReadingNotification = null;
+    },
+    markNotificationUnread(id: string) {
+      if (!id || this.unreadNotificationIds.includes(id)) return;
+      this.unreadNotificationIds = [...this.unreadNotificationIds, id].slice(-200);
+    },
+    markNotificationRead(id: string) {
+      if (!this.unreadNotificationIds.includes(id)) return;
+      this.unreadNotificationIds = this.unreadNotificationIds.filter(
+        (item) => item !== id,
+      );
+    },
+    markAllNotificationsRead() {
+      this.unreadNotificationIds = [];
+    },
+    removeReadingNotification(id: string) {
+      this.readingInbox = this.readingInbox.filter((item) => item.id !== id);
+      this.markNotificationRead(id);
+      if (this.hostReadingNotification?.id === id) {
+        this.hostReadingNotification = null;
+      }
+      if (this.readingBubble?.id === id) {
+        this.readingBubble = null;
+      }
+    },
+    clearReadingInbox() {
+      this.readingInbox = [];
+      this.unreadNotificationIds = [];
+      this.hostReadingNotification = null;
+      this.readingBubble = null;
+    },
+    recordSilentNotification(notification: ReadingNotification) {
+      this.rememberReadingNotification(notification);
+      this.markNotificationUnread(notification.id);
+    },
+    setQuietMode(quiet: boolean) {
+      this.quietMode = Boolean(quiet);
+    },
+    updateThemePreference(theme: LocalDesktopConfig["themePreference"]) {
+      if (!(["system", "light", "dark"] as const).includes(theme)) return;
+      this.commitLocalConfig({
+        ...this.localConfig,
+        themePreference: theme,
+      });
     },
     applyRuntimeSnapshot(snapshot: DesktopRuntimeSnapshot) {
       this.readingBubble = snapshot.readingBubble ?? null;
@@ -1104,7 +1166,7 @@ export const useDesktopStore = defineStore("desktop", {
               this.clearGatewayPluginSurfaces();
             }
             this.failPendingGatewayTurns(
-              event.reason || "The connection closed before the reply completed.",
+              event.reason || "连接在回复完成前已断开。",
             );
             this.clearPendingAfterEmerge();
             if (event.reason) {
@@ -1199,6 +1261,18 @@ export const useDesktopStore = defineStore("desktop", {
           break;
         }
         case "notification.reminder": {
+          if (this.quietMode) {
+            this.recordSilentNotification({
+              id: event.dedupeKey || `reminder:${event.at}:${crypto.randomUUID()}`,
+              title: "Nahida · 静音提醒",
+              body: event.message,
+              receivedAt: event.at,
+            });
+            this.transcript.unshift(
+              createTranscriptEntry("system", `[勿扰暂存] ${event.message}`, event.at),
+            );
+            break;
+          }
           void showDesktopNotification({
             title: "Nahida · 提醒",
             body: event.message,
@@ -1300,10 +1374,18 @@ export const useDesktopStore = defineStore("desktop", {
             "message must be a non-empty string",
           );
         }
-        this.transcript.unshift(
-          createTranscriptEntry("system", message, new Date().toISOString()),
-        );
-        void showDesktopNotification({ title, body: message });
+        const at = new Date().toISOString();
+        this.transcript.unshift(createTranscriptEntry("system", message, at));
+        if (this.quietMode) {
+          this.recordSilentNotification({
+            id: `show:${at}:${crypto.randomUUID()}`,
+            title,
+            body: message,
+            receivedAt: at,
+          });
+        } else {
+          void showDesktopNotification({ title, body: message });
+        }
         return capabilityApplied();
       }
 

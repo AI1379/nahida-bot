@@ -2,6 +2,8 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { computed, onMounted, ref } from "vue";
 
+import ConfirmDialog from "@/components/ConfirmDialog.vue";
+
 import {
   defaultRemoteControlPolicy,
   REMOTE_CONTROL_HARD_LIMITS,
@@ -18,6 +20,13 @@ const message = ref(available ? "" : "远程控制策略仅可在 Tauri 桌面�
 const failed = ref(false);
 const draft = ref<RemoteControlPolicy>(deepClone(defaultRemoteControlPolicy));
 const loaded = ref<RemoteControlPolicy>(deepClone(defaultRemoteControlPolicy));
+const pendingConfirm = ref<{
+  title: string;
+  message: string;
+  policy: RemoteControlPolicy;
+  remainingChecks: Array<{ title: string; message: string; cancelMessage: string }>;
+  cancelMessage: string;
+} | null>(null);
 
 const controlsDisabled = computed(
   () => !available || loading.value || saving.value,
@@ -84,36 +93,76 @@ async function savePolicy() {
     message.value = validationError;
     return;
   }
-  if (
-    policy.mode === "full_access" &&
-    loaded.value.mode !== "full_access" &&
-    !window.confirm(
-      "启用完全访问？获授权的远程账号将能运行任意程序并读取这台电脑上的任意文本文件。",
-    )
-  ) {
-    message.value = "未启用完全访问。";
-    return;
+
+  const checks: Array<{ title: string; message: string; cancelMessage: string }> = [];
+  if (policy.mode === "full_access" && loaded.value.mode !== "full_access") {
+    checks.push({
+      title: "启用完全访问？",
+      message:
+        "获授权的远程账号将能运行任意程序并读取这台电脑上的任意文本文件，请确认这是你的预期。",
+      cancelMessage: "未启用完全访问。",
+    });
   }
   if (
     policy.computerUse.allowScreenCapture &&
-    !loaded.value.computerUse.allowScreenCapture &&
-    !window.confirm(
-      "允许屏幕捕获？获授权的远程账号将能截取整个虚拟桌面的可见内容，其中可能包含敏感信息。",
-    )
+    !loaded.value.computerUse.allowScreenCapture
   ) {
-    message.value = "未启用屏幕捕获。";
+    checks.push({
+      title: "允许屏幕捕获？",
+      message:
+        "获授权的远程账号将能截取整个虚拟桌面的可见内容，其中可能包含敏感信息。",
+      cancelMessage: "未启用屏幕捕获。",
+    });
+  }
+  if (policy.computerUse.allowInput && !loaded.value.computerUse.allowInput) {
+    checks.push({
+      title: "允许控制鼠标和键盘？",
+      message:
+        "获授权的远程账号将能移动鼠标、点击、滚动、输入文本和按键。",
+      cancelMessage: "未启用输入控制。",
+    });
+  }
+
+  if (checks.length > 0) {
+    const [first, ...rest] = checks;
+    pendingConfirm.value = {
+      title: first!.title,
+      message: first!.message,
+      cancelMessage: first!.cancelMessage,
+      policy,
+      remainingChecks: rest,
+    };
     return;
   }
-  if (
-    policy.computerUse.allowInput &&
-    !loaded.value.computerUse.allowInput &&
-    !window.confirm(
-      "允许控制输入？获授权的远程账号将能移动鼠标、点击、滚动、输入文本和按键。",
-    )
-  ) {
-    message.value = "未启用输入控制。";
+
+  await commitPolicy(policy);
+}
+
+async function confirmNextRisk() {
+  const current = pendingConfirm.value;
+  if (!current) return;
+  if (current.remainingChecks.length > 0) {
+    const [next, ...rest] = current.remainingChecks;
+    pendingConfirm.value = {
+      title: next!.title,
+      message: next!.message,
+      cancelMessage: next!.cancelMessage,
+      policy: current.policy,
+      remainingChecks: rest,
+    };
     return;
   }
+  pendingConfirm.value = null;
+  await commitPolicy(current.policy);
+}
+
+function cancelRiskConfirm() {
+  const current = pendingConfirm.value;
+  pendingConfirm.value = null;
+  if (current) message.value = current.cancelMessage;
+}
+
+async function commitPolicy(policy: RemoteControlPolicy) {
   saving.value = true;
   try {
     await invoke("remote_control_policy_save", { policy });
@@ -549,5 +598,15 @@ function deepClone(policy: RemoteControlPolicy): RemoteControlPolicy {
         {{ message }}
       </p>
     </div>
+
+    <ConfirmDialog
+      v-if="pendingConfirm"
+      :title="pendingConfirm.title"
+      :message="pendingConfirm.message"
+      confirm-label="确认启用"
+      danger
+      @confirm="confirmNextRisk"
+      @cancel="cancelRiskConfirm"
+    />
   </section>
 </template>

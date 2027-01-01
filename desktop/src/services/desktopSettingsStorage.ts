@@ -8,6 +8,7 @@ import type {
   PetPlacement,
   PetTriggerSettings,
   PetWindowEdge,
+  ThemePreference,
 } from "@/domain/config";
 import type { GatewayConnectionSettings } from "@/domain/gatewayConnection";
 import { sanitizeGatewayConnectionSettings } from "@/domain/gatewayConnection";
@@ -216,6 +217,12 @@ export function sanitizeLocalDesktopConfig(
     record.performanceMode === "active"
       ? record.performanceMode
       : fallback.performanceMode;
+  const themePreference: ThemePreference =
+    record.themePreference === "system" ||
+    record.themePreference === "light" ||
+    record.themePreference === "dark"
+      ? record.themePreference
+      : fallback.themePreference;
 
   return {
     selectedModelId: Object.hasOwn(modelConfigs, requestedModelId)
@@ -254,6 +261,7 @@ export function sanitizeLocalDesktopConfig(
           : fallback.windowState.interactionMode,
     },
     performanceMode,
+    themePreference,
     ttsSettings:
       record.ttsSettings === undefined
         ? { ...fallback.ttsSettings }

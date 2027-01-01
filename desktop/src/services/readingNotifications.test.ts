@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { acceptReadingNotification, parseReadingNotification, readNotificationInbox } from "./readingNotifications";
+import {
+  acceptReadingNotification, clearReadingNotificationInbox, parseReadingNotification,
+  readNotificationInbox, removeReadingNotificationFromInbox,
+} from "./readingNotifications";
 
 const mocks = vi.hoisted(() => ({
   values: new Map<string, unknown>(),
@@ -41,6 +44,23 @@ describe("silent durable reading notifications", () => {
     expect(display).not.toHaveBeenCalled();
     expect((await acceptReadingNotification(args, "owner-a", display)).status).toBe("accepted");
     expect(mocks.save).toHaveBeenCalledTimes(2);
+  });
+
+  it("restores the saved inbox when deletion fails and serializes the next delivery", async () => {
+    const scope = "owner-a";
+    const display = vi.fn();
+    await acceptReadingNotification(args, scope, display);
+    mocks.save.mockRejectedValueOnce(new Error("disk full"));
+    await expect(removeReadingNotificationFromInbox(scope, args.notification_id)).rejects.toThrow("disk full");
+    expect(await readNotificationInbox(scope)).toHaveLength(1);
+    mocks.save.mockRejectedValueOnce(new Error("disk full"));
+    await expect(clearReadingNotificationInbox(scope)).rejects.toThrow("disk full");
+    expect(await readNotificationInbox(scope)).toHaveLength(1);
+    await Promise.all([
+      clearReadingNotificationInbox(scope),
+      acceptReadingNotification({ ...args, notification_id: "new" }, scope, display),
+    ]);
+    expect((await readNotificationInbox(scope)).map((item) => item.id)).toEqual(["new"]);
   });
 
   it.each([

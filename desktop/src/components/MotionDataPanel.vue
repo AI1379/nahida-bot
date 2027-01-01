@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 
+import ConfirmDialog from "@/components/ConfirmDialog.vue";
+
 import { motionDatasetKinds } from "@/domain/motionTelemetry";
 import {
   clearMotionDataset,
@@ -28,6 +30,7 @@ const counts = ref<Record<(typeof motionDatasetKinds)[number], number>>({
 });
 const status = ref("");
 const busy = ref(false);
+const confirmingClear = ref(false);
 const audit = ref<MotionDatasetAuditReport>(auditMotionDataset({}));
 
 const totalCount = computed(() =>
@@ -95,7 +98,7 @@ async function exportDataset(): Promise<void> {
 }
 
 async function clearDataset(): Promise<void> {
-  if (!window.confirm("清除全部本地动作训练记录？此操作无法撤销。")) return;
+  confirmingClear.value = false;
   busy.value = true;
   status.value = "";
   try {
@@ -166,7 +169,7 @@ onMounted(() => void refreshCounts());
         <button type="button" :disabled="busy || !totalCount" @click="exportDataset">
           导出
         </button>
-        <button type="button" :disabled="busy || !totalCount" @click="clearDataset">
+        <button type="button" :disabled="busy || !totalCount" @click="confirmingClear = true">
           清除
         </button>
       </div>
@@ -174,5 +177,15 @@ onMounted(() => void refreshCounts());
         {{ status }}
       </p>
     </div>
+
+    <ConfirmDialog
+      v-if="confirmingClear"
+      title="清除本地动作训练记录？"
+      message="将永久删除本机积累的全部动作决策、执行与反馈记录，此操作无法撤销。"
+      confirm-label="确认清除"
+      danger
+      @confirm="clearDataset"
+      @cancel="confirmingClear = false"
+    />
   </section>
 </template>

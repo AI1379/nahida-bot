@@ -82,6 +82,9 @@ export function createDesktopState() {
   return {
     readingBubble: null as ReadingNotification | null,
     readingInbox: [] as ReadingNotification[],
+    hostReadingNotification: null as ReadingNotification | null,
+    unreadNotificationIds: [] as string[],
+    quietMode: false,
     connected: false,
     gatewayUrl: mockDesktopDefaults.gatewayUrl,
     sessionId: mockDesktopDefaults.sessionId,

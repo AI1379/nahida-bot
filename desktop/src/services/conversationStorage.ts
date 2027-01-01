@@ -65,7 +65,7 @@ function sanitizeTurn(
     error:
       cleanText(value.error, 4_000).trim() ||
       (recoverInterrupted && status === "failed" && storedStatus !== "failed"
-        ? "This turn was interrupted when the desktop app closed."
+        ? "桌面端关闭时该轮回复被中断。"
         : undefined),
   };
 }

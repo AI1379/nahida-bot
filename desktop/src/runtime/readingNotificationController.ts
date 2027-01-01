@@ -12,6 +12,8 @@ export function useReadingNotifications(store: ReturnType<typeof useDesktopStore
   watch(() => store.connected, async (connected) => {
     store.readingBubble = null;
     store.readingInbox = [];
+    store.hostReadingNotification = null;
+    store.unreadNotificationIds = [];
     if (!connected) return;
     const scope = scopeKey();
     try {
@@ -26,7 +28,10 @@ export function useReadingNotifications(store: ReturnType<typeof useDesktopStore
   return async (args: Record<string, unknown>) => {
     const scope = scopeKey();
     const result = await acceptReadingNotification(args, scope, (notification) => {
-      if (store.connected && scopeKey() === scope) store.openReadingBubble(notification);
+      if (store.connected && scopeKey() === scope) {
+        store.markNotificationUnread(notification.id);
+        store.openReadingBubble(notification);
+      }
     });
     return { ok: true as const, result };
   };

@@ -27,8 +27,8 @@ const runtimeSyncIssues = computed(() =>
 );
 const coreSections = [
   { id: "connection", label: "连接", hint: "Gateway 与设备配对", order: 10 },
-  { id: "pet", label: "桌宠", hint: "模型、位置和触发方式", order: 20 },
-  { id: "voice", label: "语音", hint: "系统语音和试听", order: 30 },
+  { id: "pet", label: "外观与桌宠", hint: "主题、模型与触发方式", order: 20 },
+  { id: "voice", label: "语音", hint: "语音来源、系统语音与试听", order: 30 },
   { id: "security", label: "安全", hint: "本机远程访问边界", order: 50 },
   { id: "advanced", label: "高级", hint: "动作数据与诊断", order: 60 },
 ];
@@ -132,6 +132,42 @@ function pluginPageSectionId(pluginId: string, pageId: string): string {
         />
 
         <template v-else-if="activeSection === 'pet'">
+          <section class="panel appearance-settings" aria-label="界面主题">
+            <header class="panel__header">
+              <h2>界面主题与快捷键</h2>
+              <span>亮色 / 深色模式</span>
+            </header>
+            <div class="appearance-settings__body">
+              <div class="appearance-settings__modes" role="radiogroup" aria-label="主题偏好">
+                <button
+                  type="button"
+                  :aria-pressed="store.localConfig.themePreference === 'system'"
+                  @click="store.updateThemePreference('system')"
+                >
+                  跟随系统
+                </button>
+                <button
+                  type="button"
+                  :aria-pressed="store.localConfig.themePreference === 'light'"
+                  @click="store.updateThemePreference('light')"
+                >
+                  浅色
+                </button>
+                <button
+                  type="button"
+                  :aria-pressed="store.localConfig.themePreference === 'dark'"
+                  @click="store.updateThemePreference('dark')"
+                >
+                  深色
+                </button>
+              </div>
+              <p class="appearance-settings__shortcuts">
+                <span>全局快捷键（Windows）：</span>
+                <kbd>Ctrl+Alt+N</kbd> 打开主窗口 ·
+                <kbd>Ctrl+Alt+Space</kbd> 唤起桌宠对话
+              </p>
+            </div>
+          </section>
           <DesktopPetSettingsPanel />
           <PetTriggerSettingsPanel
             :standing="store.localConfig.windowState.mode === 'stand'"
